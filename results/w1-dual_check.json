@@ -1,0 +1,19 @@
+{
+  "run_id": "2026-11-21T0533Z-dual_check-scripted",
+  "harness": "dual_check",
+  "commit": "c2020f223640b0ea22119b698f5d95af6d786a65",
+  "model": "scripted",
+  "tasks": [
+    {
+      "id": "lever-moment",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.0,
+      "first_valid_deliverable_sec": 0.0,
+      "input_tokens": 11,
+      "output_tokens": 7,
+      "error": null
+    }
+  ],
+  "mean_score": 1.0
+}
