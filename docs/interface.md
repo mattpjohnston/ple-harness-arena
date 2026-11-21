@@ -63,6 +63,14 @@ Results file, `results/<run_id>.json`:
 
 Every harness PR adds at least one results file from a scripted run, so the PR shows the harness running end to end.
 
+## Scripted scoreboard
+
+`uv run python -m ple_arena.suite scoreboard` reads `results/w3-*-20.json` and writes `results/w3-scoreboard.md` and `results/w3-scoreboard.json`.
+
+Each input is one scripted run of all 20 tasks. The file name is `results/w3-<name>-20.json`. The eight harness rows are `naive`, `tree_search`, `dual_check`, `time_budget`, `diagnostics`, `self_critic`, `grok_hybrid` and `gen2_fusion`. `results/w3-gen2_fusion-off-critic-20.json` is that same harness with `PLE_ARENA_GEN2_OFF=critic`, which skips the critic file set. Any other `results/w3-<name>-20.json` is an extra row, so a later ws run can add one without a code change.
+
+The board lists `mean_score` and the summed `input_tokens` and `output_tokens` from each run. It does not write the files when `gen2_fusion` is not above `grok_hybrid`, or when the critic-off run is not below `gen2_fusion`. `bash scripts/w3-scripted-scoreboard.sh` reruns the nine scripted runs and then this command. It does not call a model API.
+
 ## Later: the real evaluator
 
 A thin adapter will wrap any `Harness` in the PLE WebSocket server (`serve.py`, built on the kit's `taskbridge.py`) and a `ModelClient` over the `MODEL_*` variables. That adapter is a later wave's job. Nothing in the interface should need to change for it.

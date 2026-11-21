@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import os
 import shlex
 from collections.abc import Mapping
 from enum import Enum
 from typing import Any
 
+from ple_arena.harnesses.gen2_fusion.policy import Branch, policy_from_env
 from ple_arena.harnesses.gen2_fusion.spec import TaskSpec, critique, model_overlay, parse_spec, score_files
 from ple_arena.harnesses.grok_hybrid import HARNESS as PARENT
 from ple_arena.interface import Bridge, Clock, ModelClient, ModelReply, Outcome, TaskMessage
@@ -41,6 +43,7 @@ class Gen2Fusion:
     name = "gen2_fusion"
 
     async def run(self, task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        policy = policy_from_env(os.environ)
         phase = Phase.SOLVE
         await bridge.log(phase.value)
         one_reply = OneReply(model)
@@ -54,17 +57,17 @@ class Gen2Fusion:
         await bridge.log(phase.value)
         reply = "" if one_reply.reply is None or one_reply.reply.content is None else one_reply.reply.content
         parent_files = await _read(bridge, spec.paths)
-        candidates = {
-            "parent": parent_files,
-            "model": model_overlay(parent_files, reply, spec),
-            "critic": critique(parent_files, reply, spec),
-        }
+        candidates: dict[str, Mapping[str, bytes]] = {"parent": parent_files}
+        if policy.allows(Branch.MODEL):
+            candidates["model"] = model_overlay(parent_files, reply, spec)
+        if policy.allows(Branch.CRITIC):
+            candidates["critic"] = critique(parent_files, reply, spec)
         scores = {name: score_files(files, spec) for name, files in candidates.items()}
         winner = max(scores, key=lambda name: (scores[name], _PRIORITY[name]))
         await _record(bridge, spec, candidates, winner)
         phase = Phase.SEAL
         await _place(bridge, candidates[winner])
-        detail = " ".join(f"{name}={scores[name]}" for name in ("parent", "model", "critic"))
+        detail = " ".join(f"{name}={scores[name]}" for name in ("parent", "model", "critic") if name in scores)
         await bridge.log(f"{phase.value} kept {winner} {detail}")
         return Outcome(
             final_message=f"{solved.final_message}\nBranch scores: {detail}. Kept {winner}.",
@@ -108,12 +111,13 @@ async def _record(
 ) -> None:
     ok = await _repo(bridge)
     ok = ok and await _snapshot(bridge, spec.paths, "parent")
-    ok = ok and await _advance(bridge, spec.paths, candidates["model"], "model")
-    ok = ok and await _ok(bridge, "git checkout parent")
-    ok = ok and await _ok(bridge, "git checkout -B critic")
-    if ok:
-        await _place(bridge, candidates["critic"])
-        ok = await _commit(bridge, spec.paths, "critic")
+    if ok and "model" in candidates:
+        ok = await _advance(bridge, spec.paths, candidates["model"], "model")
+    if ok and "critic" in candidates:
+        ok = await _ok(bridge, "git checkout parent") and await _ok(bridge, "git checkout -B critic")
+        if ok:
+            await _place(bridge, candidates["critic"])
+            ok = await _commit(bridge, spec.paths, "critic")
     if ok:
         await _ok(bridge, f"git checkout {shlex.quote(winner)}")
 
