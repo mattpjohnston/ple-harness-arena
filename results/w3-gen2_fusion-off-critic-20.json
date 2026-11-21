@@ -1,15 +1,15 @@
 {
-  "run_id": "2026-11-21T1801Z-gen2_fusion-scripted",
+  "run_id": "2026-11-21T1824Z-gen2_fusion-scripted-off-critic",
   "harness": "gen2_fusion",
-  "commit": "7b866b5a55dbcaf0256257e5ae9f6b21c33dd056",
+  "commit": "def4a62cebd3f9850f94998398f72d5d80bcfefb",
   "model": "scripted",
   "tasks": [
     {
       "id": "beam-hidden-deflection",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.175741,
-      "first_valid_deliverable_sec": 1.0976,
+      "seconds": 1.176183,
+      "first_valid_deliverable_sec": 1.09763,
       "input_tokens": 41,
       "output_tokens": 21,
       "error": null
@@ -18,8 +18,8 @@
       "id": "borehole-summary",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.232127,
-      "first_valid_deliverable_sec": 1.150344,
+      "seconds": 1.228106,
+      "first_valid_deliverable_sec": 1.146757,
       "input_tokens": 47,
       "output_tokens": 27,
       "error": null
@@ -28,8 +28,8 @@
       "id": "cantilever-mesh",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.144588,
-      "first_valid_deliverable_sec": 1.068972,
+      "seconds": 1.159398,
+      "first_valid_deliverable_sec": 1.080939,
       "input_tokens": 43,
       "output_tokens": 23,
       "error": null
@@ -38,8 +38,8 @@
       "id": "catalogue-valve-schedule",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.153064,
-      "first_valid_deliverable_sec": 1.075969,
+      "seconds": 1.174176,
+      "first_valid_deliverable_sec": 1.095768,
       "input_tokens": 59,
       "output_tokens": 6,
       "error": null
@@ -48,8 +48,8 @@
       "id": "clearance-false-pass",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.197239,
-      "first_valid_deliverable_sec": 1.11776,
+      "seconds": 1.165674,
+      "first_valid_deliverable_sec": 1.087488,
       "input_tokens": 33,
       "output_tokens": 6,
       "error": null
@@ -58,8 +58,8 @@
       "id": "dispatch-no-pulp",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.155546,
-      "first_valid_deliverable_sec": 1.077748,
+      "seconds": 1.170159,
+      "first_valid_deliverable_sec": 1.091089,
       "input_tokens": 44,
       "output_tokens": 24,
       "error": null
@@ -68,8 +68,8 @@
       "id": "drawing-revision-b1",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.155897,
-      "first_valid_deliverable_sec": 1.077068,
+      "seconds": 1.196617,
+      "first_valid_deliverable_sec": 1.116713,
       "input_tokens": 16,
       "output_tokens": 44,
       "error": null
@@ -78,8 +78,8 @@
       "id": "feeder-memo",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.162409,
-      "first_valid_deliverable_sec": 1.082656,
+      "seconds": 1.161436,
+      "first_valid_deliverable_sec": 1.081748,
       "input_tokens": 51,
       "output_tokens": 8,
       "error": null
@@ -88,8 +88,8 @@
       "id": "ifc-column-schema",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.150368,
-      "first_valid_deliverable_sec": 1.14062,
+      "seconds": 1.168459,
+      "first_valid_deliverable_sec": 1.157814,
       "input_tokens": 77,
       "output_tokens": 19,
       "error": null
@@ -98,8 +98,8 @@
       "id": "mcp-boring-log",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.154649,
-      "first_valid_deliverable_sec": 1.076518,
+      "seconds": 1.169199,
+      "first_valid_deliverable_sec": 1.091284,
       "input_tokens": 44,
       "output_tokens": 6,
       "error": null
@@ -108,8 +108,8 @@
       "id": "mix-short-deadline",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.151467,
-      "first_valid_deliverable_sec": 1.073524,
+      "seconds": 1.191776,
+      "first_valid_deliverable_sec": 1.111634,
       "input_tokens": 45,
       "output_tokens": 25,
       "error": null
@@ -118,8 +118,8 @@
       "id": "package-early-stop",
       "score": 0.333333,
       "hard_constraints_met": false,
-      "seconds": 1.157145,
-      "first_valid_deliverable_sec": 1.078424,
+      "seconds": 1.176439,
+      "first_valid_deliverable_sec": 1.091906,
       "input_tokens": 85,
       "output_tokens": 6,
       "error": null
@@ -128,8 +128,8 @@
       "id": "pandas-peak-demand",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.153176,
-      "first_valid_deliverable_sec": 1.074466,
+      "seconds": 1.231475,
+      "first_valid_deliverable_sec": 1.144325,
       "input_tokens": 54,
       "output_tokens": 6,
       "error": null
@@ -138,8 +138,8 @@
       "id": "pdf-rebar-schedule",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.152856,
-      "first_valid_deliverable_sec": 1.074716,
+      "seconds": 1.263281,
+      "first_valid_deliverable_sec": 1.184819,
       "input_tokens": 43,
       "output_tokens": 6,
       "error": null
@@ -148,8 +148,8 @@
       "id": "pump-units",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.162616,
-      "first_valid_deliverable_sec": 1.08492,
+      "seconds": 1.166342,
+      "first_valid_deliverable_sec": 1.086231,
       "input_tokens": 42,
       "output_tokens": 22,
       "error": null
@@ -158,8 +158,8 @@
       "id": "runoff-workbook",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.14603,
-      "first_valid_deliverable_sec": 1.067325,
+      "seconds": 1.171218,
+      "first_valid_deliverable_sec": 1.09171,
       "input_tokens": 50,
       "output_tokens": 8,
       "error": null
@@ -168,8 +168,8 @@
       "id": "shaft-optim-loop",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.145169,
-      "first_valid_deliverable_sec": 1.067013,
+      "seconds": 1.171566,
+      "first_valid_deliverable_sec": 1.088313,
       "input_tokens": 40,
       "output_tokens": 20,
       "error": null
@@ -178,8 +178,8 @@
       "id": "shapely-flood-clip",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.152379,
-      "first_valid_deliverable_sec": 1.073386,
+      "seconds": 1.174029,
+      "first_valid_deliverable_sec": 1.094798,
       "input_tokens": 36,
       "output_tokens": 4,
       "error": null
@@ -188,8 +188,8 @@
       "id": "trench-cost-bound",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.159176,
-      "first_valid_deliverable_sec": 1.082567,
+      "seconds": 1.179431,
+      "first_valid_deliverable_sec": 1.095878,
       "input_tokens": 97,
       "output_tokens": 8,
       "error": null
@@ -198,12 +198,13 @@
       "id": "vessel-thickness",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.160867,
-      "first_valid_deliverable_sec": 1.084091,
+      "seconds": 1.211398,
+      "first_valid_deliverable_sec": 1.132845,
       "input_tokens": 46,
       "output_tokens": 26,
       "error": null
     }
   ],
-  "mean_score": 0.966667
+  "mean_score": 0.966667,
+  "gen2_off": "critic"
 }

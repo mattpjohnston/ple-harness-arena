@@ -7,15 +7,15 @@ These means are not the ple-bench.com hidden-set band.
 
 | name | mean_score | input_tokens | output_tokens | harness | commit |
 | --- | --- | --- | --- | --- | --- |
-| naive | 0.866667 | 993 | 315 | naive | 7b866b5a55dbcaf0256257e5ae9f6b21c33dd056 |
-| tree_search | 0.097500 | 948 | 290 | tree_search | 7b866b5a55dbcaf0256257e5ae9f6b21c33dd056 |
-| dual_check | 0.102500 | 993 | 315 | dual_check | 7b866b5a55dbcaf0256257e5ae9f6b21c33dd056 |
-| time_budget | 0.097500 | 993 | 315 | time_budget | 7b866b5a55dbcaf0256257e5ae9f6b21c33dd056 |
-| diagnostics | 0.000000 | 993 | 315 | diagnostics | 7b866b5a55dbcaf0256257e5ae9f6b21c33dd056 |
-| self_critic | 0.000000 | 993 | 315 | self_critic | 7b866b5a55dbcaf0256257e5ae9f6b21c33dd056 |
-| grok_hybrid | 0.916667 | 993 | 315 | grok_hybrid | 7b866b5a55dbcaf0256257e5ae9f6b21c33dd056 |
-| gen2_fusion | 1.000000 | 993 | 315 | gen2_fusion | 7b866b5a55dbcaf0256257e5ae9f6b21c33dd056 |
-| gen2_fusion-off-critic | 0.966667 | 993 | 315 | gen2_fusion | 7b866b5a55dbcaf0256257e5ae9f6b21c33dd056 |
+| naive | 0.866667 | 993 | 315 | naive | def4a62cebd3f9850f94998398f72d5d80bcfefb |
+| tree_search | 0.097500 | 948 | 290 | tree_search | def4a62cebd3f9850f94998398f72d5d80bcfefb |
+| dual_check | 0.102500 | 993 | 315 | dual_check | def4a62cebd3f9850f94998398f72d5d80bcfefb |
+| time_budget | 0.097500 | 993 | 315 | time_budget | def4a62cebd3f9850f94998398f72d5d80bcfefb |
+| diagnostics | 0.000000 | 993 | 315 | diagnostics | def4a62cebd3f9850f94998398f72d5d80bcfefb |
+| self_critic | 0.000000 | 993 | 315 | self_critic | def4a62cebd3f9850f94998398f72d5d80bcfefb |
+| grok_hybrid | 0.916667 | 993 | 315 | grok_hybrid | def4a62cebd3f9850f94998398f72d5d80bcfefb |
+| gen2_fusion | 1.000000 | 993 | 315 | gen2_fusion | def4a62cebd3f9850f94998398f72d5d80bcfefb |
+| gen2_fusion-off-critic | 0.966667 | 993 | 315 | gen2_fusion | def4a62cebd3f9850f94998398f72d5d80bcfefb |
 
 gen2_fusion mean_score 1.000000 is above grok_hybrid 0.916667.
 gen2_fusion-off-critic mean_score 0.966667 is below gen2_fusion 1.000000.

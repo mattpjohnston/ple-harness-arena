@@ -2,7 +2,7 @@
 
 This repo compares agent harness designs on a synthetic suite of 20 tasks. The tasks and graders are written here. No PLE dev task, hidden prompt, or grader from the benchmark is in git.
 
-The numbers below are one scripted run of that suite at commit `7b866b5a55dbcaf0256257e5ae9f6b21c33dd056`. The command was `uv run python -m ple_arena.suite run --harness <name> --model scripted`. No model API was called. No run against the PLE dev set or the hidden set has been done in this repo.
+The numbers below are the scripted run at commit `def4a62cebd3f9850f94998398f72d5d80bcfefb`. The command was `uv run python -m ple_arena.suite run --harness <name> --model scripted`. A prior run at `7b866b5a55dbcaf0256257e5ae9f6b21c33dd056` produced the same means and the same token totals. No model API was called. No run against the PLE dev set or the hidden set has been done in this repo.
 
 The licence is Apache-2.0. See `LICENSE`.
 
@@ -73,10 +73,12 @@ The suite's own failure modes are listed in `suite/README.md`. The scripted fail
 
 The public Opus 5.5 band of 0.464 to 0.486 is a hidden-set score from ple-bench.com. The means on this page are scripted runs of the synthetic suite. `gen2_fusion` at 1.0 means every synthetic grader passed on this run.
 
-The gap from `grok_hybrid` to `gen2_fusion` is 0.083333, from the two tasks above. The critic ablation removes 0.033333 of that, all of it on `package-early-stop`. Both of those tasks have a 21600 second budget, and the runs finish in seconds, so the scores are the files the graders read. This was one scripted trial. The fixtures and graders are fixed.
+The gap from `grok_hybrid` to `gen2_fusion` is 0.083333, from the two tasks above. The critic ablation removes 0.033333 of that, all of it on `package-early-stop`. Both of those tasks have a 21600 second budget, and the runs finish in seconds, so the scores come from the graded files. Two scripted runs on this machine produced the same means and the same token totals. The fixtures and graders are fixed.
 
 ## A later ws run
 
 ws already has `ple-glm-scoreboard.sh` and `ple-claude-ablation.sh` under the engineer briefs tree. This repo does not call them and does not call a model API.
 
-A later run can add a row by writing `results/w3-<name>-20.json` in the same shape as the other run files, then running `uv run python -m ple_arena.suite scoreboard`. The command keeps the nine rows above and appends any other `w3-*-20.json` file. It still refuses to write the board when `gen2_fusion` is not above `grok_hybrid`, or when `gen2_fusion-off-critic` is not below `gen2_fusion`.
+An extra row has to be a scripted run of these same 20 tasks, saved as `results/w3-<name>-20.json`, then `uv run python -m ple_arena.suite scoreboard`. The command keeps the nine rows above and appends that file. It refuses a file whose `model` is not `scripted`. It also refuses to write the board when `gen2_fusion` is not above `grok_hybrid`, or when `gen2_fusion-off-critic` is not below `gen2_fusion`. A real-model file from those ws scripts is not a row yet.
+
+The critic-off run file records `gen2_off` as `critic`. Its `run_id` ends in `-off-critic`. The full `gen2_fusion` file has neither.
