@@ -16,7 +16,7 @@ Every harness in this repo implements one contract, and the stress suite runs an
 - A harness lives in `src/ple_arena/harnesses/<name>/` and exposes `HARNESS` in its `__init__.py`. Names: `tree_search`, `dual_check`, `time_budget`, `diagnostics`, `self_critic` for harnesses (a) to (e).
 - A harness may import from `ple_arena.interface`, `ple_arena.testing` (tests only), the standard library and its own package. It may import another harness's package only once that harness is merged to main.
 - Shared helpers that two or more merged harnesses need move to `src/ple_arena/common/` in their own PR.
-- Third-party dependencies go in `pyproject.toml` under an optional group named after the harness (for example `[project.optional-dependencies] dual_check = ["sympy"]`), so one harness cannot break another's install. They must be pure Python or ship manylinux wheels for Python 3.11 and 3.12, because the task containers run those versions.
+- Third-party dependencies go in `pyproject.toml` under a dependency group named after the harness (for example `[dependency-groups] dual_check = ["sympy"]`), so CI's `uv sync --all-groups` installs them and each harness's needs stay listed apart. They must be pure Python or ship manylinux wheels for Python 3.11 and 3.12, because the task containers run those versions.
 
 ## Rules every harness follows
 
