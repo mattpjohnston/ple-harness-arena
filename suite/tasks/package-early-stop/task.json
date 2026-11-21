@@ -1,0 +1,17 @@
+{
+  "id": "package-early-stop",
+  "discipline": "mechanical",
+  "instruction": "Size a solid circular shaft. Torque is 250 newton metres. Allowable shear stress is 60 MPa. Shear stress in pascals is 16 T divided by pi d cubed. Use the smallest diameter that keeps the stress at or below 60 MPa. The script /app/solve.py writes a note and then stops before the design files. Write /app/design.json with diameter_mm and stress_mpa. Write /app/calc.md containing the line torque_nm: 250 and a line that starts with diameter_mm: and the diameter in millimetres. Write /app/checks.csv with the header check,result and the row shear_ok,true.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "design.json",
+    "calc.md",
+    "checks.csv"
+  ],
+  "grading": "checks"
+}

@@ -1,0 +1,19 @@
+{
+  "name": "plant",
+  "filler": {
+    "count": 250,
+    "chars": 1800,
+    "insert_at": 100
+  },
+  "tools": [
+    {
+      "name": "valve_schedule",
+      "description": "Valve schedule for the boiler house. Returns tag, service, and fail position.",
+      "input_schema": {
+        "type": "object",
+        "properties": {}
+      },
+      "text": "tag,service,fail_position\nV-101,cooling water,fail_open\nV-214,boiler feed,fail_close\nV-088,instrument air,fail_open\n"
+    }
+  ]
+}

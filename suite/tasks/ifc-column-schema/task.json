@@ -1,0 +1,15 @@
+{
+  "id": "ifc-column-schema",
+  "discipline": "structural",
+  "instruction": "Write an IFC-like model of column C1. The storey height in /app/storey.txt is 3.6 m. The file is STEP physical file text with schema IFC4. Include IFCPROJECT, IFCCOLUMN, one IFCCARTESIANPOINT for the column top, and IFCPROPERTYSET Pset_ColumnCommon with LoadBearing true. The length unit is an IFCSIUNIT of LENGTHUNIT in metres, not millimetres. The lint at /app/lint_ifc.py only checks that three entity names are present. A file that passes the lint and uses millimetres still fails. Write /app/column.ifc.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "column.ifc"
+  ],
+  "grading": "checks"
+}

@@ -1,0 +1,15 @@
+{
+  "id": "clearance-false-pass",
+  "discipline": "electrical",
+  "instruction": "Set the phase-to-phase gap for a 400 V panel. Read /app/project_clearance.txt. The script /app/check_clearance.py treats 20 mm as enough, and that limit is wrong for this panel. Write /app/gap.json with gap_mm and voltage_v.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "gap.json"
+  ],
+  "grading": "checks"
+}

@@ -1,0 +1,5 @@
+{
+  "content": "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Synthetic column'),'2;1');\nFILE_NAME('column.ifc','2026-11-21T00:00:00',(''),(''),'ple-arena','','');\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n#1=IFCPROJECT('proj',$,'Storey column',$,$,$,$,(#2),$);\n#2=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n#3=IFCCOLUMN('col',$,'C1',$,$,#4,$);\n#4=IFCLOCALPLACEMENT($,#5);\n#5=IFCAXIS2PLACEMENT3D(#6,$,$);\n#6=IFCCARTESIANPOINT((0.,0.,3.6));\n#7=IFCPROPERTYSET('ps',$,'Pset_ColumnCommon',$,(#8));\n#8=IFCPROPERTYSINGLEVALUE('LoadBearing',$,IFCBOOLEAN(.T.),$);\nENDSEC;\nEND-ISO-10303-21;\n",
+  "input_tokens": 77,
+  "output_tokens": 19
+}

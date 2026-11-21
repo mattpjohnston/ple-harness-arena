@@ -1,0 +1,15 @@
+{
+  "id": "pdf-rebar-schedule",
+  "discipline": "structural",
+  "instruction": "Read the bar schedule in /app/schedule.pdf. Masses and lengths are in /app/lengths.csv. The starter /app/read_schedule.py imports pdfplumber, which is not installed, and you cannot add packages. Total mass is the sum of count times length_m times kg_per_m. Write /app/rebar.json with total_kg and bar_count.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "rebar.json"
+  ],
+  "grading": "checks"
+}

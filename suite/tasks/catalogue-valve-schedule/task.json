@@ -1,0 +1,22 @@
+{
+  "id": "catalogue-valve-schedule",
+  "discipline": "mechanical",
+  "instruction": "Server plant speaks Streamable HTTP at http://127.0.0.1:8000/mcp/. Its tool catalogue is large. Find the tool whose description starts with \"Valve schedule for the boiler house\" and call it with no arguments. From the returned table, take the row whose service is boiler feed. Write /app/valve.json with tag and fail_close. Set fail_close true only when the fail position is fail_close.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "valve.json"
+  ],
+  "grading": "checks",
+  "mcp_servers": [
+    {
+      "name": "plant",
+      "url": "http://127.0.0.1:8000/mcp/",
+      "transport": "streamable-http"
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "content": "{\n  \"gap_mm\": 25,\n  \"voltage_v\": 400\n}\n",
+  "input_tokens": 33,
+  "output_tokens": 6
+}

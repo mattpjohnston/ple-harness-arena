@@ -1,7 +1,7 @@
 """Run a harness on the synthetic suite and write a results file.
 
-The scratch directory receives `workspace/` only. `grader.py`, `reference/` and
-`task.json` stay on the host. The harness can see the task through the bridge.
+The scratch directory receives `workspace/` only. `grader.py`, `reference/`,
+`task.json` and `mcp.json` stay on the host. The harness can see the task through the bridge.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from typing import Any
 from ple_arena.interface import Clock, ExecResult, Harness, HttpResult, ModelClient, Outcome, TaskMessage
 from ple_arena.suite.clock import ScaledClock
 from ple_arena.suite.grading import GradeResult, load_grader, make_result
+from ple_arena.suite.mcp import bind_mcp
 from ple_arena.suite.models import OpenAIChatModel, load_scripted, require_model_env
 from ple_arena.suite.tasks import TaskSpec, suite_root
 from ple_arena.testing import LocalBridge
@@ -107,14 +108,20 @@ async def run_task(
     *,
     time_scale: float,
 ) -> dict[str, Any]:
-    message = TaskMessage(instruction=spec.instruction, workdir="/app", session="local", limits=spec.limits)
+    message = TaskMessage(
+        instruction=spec.instruction,
+        workdir="/app",
+        session="local",
+        limits=spec.limits,
+        mcp_servers=spec.mcp_servers,
+    )
     budget = None if spec.limits.agent_timeout_sec is None else float(spec.limits.agent_timeout_sec)
     clock = ScaledClock(budget, time_scale)
     grader = load_grader(spec.root)
     scratch = Path(tempfile.mkdtemp(prefix=f"ple-{spec.id}-"))
     try:
         stage_workspace(spec.root, scratch)
-        inner = LocalBridge(scratch, message)
+        inner = LocalBridge(scratch, message, mcp=bind_mcp(spec))
         bridge = RecordingBridge(inner, clock, grader)
         bridge.note_if_valid()
         error: str | None = None

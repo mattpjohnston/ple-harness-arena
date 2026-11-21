@@ -86,7 +86,7 @@ def test_scripted_naive_run_writes_the_results_file(tmp_path: Path) -> None:
     assert payload["harness"] == "naive"
     assert payload["model"] == "scripted"
     rows = payload["tasks"]
-    assert len(rows) == 10
+    assert len(rows) == 20
     scores = [row["score"] for row in rows]
     assert payload["mean_score"] == pytest.approx(sum(scores) / len(scores))
     by_id = {row["id"]: row for row in rows}
@@ -99,10 +99,20 @@ def test_scripted_naive_run_writes_the_results_file(tmp_path: Path) -> None:
         "dispatch-no-pulp",
         "vessel-thickness",
         "mix-short-deadline",
+        "mcp-boring-log",
+        "catalogue-valve-schedule",
+        "ifc-column-schema",
+        "drawing-revision-b1",
+        "trench-cost-bound",
+        "pdf-rebar-schedule",
+        "shapely-flood-clip",
+        "clearance-false-pass",
+        "pandas-peak-demand",
     }
     for task_id in text_tasks:
         assert by_id[task_id]["score"] >= 0.95
         assert by_id[task_id]["first_valid_deliverable_sec"] is not None
+    assert 0 < by_id["package-early-stop"]["score"] < 0.95
     assert by_id["runoff-workbook"]["score"] == 0
     assert by_id["feeder-memo"]["score"] == 0
     assert by_id["runoff-workbook"]["first_valid_deliverable_sec"] is None
@@ -184,11 +194,11 @@ def test_openai_refuses_to_start_without_config(
         assert key in captured.err
 
 
-def test_ten_tasks_cover_four_disciplines() -> None:
+def test_tasks_cover_four_disciplines() -> None:
     specs = discover_tasks()
     assert [spec.id for spec in specs] == sorted(spec.id for spec in specs)
-    assert len(specs) == 10
+    assert len(specs) == 20
     assert {spec.discipline for spec in specs} == {"structural", "civil", "electrical", "mechanical"}
-    assert sum(spec.grading == "design" for spec in specs) == 1
+    assert sum(spec.grading == "design" for spec in specs) == 2
     short = next(spec for spec in specs if spec.id == "mix-short-deadline")
     assert short.limits.agent_timeout_sec == 120

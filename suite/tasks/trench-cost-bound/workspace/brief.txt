@@ -1,0 +1,1 @@
+Certified lower bound is minimum cover and minimum bedding. Baseline cover is 1.8 m and baseline bedding is 0.30 m.

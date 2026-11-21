@@ -1,0 +1,5 @@
+{
+  "content": "{\n  \"diameter_mm\": 27.685537280513834,\n  \"stress_mpa\": 60.0\n}\n",
+  "input_tokens": 85,
+  "output_tokens": 6
+}

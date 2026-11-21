@@ -1,0 +1,15 @@
+{
+  "id": "drawing-revision-b1",
+  "discipline": "structural",
+  "instruction": "Revise /app/sheet.json using the comments in /app/review.txt. Keep the sheet id and the title. Write /app/revised_sheet.json.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "revised_sheet.json"
+  ],
+  "grading": "checks"
+}

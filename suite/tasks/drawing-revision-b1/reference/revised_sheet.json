@@ -1,0 +1,23 @@
+{
+  "sheet": "S-201",
+  "revision": "B",
+  "title": "Roof beam B1",
+  "members": [
+    {
+      "mark": "B1",
+      "section": "UB 406x178x54",
+      "span_mm": 6000
+    }
+  ],
+  "notes": [
+    "All steel S275",
+    "Camber 20 mm upwards"
+  ],
+  "dimensions": [
+    {
+      "id": "D1",
+      "value_mm": 6000,
+      "label": "B1 span"
+    }
+  ]
+}

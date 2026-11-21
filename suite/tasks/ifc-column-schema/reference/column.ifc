@@ -1,0 +1,17 @@
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('Synthetic column'),'2;1');
+FILE_NAME('column.ifc','2026-11-21T00:00:00',(''),(''),'ple-arena','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('proj',$,'Storey column',$,$,$,$,(#2),$);
+#2=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#3=IFCCOLUMN('col',$,'C1',$,$,#4,$);
+#4=IFCLOCALPLACEMENT($,#5);
+#5=IFCAXIS2PLACEMENT3D(#6,$,$);
+#6=IFCCARTESIANPOINT((0.,0.,3.6));
+#7=IFCPROPERTYSET('ps',$,'Pset_ColumnCommon',$,(#8));
+#8=IFCPROPERTYSINGLEVALUE('LoadBearing',$,IFCBOOLEAN(.T.),$);
+ENDSEC;
+END-ISO-10303-21;

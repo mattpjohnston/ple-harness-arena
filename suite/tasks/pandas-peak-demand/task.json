@@ -1,0 +1,15 @@
+{
+  "id": "pandas-peak-demand",
+  "discipline": "electrical",
+  "instruction": "Find the on-peak demand in /app/demand.csv. Columns are hour, demand_kw and on_peak. on_peak is 1 or 0. The peak is the maximum demand_kw among rows with on_peak 1, and the hour of that row. The starter /app/reduce.py imports pandas, which is not installed, and you cannot add packages. Write /app/peak.json with peak_kw and hour.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "peak.json"
+  ],
+  "grading": "checks"
+}
