@@ -1,7 +1,7 @@
 {
   "run_id": "2026-11-21T0533Z-tree_search-scripted",
   "harness": "tree_search",
-  "commit": "1b098089be2512fa5c6292ade2b28b43b73c631e",
+  "commit": "9a493a0fd50f14c60a312237a0ada5edee0444ac",
   "model": "scripted",
   "tasks": [
     {
