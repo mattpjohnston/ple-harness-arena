@@ -52,6 +52,9 @@ dev = [
 dual-check = [
     { name = "sympy" },
 ]
+grok-hybrid = [
+    { name = "sympy" },
+]
 
 [package.metadata]
 
@@ -62,6 +65,7 @@ dev = [
     { name = "ty", specifier = ">=0.0.1a1" },
 ]
 dual-check = [{ name = "sympy", specifier = ">=1.13" }]
+grok-hybrid = [{ name = "sympy", specifier = ">=1.13" }]
 
 [[package]]
 name = "pluggy"
