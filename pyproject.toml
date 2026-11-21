@@ -24,7 +24,7 @@ testpaths = ["tests", "src"]
 line-length = 120
 target-version = "py312"
 src = ["src", "tests"]
-extend-exclude = [".cursor", ".agents"]
+extend-exclude = [".cursor", ".agents", "docs/upstream"]
 
 [tool.ruff.lint]
 select = [
