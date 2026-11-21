@@ -1,0 +1,19 @@
+{
+  "run_id": "2026-11-21T0533Z-time_budget-scripted",
+  "harness": "time_budget",
+  "commit": "c3a37013bc17f1f165b40e0d2c163afa17e62c4e",
+  "model": "scripted",
+  "tasks": [
+    {
+      "id": "synthetic-beam-memo",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 10.0,
+      "first_valid_deliverable_sec": 0.0,
+      "input_tokens": 160,
+      "output_tokens": 88,
+      "error": null
+    }
+  ],
+  "mean_score": 1.0
+}
