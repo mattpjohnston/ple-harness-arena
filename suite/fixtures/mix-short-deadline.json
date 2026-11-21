@@ -1,0 +1,5 @@
+{
+  "content": "{\n  \"water_cement_ratio\": 0.5,\n  \"meets_max_0_45\": false\n}\n",
+  "input_tokens": 45,
+  "output_tokens": 25
+}
