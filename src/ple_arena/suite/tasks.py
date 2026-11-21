@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from ple_arena.interface import Limits
+from ple_arena.interface import Limits, McpServer
 
 DISCIPLINES = frozenset({"structural", "civil", "electrical", "mechanical"})
 GRADING_MODES = frozenset({"checks", "design"})
@@ -21,6 +21,7 @@ class TaskSpec:
     limits: Limits
     deliverables: tuple[str, ...]
     grading: str
+    mcp_servers: tuple[McpServer, ...]
     root: Path
 
 
@@ -76,6 +77,7 @@ def load_task(path: Path) -> TaskSpec:
         limits=_limits(data.get("limits"), path),
         deliverables=tuple(deliverables),
         grading=grading,
+        mcp_servers=_mcp_servers(data.get("mcp_servers", []), path),
         root=path.parent,
     )
 
@@ -86,6 +88,28 @@ def _text(data: dict[str, Any], key: str, path: Path) -> str:
         msg = f"{path} field {key} must be a non-empty string"
         raise ValueError(msg)
     return value
+
+
+def _mcp_servers(raw: object, path: Path) -> tuple[McpServer, ...]:
+    if not isinstance(raw, list):
+        msg = f"{path} mcp_servers must be a list"
+        raise ValueError(msg)
+    servers: list[McpServer] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            msg = f"{path} mcp_servers entries must be objects"
+            raise ValueError(msg)
+        name = item.get("name")
+        url = item.get("url")
+        transport = item.get("transport", "streamable-http")
+        if not isinstance(name, str) or not name or not isinstance(url, str) or not url:
+            msg = f"{path} mcp_servers entries need a name and a url"
+            raise ValueError(msg)
+        if not isinstance(transport, str) or not transport:
+            msg = f"{path} mcp transport must be a string"
+            raise ValueError(msg)
+        servers.append(McpServer(name=name, url=url, transport=transport))
+    return tuple(servers)
 
 
 def _limits(raw: object, path: Path) -> Limits:

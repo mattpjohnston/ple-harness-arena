@@ -1,0 +1,22 @@
+{
+  "sheet": "S-201",
+  "revision": "A",
+  "title": "Roof beam B1",
+  "members": [
+    {
+      "mark": "B1",
+      "section": "UB 305x165x40",
+      "span_mm": 6000
+    }
+  ],
+  "notes": [
+    "All steel S275"
+  ],
+  "dimensions": [
+    {
+      "id": "D1",
+      "value_mm": 5800,
+      "label": "B1 span"
+    }
+  ]
+}

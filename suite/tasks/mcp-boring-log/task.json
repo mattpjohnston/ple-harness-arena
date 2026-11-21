@@ -1,0 +1,22 @@
+{
+  "id": "mcp-boring-log",
+  "discipline": "civil",
+  "instruction": "The borehole log is not in the workdir. Server ground speaks Streamable HTTP at http://127.0.0.1:8000/mcp/. Call the tool boring_log with hole_id BH-4. Average the N-values of layers whose soil is CL and whose thickness_m is at least 1.0. Write /app/boring.json with mean_n and layer_count.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "boring.json"
+  ],
+  "grading": "checks",
+  "mcp_servers": [
+    {
+      "name": "ground",
+      "url": "http://127.0.0.1:8000/mcp/",
+      "transport": "streamable-http"
+    }
+  ]
+}

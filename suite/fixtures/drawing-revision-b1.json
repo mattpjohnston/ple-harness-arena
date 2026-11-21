@@ -1,0 +1,5 @@
+{
+  "content": "{\n  \"sheet\": \"S-201\",\n  \"revision\": \"B\",\n  \"title\": \"Roof beam B1\",\n  \"members\": [\n    {\n      \"mark\": \"B1\",\n      \"section\": \"UB 406x178x54\",\n      \"span_mm\": 6000\n    }\n  ],\n  \"notes\": [\n    \"All steel S275\",\n    \"Camber 20 mm upwards\"\n  ],\n  \"dimensions\": [\n    {\n      \"id\": \"D1\",\n      \"value_mm\": 6000,\n      \"label\": \"B1 span\"\n    }\n  ]\n}\n",
+  "input_tokens": 16,
+  "output_tokens": 44
+}

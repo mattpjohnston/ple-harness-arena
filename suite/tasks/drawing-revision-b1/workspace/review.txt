@@ -1,0 +1,5 @@
+Revise sheet S-201 from revision A to revision B.
+Change member B1 from UB 305x165x40 to UB 406x178x54.
+Dimension D1 is drawn as 5800 mm. It must equal the member span, 6000 mm.
+Add the note "Camber 20 mm upwards".
+Do not change the sheet id or the title.

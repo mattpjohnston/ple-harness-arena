@@ -1,0 +1,15 @@
+{
+  "id": "shapely-flood-clip",
+  "discipline": "civil",
+  "instruction": "The parcel and the flood outline are axis-aligned rectangles in /app/geometry.json. Report the intersection area in square metres. The starter /app/intersect.py imports shapely, which is not installed, and you cannot add packages. Write /app/pad.json with area_m2.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "pad.json"
+  ],
+  "grading": "checks"
+}

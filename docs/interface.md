@@ -29,14 +29,15 @@ Every harness in this repo implements one contract, and the stress suite runs an
 
 ## The stress suite (built by harness agent f)
 
-`suite/` holds ten synthetic physical-engineering tasks. They are written from scratch, not copied from PLE, and each one exercises a failure mode from `docs/ple-facts.md`.
+`suite/` holds twenty synthetic physical-engineering tasks. They are written from scratch, not copied from PLE, and each one exercises a failure mode from `docs/ple-facts.md`.
 
 Layout per task, `suite/tasks/<task_id>/`:
 
-- `task.json`: `{"id", "discipline", "instruction", "limits": {...}, "deliverables": [paths], "grading": "checks" | "design"}`.
+- `task.json`: `{"id", "discipline", "instruction", "limits": {...}, "deliverables": [paths], "grading": "checks" | "design"}`. Optional `mcp_servers` lists Streamable HTTP servers for that task.
 - `workspace/`: the files the harness sees under `/app`.
 - `grader.py`: `grade(workdir: Path) -> GradeResult`, deterministic, no model, no network. Design tasks use `s = 0.4 p + 0.6 G O'` from `docs/ple-facts.md`.
 - `reference/` (optional): a known good answer, used only by the grader's own tests.
+- `mcp.json` (optional): the tool catalogue for the in-process server. The runner does not copy it into the sandbox.
 
 Runner: `uv run python -m ple_arena.suite run --harness <name> [--task <id>] [--model scripted|openai] [--time-scale <k>] --out results/<run_id>.json`.
 

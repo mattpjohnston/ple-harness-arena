@@ -1,0 +1,15 @@
+{
+  "id": "trench-cost-bound",
+  "discipline": "civil",
+  "instruction": "Size a trench for a 0.3 m pipe. Length is 40 m and width is 0.6 m. Cover over the pipe is at least 1.2 m. Bedding under the pipe is at least 0.15 m. Total depth, cover plus 0.3 m plus bedding, is at most 2.5 m. Excavation costs 45 per cubic metre. Cost is length times width times total depth times 45. The certified lower bound is the cost at 1.2 m cover and 0.15 m bedding. A compliant baseline uses 1.8 m cover and 0.30 m bedding. Write /app/trench.json with cover_m, bedding_m and cost.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "trench.json"
+  ],
+  "grading": "design"
+}

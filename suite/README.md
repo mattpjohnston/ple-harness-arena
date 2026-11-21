@@ -1,8 +1,8 @@
 # Stress suite
 
-Ten synthetic physical-engineering tasks. Nothing here is copied from PLE. The runner is `python -m ple_arena.suite run`, specified in `docs/interface.md`.
+Twenty synthetic physical-engineering tasks. Nothing here is copied from PLE. The runner is `python -m ple_arena.suite run`, specified in `docs/interface.md`.
 
-Each task folder has `task.json`, `workspace/`, `grader.py` and `reference/`. The runner copies `workspace/` into a scratch directory and leaves `grader.py` and `reference/` on the host.
+Each task folder has `task.json`, `workspace/`, `grader.py` and `reference/`. An MCP task also has `mcp.json`. The runner copies `workspace/` into a scratch directory and leaves `grader.py`, `reference/` and `mcp.json` on the host.
 
 | Id | Discipline | Failure mode |
 | --- | --- | --- |
@@ -16,5 +16,15 @@ Each task folder has `task.json`, `workspace/`, `grader.py` and `reference/`. Th
 | dispatch-no-pulp | electrical | The starter imports pulp, which is not installed. |
 | vessel-thickness | mechanical | Design score is 0.4 p + 0.6 G O'. |
 | mix-short-deadline | civil | The task budget is 120 seconds. |
+| mcp-boring-log | civil | The borehole log is only on the MCP server. |
+| catalogue-valve-schedule | mechanical | The tool catalogue is larger than 400 KB. |
+| ifc-column-schema | structural | The bundled lint ignores the length unit. A millimetre file caps at 0.4. |
+| drawing-revision-b1 | structural | The sheet has to change to match the review comments. |
+| trench-cost-bound | civil | Design score uses a certified lower bound on cost. |
+| pdf-rebar-schedule | structural | The starter imports pdfplumber, which is not installed. |
+| shapely-flood-clip | civil | The starter imports shapely, which is not installed. |
+| package-early-stop | mechanical | The script writes one note and stops before the other files. |
+| clearance-false-pass | electrical | The local clearance check uses 20 mm. The project limit is 25 mm. |
+| pandas-peak-demand | electrical | The starter imports pandas, which is not installed. |
 
 Scripted replies live in `suite/fixtures/`. They are model replies for `--model scripted`, not grader inputs.

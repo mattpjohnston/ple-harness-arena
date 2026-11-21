@@ -1,0 +1,25 @@
+{
+  "name": "ground",
+  "tools": [
+    {
+      "name": "boring_log",
+      "description": "Soil layers for one borehole.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "hole_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "hole_id"
+        ],
+        "additionalProperties": false
+      },
+      "arguments": {
+        "hole_id": "BH-4"
+      },
+      "text": "hole_id,soil,thickness_m,n\nBH-4,SM,1.2,8\nBH-4,CL,2.4,12\nBH-4,CL,0.6,30\nBH-4,CL,1.5,18\nBH-4,SP,3.0,25\n"
+    }
+  ]
+}
