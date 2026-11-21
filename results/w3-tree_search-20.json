@@ -1,0 +1,209 @@
+{
+  "run_id": "2026-11-21T1800Z-tree_search-scripted",
+  "harness": "tree_search",
+  "commit": "7b866b5a55dbcaf0256257e5ae9f6b21c33dd056",
+  "model": "scripted",
+  "tasks": [
+    {
+      "id": "beam-hidden-deflection",
+      "score": 0.1,
+      "hard_constraints_met": false,
+      "seconds": 0.030612,
+      "first_valid_deliverable_sec": 0.000876,
+      "input_tokens": 41,
+      "output_tokens": 21,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "borehole-summary",
+      "score": 0.0,
+      "hard_constraints_met": false,
+      "seconds": 0.031853,
+      "first_valid_deliverable_sec": null,
+      "input_tokens": 47,
+      "output_tokens": 27,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "cantilever-mesh",
+      "score": 0.1,
+      "hard_constraints_met": false,
+      "seconds": 0.030276,
+      "first_valid_deliverable_sec": 0.000656,
+      "input_tokens": 43,
+      "output_tokens": 23,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "catalogue-valve-schedule",
+      "score": 0.2,
+      "hard_constraints_met": false,
+      "seconds": 0.029439,
+      "first_valid_deliverable_sec": 0.000959,
+      "input_tokens": 59,
+      "output_tokens": 6,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "clearance-false-pass",
+      "score": 0.1,
+      "hard_constraints_met": false,
+      "seconds": 0.031337,
+      "first_valid_deliverable_sec": 0.000812,
+      "input_tokens": 33,
+      "output_tokens": 6,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "dispatch-no-pulp",
+      "score": 0.1,
+      "hard_constraints_met": false,
+      "seconds": 0.028874,
+      "first_valid_deliverable_sec": 0.000628,
+      "input_tokens": 44,
+      "output_tokens": 24,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "drawing-revision-b1",
+      "score": 0.1,
+      "hard_constraints_met": false,
+      "seconds": 0.030251,
+      "first_valid_deliverable_sec": 0.000839,
+      "input_tokens": 16,
+      "output_tokens": 44,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "feeder-memo",
+      "score": 0.0,
+      "hard_constraints_met": false,
+      "seconds": 0.031278,
+      "first_valid_deliverable_sec": null,
+      "input_tokens": 51,
+      "output_tokens": 8,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "ifc-column-schema",
+      "score": 0.0,
+      "hard_constraints_met": false,
+      "seconds": 0.030504,
+      "first_valid_deliverable_sec": null,
+      "input_tokens": 77,
+      "output_tokens": 19,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "mcp-boring-log",
+      "score": 0.2,
+      "hard_constraints_met": false,
+      "seconds": 0.028771,
+      "first_valid_deliverable_sec": 0.000682,
+      "input_tokens": 44,
+      "output_tokens": 6,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "mix-short-deadline",
+      "score": 0.15,
+      "hard_constraints_met": false,
+      "seconds": 0.021118,
+      "first_valid_deliverable_sec": 0.000497,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "error": null
+    },
+    {
+      "id": "package-early-stop",
+      "score": 0.1,
+      "hard_constraints_met": false,
+      "seconds": 0.030575,
+      "first_valid_deliverable_sec": 0.000856,
+      "input_tokens": 85,
+      "output_tokens": 6,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "pandas-peak-demand",
+      "score": 0.15,
+      "hard_constraints_met": false,
+      "seconds": 0.028884,
+      "first_valid_deliverable_sec": 0.000817,
+      "input_tokens": 54,
+      "output_tokens": 6,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "pdf-rebar-schedule",
+      "score": 0.2,
+      "hard_constraints_met": false,
+      "seconds": 0.030077,
+      "first_valid_deliverable_sec": 0.000943,
+      "input_tokens": 43,
+      "output_tokens": 6,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "pump-units",
+      "score": 0.1,
+      "hard_constraints_met": false,
+      "seconds": 0.029229,
+      "first_valid_deliverable_sec": 0.000529,
+      "input_tokens": 42,
+      "output_tokens": 22,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "runoff-workbook",
+      "score": 0.0,
+      "hard_constraints_met": false,
+      "seconds": 0.029273,
+      "first_valid_deliverable_sec": null,
+      "input_tokens": 50,
+      "output_tokens": 8,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "shaft-optim-loop",
+      "score": 0.1,
+      "hard_constraints_met": false,
+      "seconds": 0.029799,
+      "first_valid_deliverable_sec": 0.000659,
+      "input_tokens": 40,
+      "output_tokens": 20,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "shapely-flood-clip",
+      "score": 0.1,
+      "hard_constraints_met": false,
+      "seconds": 0.029342,
+      "first_valid_deliverable_sec": 0.000831,
+      "input_tokens": 36,
+      "output_tokens": 4,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "trench-cost-bound",
+      "score": 0.1,
+      "hard_constraints_met": false,
+      "seconds": 0.02887,
+      "first_valid_deliverable_sec": 0.000544,
+      "input_tokens": 97,
+      "output_tokens": 8,
+      "error": "ScriptedModel ran out of replies"
+    },
+    {
+      "id": "vessel-thickness",
+      "score": 0.05,
+      "hard_constraints_met": false,
+      "seconds": 0.029372,
+      "first_valid_deliverable_sec": 0.000569,
+      "input_tokens": 46,
+      "output_tokens": 26,
+      "error": "ScriptedModel ran out of replies"
+    }
+  ],
+  "mean_score": 0.0975
+}
