@@ -1,0 +1,175 @@
+import asyncio
+import json
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from ple_arena.harnesses.grok_hybrid import HARNESS
+from ple_arena.interface import Harness, ModelReply, TaskMessage
+from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
+
+_MOMENT = {
+    "name": "moment",
+    "expression": "F * L",
+    "bindings": {"F": "10*kN", "L": "2*m"},
+    "units": "N*m",
+    "script": "print(20)",
+    "script_units": "kN*m",
+    "tolerance_rel": 1e-6,
+    "tolerance_abs": 1e-9,
+    "explanation": "",
+}
+
+
+def test_harness_satisfies_the_contract() -> None:
+    assert isinstance(HARNESS, Harness)
+    assert HARNESS.name == "grok_hybrid"
+
+
+def test_scripted_run_writes_the_deliverable_and_reports_usage(tmp_path: Path) -> None:
+    task, bridge, clock = _task(tmp_path, "Deliverable: /app/calc.md\n\nMoment of a 10 kN force on a 2 m lever.\n")
+    seen: dict[str, str] = {}
+
+    def first(messages: list[dict[str, Any]]) -> ModelReply:
+        del messages
+        seen["draft"] = (tmp_path / "calc.md").read_text()
+        return _reply(_body(_MOMENT), 11, 7)
+
+    model = ScriptedModel([first])
+    outcome = asyncio.run(HARNESS.run(task, bridge, model, clock))
+
+    delivered = (tmp_path / "calc.md").read_text()
+    assert "Cross-check draft" in seen["draft"]
+    assert "figure: 20000 N*m" in delivered
+    assert "symbolic: 20000 N*m" in delivered
+    assert "numerical: 20000 N*m" in delivered
+    assert "tolerance_rel: 1e-06" in delivered
+    assert "tolerance_abs: 1e-09" in delivered
+    assert outcome.final_message.startswith("dual_check wrote /app/calc.md.")
+    assert "figure 20000 N*m" in outcome.final_message
+    assert outcome.error is None
+    _assert_usage(bridge, model, [("scripted", 11, 7, 0)])
+
+
+def test_disagreement_is_sent_back_and_the_corrected_value_is_delivered(tmp_path: Path) -> None:
+    task, bridge, clock = _task(tmp_path, "Deliverable: /app/calc.md\n\nReport the moment.\n")
+    wrong = {**_MOMENT, "units": "kN*m", "script": "print(15)", "script_units": "kN*m"}
+    fixed = {**_MOMENT, "units": "kN*m", "script": "print(20)", "script_units": "kN*m"}
+    model = ScriptedModel([_reply(_body(wrong), 4, 4), _reply(_body(fixed), 6, 5)])
+
+    outcome = asyncio.run(HARNESS.run(task, bridge, model, clock))
+
+    sent_back = "\n".join(str(message.get("content", "")) for message in model.calls[1])
+    assert "Conflict on moment" in sent_back
+    assert "symbolic 20 kN*m" in sent_back
+    assert "numerical 15 kN*m" in sent_back
+    delivered = (tmp_path / "calc.md").read_text()
+    assert "figure: 20 kN*m" in delivered
+    assert "15" not in delivered
+    assert "figure 20 kN*m" in outcome.final_message
+    _assert_usage(bridge, model, [("scripted", 4, 4, 0), ("scripted", 6, 5, 0)])
+
+
+def test_unit_mismatch_never_reaches_the_deliverable(tmp_path: Path) -> None:
+    instruction = "Deliverable: /app/calc.md\nDeliverable: /app/calc.json\n\nReport the reaction.\n"
+    task, bridge, clock = _task(tmp_path, instruction)
+    mismatch = {
+        "name": "reaction",
+        "expression": "54321*kN",
+        "bindings": {},
+        "units": "kN",
+        "script": "print(11111)",
+        "script_units": "N\u00b7m",
+        "tolerance_rel": 1e-6,
+        "tolerance_abs": 1e-9,
+        "explanation": "",
+    }
+    model = ScriptedModel([_reply(_body(mismatch), 2, 2), _reply(_body(mismatch), 3, 3)])
+
+    outcome = asyncio.run(HARNESS.run(task, bridge, model, clock))
+
+    text = (tmp_path / "calc.md").read_text()
+    payload = json.loads((tmp_path / "calc.json").read_text())
+    combined = text + json.dumps(payload) + outcome.final_message
+    assert "54321" not in combined
+    assert "11111" not in combined
+    assert "unit_mismatch" in text
+    assert "kN" in text
+    assert "N*m" in text
+    sent_back = [
+        str(message.get("content", ""))
+        for message in model.calls[1]
+        if message.get("role") == "user" and "Unit mismatch on reaction" in str(message.get("content", ""))
+    ]
+    assert sent_back
+    assert "54321" not in sent_back[0]
+    assert "11111" not in sent_back[0]
+    assert payload["quantities"][0]["status"] == "unit_mismatch"
+    assert "figure" not in payload["quantities"][0]
+    _assert_usage(bridge, model, [("scripted", 2, 2, 0), ("scripted", 3, 3, 0)])
+
+
+def test_explained_disagreement_records_both_values(tmp_path: Path) -> None:
+    task, bridge, clock = _task(tmp_path, "Deliverable: /app/calc.md\n\nReport the moment.\n")
+    explained = {
+        **_MOMENT,
+        "units": "kN*m",
+        "script": "print(15)",
+        "script_units": "kN*m",
+        "explanation": "The script leaves out the second metre of the lever.",
+    }
+    model = ScriptedModel([_reply(_body(explained), 8, 8)])
+
+    outcome = asyncio.run(HARNESS.run(task, bridge, model, clock))
+
+    delivered = (tmp_path / "calc.md").read_text()
+    assert "status: explained" in delivered
+    assert "symbolic: 20 kN*m" in delivered
+    assert "numerical: 15 kN*m" in delivered
+    assert "The script leaves out the second metre of the lever." in delivered
+    assert "figure: 20 kN*m" in delivered
+    assert "explained" in outcome.final_message
+    _assert_usage(bridge, model, [("scripted", 8, 8, 0)])
+
+
+def test_stops_before_the_clock_runs_out(tmp_path: Path) -> None:
+    task, bridge, clock = _task(
+        tmp_path,
+        "Deliverable: /app/calc.md\n\nReport the moment.\n",
+        budget_sec=10,
+    )
+
+    def refuse(messages: list[dict[str, Any]]) -> ModelReply:
+        del messages
+        raise AssertionError("model was called with under 30 seconds left")
+
+    model = ScriptedModel([refuse])
+    outcome = asyncio.run(HARNESS.run(task, bridge, model, clock))
+
+    assert "Cross-check draft" in (tmp_path / "calc.md").read_text()
+    assert "under 30 seconds left" in outcome.final_message
+    assert model.calls == []
+    assert bridge.usage_records == []
+    assert outcome.error is None
+
+
+def _task(tmp_path: Path, instruction: str, budget_sec: float = 21600) -> tuple[TaskMessage, LocalBridge, FakeClock]:
+    task = TaskMessage(instruction=instruction, workdir="/app")
+    return task, LocalBridge(tmp_path, task), FakeClock(budget_sec=budget_sec)
+
+
+def _body(quantity: Mapping[str, object]) -> str:
+    return json.dumps({"quantities": [dict(quantity)]})
+
+
+def _reply(content: str, input_tokens: int, output_tokens: int) -> ModelReply:
+    return ModelReply(content=content, input_tokens=input_tokens, output_tokens=output_tokens, model="scripted")
+
+
+def _assert_usage(
+    bridge: LocalBridge,
+    model: ScriptedModel,
+    expected: list[tuple[str | None, int, int, int]],
+) -> None:
+    assert len(bridge.usage_records) == len(model.calls)
+    assert bridge.usage_records == expected
