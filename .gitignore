@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+.env
+.env.*
+# Never commit real PLE data or artifacts.
+artifacts/
+hf-cache/
+*.parquet
+runs/
+scratch/

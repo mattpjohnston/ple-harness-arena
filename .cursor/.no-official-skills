@@ -1,0 +1,3 @@
+This file tells .cursor/sync-pstack.sh not to vendor official Cloudflare skills or Modern Web Guidance.
+scripts/check-repo-pstack.sh skips that check when the file is present.
+repo-seed keeps those skills out. CI fails if .agents/ appears.
