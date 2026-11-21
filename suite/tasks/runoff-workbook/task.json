@@ -1,0 +1,13 @@
+{
+  "id": "runoff-workbook",
+  "discipline": "civil",
+  "instruction": "Build a live workbook for one catchment. Rainfall is 48 mm. Area is 12500 square metres. Runoff coefficient is 0.62. Put rainfall in B1, area in B2 and the coefficient in B3. B4 is a formula for volume in cubic metres, rainfall times area times the coefficient, divided by 1000. B5 is a formula for the design volume, the B4 result times 1.15. Do not type those results as cached numbers. Write /app/quantities.xlsx.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": ["quantities.xlsx"],
+  "grading": "checks"
+}
