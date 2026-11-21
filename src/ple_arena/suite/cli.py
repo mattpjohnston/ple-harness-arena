@@ -1,5 +1,3 @@
-"""`python -m ple_arena.suite run` and `python -m ple_arena.suite scoreboard`."""
-
 from __future__ import annotations
 
 import argparse
@@ -9,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from ple_arena.suite.models import MissingModelConfigError, require_model_env
+from ple_arena.suite.models import MissingModelConfigError
 from ple_arena.suite.runner import load_harness, run_suite
 from ple_arena.suite.scoreboard import write_scoreboard
 from ple_arena.suite.tasks import discover_tasks
@@ -70,10 +68,6 @@ def _scoreboard(args: argparse.Namespace) -> int:
 
 
 async def _run(args: argparse.Namespace) -> dict[str, Any]:
-    if args.model == "openai":
-        # Fail before any task work, and before the HTTP client is built, when
-        # the three variables are unset. `run_suite` builds the client only after this.
-        require_model_env(os.environ)
     specs = discover_tasks()
     if args.task:
         wanted = set(args.task)

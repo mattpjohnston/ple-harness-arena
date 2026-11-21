@@ -1,5 +1,3 @@
-"""Build the scripted 20-task scoreboard from suite run files."""
-
 from __future__ import annotations
 
 import json

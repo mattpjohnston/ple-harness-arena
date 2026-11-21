@@ -1,11 +1,3 @@
-"""Which gen2 branch candidates stay on.
-
-`PLE_ARENA_GEN2_OFF` is a comma-separated list of candidates to skip.
-`parent` is the grok_hybrid solve and cannot be turned off.
-`model` lays the reply over a STEP or JSON deliverable.
-`critic` fills csv, md and txt lines named in the instruction.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Mapping
