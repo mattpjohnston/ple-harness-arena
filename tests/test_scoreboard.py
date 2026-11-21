@@ -64,6 +64,21 @@ def test_scoreboard_rejects_a_missing_harness(tmp_path: Path, capsys: pytest.Cap
     assert "missing scoreboard row diagnostics" in captured.err
 
 
+def test_scoreboard_rejects_a_gen2_off_that_does_not_match(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    task_ids = [spec.id for spec in discover_tasks()]
+    runs = [_write_run(tmp_path, name, task_ids) for name in REQUIRED]
+    payload_path = next(path for path in runs if path.name == f"w3-{ABLATION}-20.json")
+    payload = json.loads(payload_path.read_text(encoding="utf-8"))
+    payload["gen2_off"] = "model"
+    payload_path.write_text(json.dumps(payload), encoding="utf-8")
+    code = main(
+        ["scoreboard", "--md", str(tmp_path / "board.md"), "--json", str(tmp_path / "board.json"), *map(str, runs)]
+    )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "gen2_off is model" in captured.err
+
+
 def test_scoreboard_rejects_a_run_that_is_not_scripted(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     task_ids = [spec.id for spec in discover_tasks()]
     runs = [_write_run(tmp_path, name, task_ids) for name in REQUIRED]

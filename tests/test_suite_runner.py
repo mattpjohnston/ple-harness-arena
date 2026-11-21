@@ -74,6 +74,17 @@ def test_runner_hides_grader_and_reference_from_the_harness() -> None:
     assert row["score"] == 0
 
 
+def test_gen2_off_is_recorded_on_the_run_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("PLE_ARENA_GEN2_OFF", "critic")
+    out = tmp_path / "out.json"
+    code = main(["run", "--harness", "naive", "--task", "pump-units", "--model", "scripted", "--out", str(out)])
+    assert code == 0
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["gen2_off"] == "critic"
+    assert payload["run_id"].endswith("-naive-scripted-off-critic")
+    assert payload["model"] == "scripted"
+
+
 def test_scripted_naive_run_writes_the_results_file(tmp_path: Path) -> None:
     out = tmp_path / "results.json"
     started = time.perf_counter()

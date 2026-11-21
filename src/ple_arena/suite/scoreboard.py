@@ -172,6 +172,7 @@ def _load_run(path: Path, task_ids: Sequence[str]) -> RunRecord:
     if data.get("model") != "scripted":
         msg = f"{path.name} model must be scripted"
         raise ValueError(msg)
+    _check_gen2_off(data, path, name)
     harness = data.get("harness")
     if not isinstance(harness, str) or not harness:
         msg = f"{path.name} harness must be a name"
@@ -196,6 +197,19 @@ def _load_run(path: Path, task_ids: Sequence[str]) -> RunRecord:
         tasks=tasks,
         off=ABLATION_OFF if name == ABLATION else None,
     )
+
+
+def _check_gen2_off(data: Mapping[str, Any], path: Path, name: str) -> None:
+    if "gen2_off" not in data:
+        return
+    raw_off = data["gen2_off"]
+    if not isinstance(raw_off, str) or not raw_off.strip():
+        msg = f"{path.name} gen2_off must be a name"
+        raise ValueError(msg)
+    wanted = ABLATION_OFF if name == ABLATION else None
+    if raw_off != wanted:
+        msg = f"{path.name} gen2_off is {raw_off}"
+        raise ValueError(msg)
 
 
 def _expected_harness(name: str) -> str | None:
