@@ -1,0 +1,19 @@
+{
+  "run_id": "2026-11-21T0533Z-tree_search-scripted",
+  "harness": "tree_search",
+  "commit": "1b098089be2512fa5c6292ade2b28b43b73c631e",
+  "model": "scripted",
+  "tasks": [
+    {
+      "id": "synthetic-beam",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.0,
+      "first_valid_deliverable_sec": 0.0,
+      "input_tokens": 180,
+      "output_tokens": 100,
+      "error": null
+    }
+  ],
+  "mean_score": 1.0
+}
