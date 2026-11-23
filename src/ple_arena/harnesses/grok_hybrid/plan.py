@@ -45,12 +45,16 @@ def normalize_path(path: str) -> str:
     return text
 
 
+def has_diagnostics(instruction: str) -> bool:
+    return any(line.strip().lower() == "[diagnostics]" for line in instruction.splitlines())
+
+
 def parse_checks(instruction: str) -> tuple[CheckSpec, ...]:
     explicit: list[CheckSpec] = []
     in_block = False
     for line in instruction.splitlines():
         stripped = line.strip()
-        if stripped == "[diagnostics]":
+        if stripped.lower() == "[diagnostics]":
             in_block = True
             continue
         if not in_block:

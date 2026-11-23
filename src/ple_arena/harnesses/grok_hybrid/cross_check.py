@@ -1,4 +1,4 @@
-"""Run the dual check and write only figures that survive it."""
+"""Run a symbolic-vs-script consistency check and write only figures whose two paths agree."""
 
 from __future__ import annotations
 
@@ -53,6 +53,7 @@ Write products as kN*m.
 The script is plain Python, run in the task container, and its last line must be one number in script_units.
 Each reply must repeat the full list.
 The harness sets tolerances independently (relative 1e-6, absolute 1e-9).
+This is a consistency check on model-supplied inputs and does not independently verify problem inputs.
 A figure is written only when the symbolic value and the script agree within the harness tolerance.
 An explanation is recorded on a conflict but does not publish a disputed figure.
 kN against N*m is a unit mismatch and that number is not written.
@@ -61,7 +62,7 @@ kN against N*m is a unit mismatch and that number is not written.
 _DRAFT = (
     "# Calculation\n\n"
     "Cross-check draft. A figure is written here only after the symbolic value "
-    "and the numerical script agree within the harness tolerance.\n"
+    "and the numerical script pass the internal consistency check within the harness tolerance.\n"
 )
 
 
@@ -296,7 +297,8 @@ def _compare(
         f"Conflict on {proposal.name}: symbolic {_fmt(symbolic)} {units} and "
         f"numerical {_fmt(numerical)} {units} differ by more than "
         f"tolerance_rel {_fmt(tolerance_rel)} and tolerance_abs {_fmt(tolerance_abs)}. "
-        "The figure was not written. Run a separate check to fix the expression or the script so both paths agree."
+        "The figure was not written. Verify the problem inputs and fix the expression or the script "
+        "so both paths are consistent."
     )
     reason = "symbolic and numerical values differ by more than the tolerance"
     return Verdict(
@@ -496,7 +498,15 @@ def _render(path: str, verdicts: list[Verdict]) -> str:
 
 
 def _render_text(verdicts: list[Verdict]) -> str:
-    lines = ["# Calculation", ""]
+    lines = [
+        "# Calculation",
+        "",
+        (
+            "Consistency check only: both the symbolic expression and the numerical script were supplied by the model, "
+            "so agreement does not verify problem inputs."
+        ),
+        "",
+    ]
     for verdict in verdicts:
         lines.append(f"## {verdict.name}")
         lines.append(f"- status: {verdict.status.value}")
@@ -543,8 +553,14 @@ def _render_json(verdicts: list[Verdict]) -> str:
         else:
             row["reason"] = verdict.reason
         rows.append(row)
-    status = "checked" if all(verdict.admitted for verdict in verdicts) else "unresolved"
-    return json.dumps({"status": status, "quantities": rows}, indent=2) + "\n"
+    status = "consistent" if all(verdict.admitted for verdict in verdicts) else "unresolved"
+    return (
+        json.dumps(
+            {"status": status, "check_scope": "consistency_only", "quantities": rows},
+            indent=2,
+        )
+        + "\n"
+    )
 
 
 def _number_fields(verdict: Verdict) -> dict[str, object]:
@@ -592,7 +608,10 @@ def _render_csv(verdicts: list[Verdict]) -> str:
 
 
 def _final_message(paths: list[str], verdicts: list[Verdict], *, stopped: bool) -> str:
-    parts = [f"dual_check wrote {', '.join(paths)}."]
+    parts = [
+        f"dual_check wrote {', '.join(paths)}.",
+        "Consistency check only (symbolic and numerical inputs were supplied by the model).",
+    ]
     if stopped:
         parts.append(f"Stopped with under {int(STOP_MARGIN_SEC)} seconds left.")
     if not verdicts:
