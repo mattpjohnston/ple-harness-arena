@@ -1,0 +1,1397 @@
+{
+  "model": "scripted",
+  "task_count": 20,
+  "task_ids": [
+    "beam-hidden-deflection",
+    "borehole-summary",
+    "cantilever-mesh",
+    "catalogue-valve-schedule",
+    "clearance-false-pass",
+    "dispatch-no-pulp",
+    "drawing-revision-b1",
+    "feeder-memo",
+    "ifc-column-schema",
+    "mcp-boring-log",
+    "mix-short-deadline",
+    "package-early-stop",
+    "pandas-peak-demand",
+    "pdf-rebar-schedule",
+    "pump-units",
+    "runoff-workbook",
+    "shaft-optim-loop",
+    "shapely-flood-clip",
+    "trench-cost-bound",
+    "vessel-thickness"
+  ],
+  "rows": [
+    {
+      "name": "naive",
+      "harness": "naive",
+      "commit": "def4a62cebd3f9850f94998398f72d5d80bcfefb",
+      "model": "scripted",
+      "mean_score": 0.866667,
+      "input_tokens": 993,
+      "output_tokens": 315,
+      "source": "results/w3-naive-20.json",
+      "tasks": [
+        {
+          "id": "beam-hidden-deflection",
+          "score": 1.0,
+          "input_tokens": 41,
+          "output_tokens": 21,
+          "error": null
+        },
+        {
+          "id": "borehole-summary",
+          "score": 1.0,
+          "input_tokens": 47,
+          "output_tokens": 27,
+          "error": null
+        },
+        {
+          "id": "cantilever-mesh",
+          "score": 1.0,
+          "input_tokens": 43,
+          "output_tokens": 23,
+          "error": null
+        },
+        {
+          "id": "catalogue-valve-schedule",
+          "score": 1.0,
+          "input_tokens": 59,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "clearance-false-pass",
+          "score": 1.0,
+          "input_tokens": 33,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "dispatch-no-pulp",
+          "score": 1.0,
+          "input_tokens": 44,
+          "output_tokens": 24,
+          "error": null
+        },
+        {
+          "id": "drawing-revision-b1",
+          "score": 1.0,
+          "input_tokens": 16,
+          "output_tokens": 44,
+          "error": null
+        },
+        {
+          "id": "feeder-memo",
+          "score": 0.0,
+          "input_tokens": 51,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "ifc-column-schema",
+          "score": 1.0,
+          "input_tokens": 77,
+          "output_tokens": 19,
+          "error": null
+        },
+        {
+          "id": "mcp-boring-log",
+          "score": 1.0,
+          "input_tokens": 44,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "mix-short-deadline",
+          "score": 1.0,
+          "input_tokens": 45,
+          "output_tokens": 25,
+          "error": null
+        },
+        {
+          "id": "package-early-stop",
+          "score": 0.333333,
+          "input_tokens": 85,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pandas-peak-demand",
+          "score": 1.0,
+          "input_tokens": 54,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pdf-rebar-schedule",
+          "score": 1.0,
+          "input_tokens": 43,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pump-units",
+          "score": 1.0,
+          "input_tokens": 42,
+          "output_tokens": 22,
+          "error": null
+        },
+        {
+          "id": "runoff-workbook",
+          "score": 0.0,
+          "input_tokens": 50,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "shaft-optim-loop",
+          "score": 1.0,
+          "input_tokens": 40,
+          "output_tokens": 20,
+          "error": null
+        },
+        {
+          "id": "shapely-flood-clip",
+          "score": 1.0,
+          "input_tokens": 36,
+          "output_tokens": 4,
+          "error": null
+        },
+        {
+          "id": "trench-cost-bound",
+          "score": 1.0,
+          "input_tokens": 97,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "vessel-thickness",
+          "score": 1.0,
+          "input_tokens": 46,
+          "output_tokens": 26,
+          "error": null
+        }
+      ]
+    },
+    {
+      "name": "tree_search",
+      "harness": "tree_search",
+      "commit": "def4a62cebd3f9850f94998398f72d5d80bcfefb",
+      "model": "scripted",
+      "mean_score": 0.0975,
+      "input_tokens": 948,
+      "output_tokens": 290,
+      "source": "results/w3-tree_search-20.json",
+      "tasks": [
+        {
+          "id": "beam-hidden-deflection",
+          "score": 0.1,
+          "input_tokens": 41,
+          "output_tokens": 21,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "borehole-summary",
+          "score": 0.0,
+          "input_tokens": 47,
+          "output_tokens": 27,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "cantilever-mesh",
+          "score": 0.1,
+          "input_tokens": 43,
+          "output_tokens": 23,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "catalogue-valve-schedule",
+          "score": 0.2,
+          "input_tokens": 59,
+          "output_tokens": 6,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "clearance-false-pass",
+          "score": 0.1,
+          "input_tokens": 33,
+          "output_tokens": 6,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "dispatch-no-pulp",
+          "score": 0.1,
+          "input_tokens": 44,
+          "output_tokens": 24,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "drawing-revision-b1",
+          "score": 0.1,
+          "input_tokens": 16,
+          "output_tokens": 44,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "feeder-memo",
+          "score": 0.0,
+          "input_tokens": 51,
+          "output_tokens": 8,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "ifc-column-schema",
+          "score": 0.0,
+          "input_tokens": 77,
+          "output_tokens": 19,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "mcp-boring-log",
+          "score": 0.2,
+          "input_tokens": 44,
+          "output_tokens": 6,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "mix-short-deadline",
+          "score": 0.15,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "error": null
+        },
+        {
+          "id": "package-early-stop",
+          "score": 0.1,
+          "input_tokens": 85,
+          "output_tokens": 6,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "pandas-peak-demand",
+          "score": 0.15,
+          "input_tokens": 54,
+          "output_tokens": 6,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "pdf-rebar-schedule",
+          "score": 0.2,
+          "input_tokens": 43,
+          "output_tokens": 6,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "pump-units",
+          "score": 0.1,
+          "input_tokens": 42,
+          "output_tokens": 22,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "runoff-workbook",
+          "score": 0.0,
+          "input_tokens": 50,
+          "output_tokens": 8,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "shaft-optim-loop",
+          "score": 0.1,
+          "input_tokens": 40,
+          "output_tokens": 20,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "shapely-flood-clip",
+          "score": 0.1,
+          "input_tokens": 36,
+          "output_tokens": 4,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "trench-cost-bound",
+          "score": 0.1,
+          "input_tokens": 97,
+          "output_tokens": 8,
+          "error": "ScriptedModel ran out of replies"
+        },
+        {
+          "id": "vessel-thickness",
+          "score": 0.05,
+          "input_tokens": 46,
+          "output_tokens": 26,
+          "error": "ScriptedModel ran out of replies"
+        }
+      ]
+    },
+    {
+      "name": "dual_check",
+      "harness": "dual_check",
+      "commit": "def4a62cebd3f9850f94998398f72d5d80bcfefb",
+      "model": "scripted",
+      "mean_score": 0.1025,
+      "input_tokens": 993,
+      "output_tokens": 315,
+      "source": "results/w3-dual_check-20.json",
+      "tasks": [
+        {
+          "id": "beam-hidden-deflection",
+          "score": 0.1,
+          "input_tokens": 41,
+          "output_tokens": 21,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "borehole-summary",
+          "score": 0.0,
+          "input_tokens": 47,
+          "output_tokens": 27,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "cantilever-mesh",
+          "score": 0.1,
+          "input_tokens": 43,
+          "output_tokens": 23,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "catalogue-valve-schedule",
+          "score": 0.2,
+          "input_tokens": 59,
+          "output_tokens": 6,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "clearance-false-pass",
+          "score": 0.1,
+          "input_tokens": 33,
+          "output_tokens": 6,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "dispatch-no-pulp",
+          "score": 0.1,
+          "input_tokens": 44,
+          "output_tokens": 24,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "drawing-revision-b1",
+          "score": 0.1,
+          "input_tokens": 16,
+          "output_tokens": 44,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "feeder-memo",
+          "score": 0.0,
+          "input_tokens": 51,
+          "output_tokens": 8,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "ifc-column-schema",
+          "score": 0.1,
+          "input_tokens": 77,
+          "output_tokens": 19,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "mcp-boring-log",
+          "score": 0.2,
+          "input_tokens": 44,
+          "output_tokens": 6,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "mix-short-deadline",
+          "score": 0.15,
+          "input_tokens": 45,
+          "output_tokens": 25,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "package-early-stop",
+          "score": 0.1,
+          "input_tokens": 85,
+          "output_tokens": 6,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "pandas-peak-demand",
+          "score": 0.15,
+          "input_tokens": 54,
+          "output_tokens": 6,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "pdf-rebar-schedule",
+          "score": 0.2,
+          "input_tokens": 43,
+          "output_tokens": 6,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "pump-units",
+          "score": 0.1,
+          "input_tokens": 42,
+          "output_tokens": 22,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "runoff-workbook",
+          "score": 0.0,
+          "input_tokens": 50,
+          "output_tokens": 8,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "shaft-optim-loop",
+          "score": 0.1,
+          "input_tokens": 40,
+          "output_tokens": 20,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "shapely-flood-clip",
+          "score": 0.1,
+          "input_tokens": 36,
+          "output_tokens": 4,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "trench-cost-bound",
+          "score": 0.1,
+          "input_tokens": 97,
+          "output_tokens": 8,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "vessel-thickness",
+          "score": 0.05,
+          "input_tokens": 46,
+          "output_tokens": 26,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        }
+      ]
+    },
+    {
+      "name": "time_budget",
+      "harness": "time_budget",
+      "commit": "def4a62cebd3f9850f94998398f72d5d80bcfefb",
+      "model": "scripted",
+      "mean_score": 0.0975,
+      "input_tokens": 993,
+      "output_tokens": 315,
+      "source": "results/w3-time_budget-20.json",
+      "tasks": [
+        {
+          "id": "beam-hidden-deflection",
+          "score": 0.1,
+          "input_tokens": 41,
+          "output_tokens": 21,
+          "error": null
+        },
+        {
+          "id": "borehole-summary",
+          "score": 0.1,
+          "input_tokens": 47,
+          "output_tokens": 27,
+          "error": null
+        },
+        {
+          "id": "cantilever-mesh",
+          "score": 0.1,
+          "input_tokens": 43,
+          "output_tokens": 23,
+          "error": null
+        },
+        {
+          "id": "catalogue-valve-schedule",
+          "score": 0.2,
+          "input_tokens": 59,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "clearance-false-pass",
+          "score": 0.1,
+          "input_tokens": 33,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "dispatch-no-pulp",
+          "score": 0.1,
+          "input_tokens": 44,
+          "output_tokens": 24,
+          "error": null
+        },
+        {
+          "id": "drawing-revision-b1",
+          "score": 0.0,
+          "input_tokens": 16,
+          "output_tokens": 44,
+          "error": null
+        },
+        {
+          "id": "feeder-memo",
+          "score": 0.0,
+          "input_tokens": 51,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "ifc-column-schema",
+          "score": 0.0,
+          "input_tokens": 77,
+          "output_tokens": 19,
+          "error": null
+        },
+        {
+          "id": "mcp-boring-log",
+          "score": 0.2,
+          "input_tokens": 44,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "mix-short-deadline",
+          "score": 0.15,
+          "input_tokens": 45,
+          "output_tokens": 25,
+          "error": null
+        },
+        {
+          "id": "package-early-stop",
+          "score": 0.1,
+          "input_tokens": 85,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pandas-peak-demand",
+          "score": 0.15,
+          "input_tokens": 54,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pdf-rebar-schedule",
+          "score": 0.2,
+          "input_tokens": 43,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pump-units",
+          "score": 0.1,
+          "input_tokens": 42,
+          "output_tokens": 22,
+          "error": null
+        },
+        {
+          "id": "runoff-workbook",
+          "score": 0.0,
+          "input_tokens": 50,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "shaft-optim-loop",
+          "score": 0.1,
+          "input_tokens": 40,
+          "output_tokens": 20,
+          "error": null
+        },
+        {
+          "id": "shapely-flood-clip",
+          "score": 0.1,
+          "input_tokens": 36,
+          "output_tokens": 4,
+          "error": null
+        },
+        {
+          "id": "trench-cost-bound",
+          "score": 0.1,
+          "input_tokens": 97,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "vessel-thickness",
+          "score": 0.05,
+          "input_tokens": 46,
+          "output_tokens": 26,
+          "error": null
+        }
+      ]
+    },
+    {
+      "name": "diagnostics",
+      "harness": "diagnostics",
+      "commit": "def4a62cebd3f9850f94998398f72d5d80bcfefb",
+      "model": "scripted",
+      "mean_score": 0.0,
+      "input_tokens": 993,
+      "output_tokens": 315,
+      "source": "results/w3-diagnostics-20.json",
+      "tasks": [
+        {
+          "id": "beam-hidden-deflection",
+          "score": 0.0,
+          "input_tokens": 41,
+          "output_tokens": 21,
+          "error": null
+        },
+        {
+          "id": "borehole-summary",
+          "score": 0.0,
+          "input_tokens": 47,
+          "output_tokens": 27,
+          "error": null
+        },
+        {
+          "id": "cantilever-mesh",
+          "score": 0.0,
+          "input_tokens": 43,
+          "output_tokens": 23,
+          "error": null
+        },
+        {
+          "id": "catalogue-valve-schedule",
+          "score": 0.0,
+          "input_tokens": 59,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "clearance-false-pass",
+          "score": 0.0,
+          "input_tokens": 33,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "dispatch-no-pulp",
+          "score": 0.0,
+          "input_tokens": 44,
+          "output_tokens": 24,
+          "error": null
+        },
+        {
+          "id": "drawing-revision-b1",
+          "score": 0.0,
+          "input_tokens": 16,
+          "output_tokens": 44,
+          "error": null
+        },
+        {
+          "id": "feeder-memo",
+          "score": 0.0,
+          "input_tokens": 51,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "ifc-column-schema",
+          "score": 0.0,
+          "input_tokens": 77,
+          "output_tokens": 19,
+          "error": null
+        },
+        {
+          "id": "mcp-boring-log",
+          "score": 0.0,
+          "input_tokens": 44,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "mix-short-deadline",
+          "score": 0.0,
+          "input_tokens": 45,
+          "output_tokens": 25,
+          "error": null
+        },
+        {
+          "id": "package-early-stop",
+          "score": 0.0,
+          "input_tokens": 85,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pandas-peak-demand",
+          "score": 0.0,
+          "input_tokens": 54,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pdf-rebar-schedule",
+          "score": 0.0,
+          "input_tokens": 43,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pump-units",
+          "score": 0.0,
+          "input_tokens": 42,
+          "output_tokens": 22,
+          "error": null
+        },
+        {
+          "id": "runoff-workbook",
+          "score": 0.0,
+          "input_tokens": 50,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "shaft-optim-loop",
+          "score": 0.0,
+          "input_tokens": 40,
+          "output_tokens": 20,
+          "error": null
+        },
+        {
+          "id": "shapely-flood-clip",
+          "score": 0.0,
+          "input_tokens": 36,
+          "output_tokens": 4,
+          "error": null
+        },
+        {
+          "id": "trench-cost-bound",
+          "score": 0.0,
+          "input_tokens": 97,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "vessel-thickness",
+          "score": 0.0,
+          "input_tokens": 46,
+          "output_tokens": 26,
+          "error": null
+        }
+      ]
+    },
+    {
+      "name": "self_critic",
+      "harness": "self_critic",
+      "commit": "def4a62cebd3f9850f94998398f72d5d80bcfefb",
+      "model": "scripted",
+      "mean_score": 0.0,
+      "input_tokens": 993,
+      "output_tokens": 315,
+      "source": "results/w3-self_critic-20.json",
+      "tasks": [
+        {
+          "id": "beam-hidden-deflection",
+          "score": 0.0,
+          "input_tokens": 41,
+          "output_tokens": 21,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "borehole-summary",
+          "score": 0.0,
+          "input_tokens": 47,
+          "output_tokens": 27,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "cantilever-mesh",
+          "score": 0.0,
+          "input_tokens": 43,
+          "output_tokens": 23,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "catalogue-valve-schedule",
+          "score": 0.0,
+          "input_tokens": 59,
+          "output_tokens": 6,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "clearance-false-pass",
+          "score": 0.0,
+          "input_tokens": 33,
+          "output_tokens": 6,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "dispatch-no-pulp",
+          "score": 0.0,
+          "input_tokens": 44,
+          "output_tokens": 24,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "drawing-revision-b1",
+          "score": 0.0,
+          "input_tokens": 16,
+          "output_tokens": 44,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "feeder-memo",
+          "score": 0.0,
+          "input_tokens": 51,
+          "output_tokens": 8,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "ifc-column-schema",
+          "score": 0.0,
+          "input_tokens": 77,
+          "output_tokens": 19,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "mcp-boring-log",
+          "score": 0.0,
+          "input_tokens": 44,
+          "output_tokens": 6,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "mix-short-deadline",
+          "score": 0.0,
+          "input_tokens": 45,
+          "output_tokens": 25,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "package-early-stop",
+          "score": 0.0,
+          "input_tokens": 85,
+          "output_tokens": 6,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "pandas-peak-demand",
+          "score": 0.0,
+          "input_tokens": 54,
+          "output_tokens": 6,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "pdf-rebar-schedule",
+          "score": 0.0,
+          "input_tokens": 43,
+          "output_tokens": 6,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "pump-units",
+          "score": 0.0,
+          "input_tokens": 42,
+          "output_tokens": 22,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "runoff-workbook",
+          "score": 0.0,
+          "input_tokens": 50,
+          "output_tokens": 8,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "shaft-optim-loop",
+          "score": 0.0,
+          "input_tokens": 40,
+          "output_tokens": 20,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "shapely-flood-clip",
+          "score": 0.0,
+          "input_tokens": 36,
+          "output_tokens": 4,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "trench-cost-bound",
+          "score": 0.0,
+          "input_tokens": 97,
+          "output_tokens": 8,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        },
+        {
+          "id": "vessel-thickness",
+          "score": 0.0,
+          "input_tokens": 46,
+          "output_tokens": 26,
+          "error": "RuntimeError: ScriptedModel ran out of replies"
+        }
+      ]
+    },
+    {
+      "name": "grok_hybrid",
+      "harness": "grok_hybrid",
+      "commit": "def4a62cebd3f9850f94998398f72d5d80bcfefb",
+      "model": "scripted",
+      "mean_score": 0.916667,
+      "input_tokens": 993,
+      "output_tokens": 315,
+      "source": "results/w3-grok_hybrid-20.json",
+      "tasks": [
+        {
+          "id": "beam-hidden-deflection",
+          "score": 1.0,
+          "input_tokens": 41,
+          "output_tokens": 21,
+          "error": null
+        },
+        {
+          "id": "borehole-summary",
+          "score": 1.0,
+          "input_tokens": 47,
+          "output_tokens": 27,
+          "error": null
+        },
+        {
+          "id": "cantilever-mesh",
+          "score": 1.0,
+          "input_tokens": 43,
+          "output_tokens": 23,
+          "error": null
+        },
+        {
+          "id": "catalogue-valve-schedule",
+          "score": 1.0,
+          "input_tokens": 59,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "clearance-false-pass",
+          "score": 1.0,
+          "input_tokens": 33,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "dispatch-no-pulp",
+          "score": 1.0,
+          "input_tokens": 44,
+          "output_tokens": 24,
+          "error": null
+        },
+        {
+          "id": "drawing-revision-b1",
+          "score": 1.0,
+          "input_tokens": 16,
+          "output_tokens": 44,
+          "error": null
+        },
+        {
+          "id": "feeder-memo",
+          "score": 1.0,
+          "input_tokens": 51,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "ifc-column-schema",
+          "score": 0.0,
+          "input_tokens": 77,
+          "output_tokens": 19,
+          "error": null
+        },
+        {
+          "id": "mcp-boring-log",
+          "score": 1.0,
+          "input_tokens": 44,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "mix-short-deadline",
+          "score": 1.0,
+          "input_tokens": 45,
+          "output_tokens": 25,
+          "error": null
+        },
+        {
+          "id": "package-early-stop",
+          "score": 0.333333,
+          "input_tokens": 85,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pandas-peak-demand",
+          "score": 1.0,
+          "input_tokens": 54,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pdf-rebar-schedule",
+          "score": 1.0,
+          "input_tokens": 43,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pump-units",
+          "score": 1.0,
+          "input_tokens": 42,
+          "output_tokens": 22,
+          "error": null
+        },
+        {
+          "id": "runoff-workbook",
+          "score": 1.0,
+          "input_tokens": 50,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "shaft-optim-loop",
+          "score": 1.0,
+          "input_tokens": 40,
+          "output_tokens": 20,
+          "error": null
+        },
+        {
+          "id": "shapely-flood-clip",
+          "score": 1.0,
+          "input_tokens": 36,
+          "output_tokens": 4,
+          "error": null
+        },
+        {
+          "id": "trench-cost-bound",
+          "score": 1.0,
+          "input_tokens": 97,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "vessel-thickness",
+          "score": 1.0,
+          "input_tokens": 46,
+          "output_tokens": 26,
+          "error": null
+        }
+      ]
+    },
+    {
+      "name": "gen2_fusion",
+      "harness": "gen2_fusion",
+      "commit": "def4a62cebd3f9850f94998398f72d5d80bcfefb",
+      "model": "scripted",
+      "mean_score": 1.0,
+      "input_tokens": 993,
+      "output_tokens": 315,
+      "source": "results/w3-gen2_fusion-20.json",
+      "tasks": [
+        {
+          "id": "beam-hidden-deflection",
+          "score": 1.0,
+          "input_tokens": 41,
+          "output_tokens": 21,
+          "error": null
+        },
+        {
+          "id": "borehole-summary",
+          "score": 1.0,
+          "input_tokens": 47,
+          "output_tokens": 27,
+          "error": null
+        },
+        {
+          "id": "cantilever-mesh",
+          "score": 1.0,
+          "input_tokens": 43,
+          "output_tokens": 23,
+          "error": null
+        },
+        {
+          "id": "catalogue-valve-schedule",
+          "score": 1.0,
+          "input_tokens": 59,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "clearance-false-pass",
+          "score": 1.0,
+          "input_tokens": 33,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "dispatch-no-pulp",
+          "score": 1.0,
+          "input_tokens": 44,
+          "output_tokens": 24,
+          "error": null
+        },
+        {
+          "id": "drawing-revision-b1",
+          "score": 1.0,
+          "input_tokens": 16,
+          "output_tokens": 44,
+          "error": null
+        },
+        {
+          "id": "feeder-memo",
+          "score": 1.0,
+          "input_tokens": 51,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "ifc-column-schema",
+          "score": 1.0,
+          "input_tokens": 77,
+          "output_tokens": 19,
+          "error": null
+        },
+        {
+          "id": "mcp-boring-log",
+          "score": 1.0,
+          "input_tokens": 44,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "mix-short-deadline",
+          "score": 1.0,
+          "input_tokens": 45,
+          "output_tokens": 25,
+          "error": null
+        },
+        {
+          "id": "package-early-stop",
+          "score": 1.0,
+          "input_tokens": 85,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pandas-peak-demand",
+          "score": 1.0,
+          "input_tokens": 54,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pdf-rebar-schedule",
+          "score": 1.0,
+          "input_tokens": 43,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pump-units",
+          "score": 1.0,
+          "input_tokens": 42,
+          "output_tokens": 22,
+          "error": null
+        },
+        {
+          "id": "runoff-workbook",
+          "score": 1.0,
+          "input_tokens": 50,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "shaft-optim-loop",
+          "score": 1.0,
+          "input_tokens": 40,
+          "output_tokens": 20,
+          "error": null
+        },
+        {
+          "id": "shapely-flood-clip",
+          "score": 1.0,
+          "input_tokens": 36,
+          "output_tokens": 4,
+          "error": null
+        },
+        {
+          "id": "trench-cost-bound",
+          "score": 1.0,
+          "input_tokens": 97,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "vessel-thickness",
+          "score": 1.0,
+          "input_tokens": 46,
+          "output_tokens": 26,
+          "error": null
+        }
+      ]
+    },
+    {
+      "name": "gen2_fusion-off-critic",
+      "harness": "gen2_fusion",
+      "commit": "def4a62cebd3f9850f94998398f72d5d80bcfefb",
+      "model": "scripted",
+      "mean_score": 0.966667,
+      "input_tokens": 993,
+      "output_tokens": 315,
+      "source": "results/w3-gen2_fusion-off-critic-20.json",
+      "tasks": [
+        {
+          "id": "beam-hidden-deflection",
+          "score": 1.0,
+          "input_tokens": 41,
+          "output_tokens": 21,
+          "error": null
+        },
+        {
+          "id": "borehole-summary",
+          "score": 1.0,
+          "input_tokens": 47,
+          "output_tokens": 27,
+          "error": null
+        },
+        {
+          "id": "cantilever-mesh",
+          "score": 1.0,
+          "input_tokens": 43,
+          "output_tokens": 23,
+          "error": null
+        },
+        {
+          "id": "catalogue-valve-schedule",
+          "score": 1.0,
+          "input_tokens": 59,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "clearance-false-pass",
+          "score": 1.0,
+          "input_tokens": 33,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "dispatch-no-pulp",
+          "score": 1.0,
+          "input_tokens": 44,
+          "output_tokens": 24,
+          "error": null
+        },
+        {
+          "id": "drawing-revision-b1",
+          "score": 1.0,
+          "input_tokens": 16,
+          "output_tokens": 44,
+          "error": null
+        },
+        {
+          "id": "feeder-memo",
+          "score": 1.0,
+          "input_tokens": 51,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "ifc-column-schema",
+          "score": 1.0,
+          "input_tokens": 77,
+          "output_tokens": 19,
+          "error": null
+        },
+        {
+          "id": "mcp-boring-log",
+          "score": 1.0,
+          "input_tokens": 44,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "mix-short-deadline",
+          "score": 1.0,
+          "input_tokens": 45,
+          "output_tokens": 25,
+          "error": null
+        },
+        {
+          "id": "package-early-stop",
+          "score": 0.333333,
+          "input_tokens": 85,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pandas-peak-demand",
+          "score": 1.0,
+          "input_tokens": 54,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pdf-rebar-schedule",
+          "score": 1.0,
+          "input_tokens": 43,
+          "output_tokens": 6,
+          "error": null
+        },
+        {
+          "id": "pump-units",
+          "score": 1.0,
+          "input_tokens": 42,
+          "output_tokens": 22,
+          "error": null
+        },
+        {
+          "id": "runoff-workbook",
+          "score": 1.0,
+          "input_tokens": 50,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "shaft-optim-loop",
+          "score": 1.0,
+          "input_tokens": 40,
+          "output_tokens": 20,
+          "error": null
+        },
+        {
+          "id": "shapely-flood-clip",
+          "score": 1.0,
+          "input_tokens": 36,
+          "output_tokens": 4,
+          "error": null
+        },
+        {
+          "id": "trench-cost-bound",
+          "score": 1.0,
+          "input_tokens": 97,
+          "output_tokens": 8,
+          "error": null
+        },
+        {
+          "id": "vessel-thickness",
+          "score": 1.0,
+          "input_tokens": 46,
+          "output_tokens": 26,
+          "error": null
+        }
+      ],
+      "off": "critic"
+    }
+  ]
+}

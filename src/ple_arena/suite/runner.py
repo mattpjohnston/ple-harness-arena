@@ -177,16 +177,28 @@ async def run_suite(
         rows.append(await run_task(spec, harness, model, time_scale=time_scale))
     mean = sum(row["score"] for row in rows) / len(rows) if rows else 0.0
     stamp = datetime.now(UTC).strftime("%Y-%m-%dT%H%MZ")
+    off = _gen2_off(env)
+    run_id = f"{stamp}-{harness.name}-{model_kind}"
+    if off:
+        run_id = f"{run_id}-off-{off.replace(' ', '').replace(',', '-')}"
     payload = {
-        "run_id": f"{stamp}-{harness.name}-{model_kind}",
+        "run_id": run_id,
         "harness": harness.name,
         "commit": _git_commit(),
         "model": model_kind,
         "tasks": rows,
         "mean_score": round(mean, 6),
     }
+    if off:
+        payload["gen2_off"] = off
     _write_results(out, payload)
     return payload
+
+
+def _gen2_off(env: Mapping[str, str] | None) -> str:
+    if not env:
+        return ""
+    return env.get("PLE_ARENA_GEN2_OFF", "").strip()
 
 
 def _write_results(out: Path, payload: dict[str, Any]) -> None:
