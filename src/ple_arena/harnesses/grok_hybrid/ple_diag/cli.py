@@ -60,12 +60,17 @@ def _dispatch(command: str, args: argparse.Namespace) -> Report:
 
 def _gate(plan_path: Path) -> Report:
     data = _load_json(plan_path)
-    if not isinstance(data, dict) or not isinstance(data.get("checks"), list):
-        msg = "plan needs a checks list"
+    if not isinstance(data, dict) or not isinstance(data.get("checks"), list) or not data["checks"]:
+        msg = "plan needs a non-empty checks list"
         raise ValueError(msg)
     findings: list[Finding] = []
+    has_deliverable = False
     for raw in data["checks"]:
+        if isinstance(raw, dict) and raw.get("kind") == "deliverable":
+            has_deliverable = True
         findings.extend(_one_check(raw).findings)
+    if not has_deliverable:
+        findings.append(Finding("deliverable", False, "at least one completed deliverable is required"))
     return Report.from_findings(findings)
 
 

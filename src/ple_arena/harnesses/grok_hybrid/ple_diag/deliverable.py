@@ -17,6 +17,9 @@ _CONTENT_TYPES = "[Content_Types].xml"
 _DOCX_MAIN = "word/document.xml"
 _XLSX_WORKBOOK = "xl/workbook.xml"
 _XLSX_SHEET = "xl/worksheets/sheet1.xml"
+_DRAFT_TEXT = "Draft pending diagnostic review."
+_DOCX_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 
 
 def check_deliverable_path(path: Path) -> Report:
@@ -46,22 +49,79 @@ def check_deliverable_bytes(suffix: str, data: bytes) -> Report:
         checker(data)
     except ValueError as exc:
         return Report.from_findings((Finding("open", False, str(exc)),))
-    return Report.from_findings((Finding("open", True, f"opened {kind or 'file'}"),))
+    opened = Finding("open", True, f"opened {kind or 'file'}")
+    if is_draft_placeholder(kind, data):
+        return Report.from_findings(
+            (opened, Finding("complete", False, "deliverable is still the generated draft placeholder"))
+        )
+    return Report.from_findings((opened, Finding("complete", True, "deliverable is complete")))
 
 
 def draft_bytes(suffix: str) -> bytes | None:
     kind = suffix.lower()
     if kind in (".md", ".txt"):
-        return b"Draft pending diagnostic review.\n"
+        return f"{_DRAFT_TEXT}\n".encode()
     if kind == ".csv":
         return b"item,value\npending,0\n"
     if kind == ".json":
         return b'{"status":"draft"}\n'
     if kind == ".docx":
-        return _docx("Draft pending diagnostic review.")
+        return _docx(_DRAFT_TEXT)
     if kind == ".xlsx":
-        return _xlsx("Draft pending diagnostic review.")
+        return _xlsx(_DRAFT_TEXT)
     return None
+
+
+def is_draft_placeholder(suffix: str, data: bytes) -> bool:
+    kind = suffix.lower()
+    draft = draft_bytes(kind)
+    if draft is not None and data == draft:
+        return True
+    detectors = {
+        ".md": _is_text_placeholder,
+        ".txt": _is_text_placeholder,
+        ".csv": _is_csv_placeholder,
+        ".json": _is_json_placeholder,
+        ".docx": _is_docx_placeholder,
+        ".xlsx": _is_xlsx_placeholder,
+    }
+    detector = detectors.get(kind)
+    return detector(data) if detector is not None else False
+
+
+def _is_text_placeholder(data: bytes) -> bool:
+    text = data.decode("utf-8").strip().lstrip("#").strip()
+    return text.lower() == _DRAFT_TEXT.lower()
+
+
+def _is_csv_placeholder(data: bytes) -> bool:
+    rows = [[cell.strip() for cell in row] for row in csv.reader(io.StringIO(data.decode("utf-8")))]
+    non_empty = [row for row in rows if any(row)]
+    return non_empty == [["item", "value"], ["pending", "0"]]
+
+
+def _is_json_placeholder(data: bytes) -> bool:
+    return json.loads(data.decode("utf-8")) == {"status": "draft"}
+
+
+def _is_docx_placeholder(data: bytes) -> bool:
+    root = ElementTree.fromstring(_zip_read(data, _DOCX_MAIN))
+    text = "".join(node.text or "" for node in root.iter(f"{_DOCX_NS}t")).strip()
+    return not text or text.lower() == _DRAFT_TEXT.lower()
+
+
+def _is_xlsx_placeholder(data: bytes) -> bool:
+    root = ElementTree.fromstring(_zip_read(data, _XLSX_SHEET))
+    formulas = [node.text.strip() for node in root.iter(f"{_XLSX_NS}f") if node.text and node.text.strip()]
+    if formulas:
+        return False
+    texts = [
+        node.text.strip()
+        for tag in (f"{_XLSX_NS}t", f"{_XLSX_NS}v")
+        for node in root.iter(tag)
+        if node.text and node.text.strip()
+    ]
+    return not texts or (len(texts) == 1 and texts[0].lower() == _DRAFT_TEXT.lower())
 
 
 def _check_text(data: bytes) -> None:

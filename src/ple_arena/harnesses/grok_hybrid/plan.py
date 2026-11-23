@@ -12,6 +12,7 @@ deliverable. A path already named in the block is left to that check.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from typing import Literal
@@ -30,6 +31,7 @@ _PATH = re.compile(
 class CheckSpec:
     kind: CheckKind
     path: str
+    limits: tuple[tuple[str, float], ...] = ()
 
 
 def normalize_path(path: str) -> str:
@@ -59,14 +61,14 @@ def parse_checks(instruction: str) -> tuple[CheckSpec, ...]:
             continue
         if stripped.startswith("#"):
             continue
-        kind_text, sep, raw_path = stripped.partition(":")
+        kind_text, sep, raw_value = stripped.partition(":")
         kind = _kind(kind_text.strip().lower())
         if sep != ":" or kind is None:
             in_block = False
             continue
-        path = normalize_path(raw_path)
+        path, limits = _parse_target(raw_value)
         if path:
-            explicit.append(CheckSpec(kind, path))
+            explicit.append(CheckSpec(kind, path, limits))
     covered = {spec.path for spec in explicit}
     found = list(explicit)
     for match in _PATH.finditer(instruction):
@@ -79,10 +81,29 @@ def parse_checks(instruction: str) -> tuple[CheckSpec, ...]:
 
 
 def with_check(checks: tuple[CheckSpec, ...], kind: CheckKind, path: str) -> tuple[CheckSpec, ...]:
-    spec = CheckSpec(kind, normalize_path(path))
-    if not spec.path or spec in checks:
+    normalized = normalize_path(path)
+    if not normalized or any(existing.kind == kind and existing.path == normalized for existing in checks):
         return checks
-    return (*checks, spec)
+    return (*checks, CheckSpec(kind, normalized))
+
+
+def _parse_target(raw_value: str) -> tuple[str, tuple[tuple[str, float], ...]]:
+    tokens = raw_value.strip().split()
+    if not tokens:
+        return "", ()
+    path = normalize_path(tokens[0])
+    limits: list[tuple[str, float]] = []
+    for token in tokens[1:]:
+        key, sep, number = token.partition("=")
+        if sep != "=" or not key:
+            continue
+        try:
+            parsed = float(number)
+        except ValueError:
+            continue
+        if math.isfinite(parsed):
+            limits.append((key.strip(), parsed))
+    return path, tuple(limits)
 
 
 def _kind(text: str) -> CheckKind | None:

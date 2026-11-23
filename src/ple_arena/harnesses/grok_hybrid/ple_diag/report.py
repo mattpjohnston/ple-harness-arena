@@ -23,7 +23,7 @@ class Report:
     @staticmethod
     def from_findings(findings: tuple[Finding, ...] | list[Finding]) -> Report:
         items = tuple(findings)
-        return Report(all(item.ok for item in items), items)
+        return Report(bool(items) and all(item.ok for item in items), items)
 
     def to_json(self) -> dict[str, object]:
         return {"ok": self.ok, "findings": [item.to_json() for item in self.findings]}

@@ -29,18 +29,23 @@ class Element:
     nodes: tuple[tuple[float, float], ...]
 
 
-def check_mesh_data(data: object) -> Report:
+def parse_mesh_limits(raw: object) -> MeshLimits:
+    return _parse_limits(raw)
+
+
+def check_mesh_data(data: object, *, limits: MeshLimits | None = None) -> Report:
     try:
-        elements, limits = _parse_mesh(data)
+        elements, parsed_limits = _parse_mesh(data, parse_limits=limits is None)
     except ValueError as exc:
         return Report.from_findings((Finding("spec", False, str(exc)),))
+    effective = parsed_limits if limits is None else limits
     findings: list[Finding] = []
     for element in elements:
-        findings.extend(_check_element(element, limits))
+        findings.extend(_check_element(element, effective))
     return Report.from_findings(findings)
 
 
-def _parse_mesh(data: object) -> tuple[tuple[Element, ...], MeshLimits]:
+def _parse_mesh(data: object, *, parse_limits: bool = True) -> tuple[tuple[Element, ...], MeshLimits]:
     if not isinstance(data, dict):
         msg = "mesh spec must be an object"
         raise ValueError(msg)
@@ -49,7 +54,8 @@ def _parse_mesh(data: object) -> tuple[tuple[Element, ...], MeshLimits]:
         msg = "mesh spec needs a non-empty elements list"
         raise ValueError(msg)
     elements = tuple(_parse_element(raw, index) for index, raw in enumerate(raw_elements))
-    return elements, _parse_limits(data.get("limits"))
+    limits = _parse_limits(data.get("limits")) if parse_limits else MeshLimits()
+    return elements, limits
 
 
 def _parse_element(raw: object, index: int) -> Element:

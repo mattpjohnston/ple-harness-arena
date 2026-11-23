@@ -1,17 +1,25 @@
-"""Copy the toolkit into the task, let the model call it, and refuse a failing finish."""
+"""Run diagnostics in the harness outside solver writes and refuse a failing finish."""
 
 from __future__ import annotations
 
 import json
-import shlex
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ple_arena.harnesses.grok_hybrid.office import render_deliverable
 from ple_arena.harnesses.grok_hybrid.plan import CheckKind, CheckSpec, normalize_path, parse_checks, with_check
-from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import draft_bytes
+from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import check_deliverable_bytes, draft_bytes
+from ple_arena.harnesses.grok_hybrid.ple_diag.mesh import MeshLimits, check_mesh_data, parse_mesh_limits
+from ple_arena.harnesses.grok_hybrid.ple_diag.report import Finding, Report
+from ple_arena.harnesses.grok_hybrid.ple_diag.stability import (
+    StabilityLimits,
+    check_stability_data,
+    parse_stability_limits,
+)
+from ple_arena.harnesses.grok_hybrid.ple_diag.units import check_units_data
 from ple_arena.harnesses.grok_hybrid.runtime import out_of_time, report_usage, write_chunked
-from ple_arena.interface import Bridge, Clock, ExecResult, ModelClient, ModelReply, Outcome, TaskMessage, ToolCall
+from ple_arena.interface import Bridge, Clock, ModelClient, ModelReply, Outcome, TaskMessage, ToolCall
 
 _STOP_MARGIN_SEC = 90.0
 _MAX_TURNS = 24
@@ -24,16 +32,22 @@ _TOOL_KINDS: dict[str, CheckKind] = {
 }
 
 _SYSTEM = """You solve one physical-engineering task in the workdir.
-The package .diagnostics/ple_diag checks units, 2D mesh quality, solver stability, and deliverable files.
 Call check_units, check_mesh, check_stability, or check_deliverable on each file the task depends on.
+The harness runs the verifier and enforces required limits outside the workdir.
 write_file and read_file move UTF-8 files. exec runs a shell command.
-finish ends the task. It is refused while a required check fails. Fix the files and call finish again.
+finish ends the task. It is refused until a completed deliverable and all required checks pass.
+Fix failing files and call finish again.
 A mesh file is JSON. Each element has 3 or 4 nodes as [x, y] pairs.
-Optional limits are max_aspect, max_skew, target_size, and size_tol.
 A units file is JSON. Each item has a quantity and a dimension, or an op of add, sub, mul, or div with left and right.
-A stability file is JSON with a residuals list. Optional dt, dx, speed, and cfl_limit test abs(speed) * dt / dx.
-check_deliverable opens .md, .txt, .csv, .json, .docx, and .xlsx files.
+A stability file is JSON with a residuals list. Optional dt, dx, and speed test abs(speed) * dt / dx against CFL.
+check_deliverable opens .md, .txt, .csv, .json, .docx, and .xlsx files and rejects draft placeholders.
 """
+
+
+@dataclass(frozen=True)
+class TrustedLimits:
+    mesh: dict[str, MeshLimits]
+    stability: dict[str, StabilityLimits]
 
 
 def _string_prop(description: str) -> dict[str, str]:
@@ -112,6 +126,7 @@ async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient,
     try:
         await _install(bridge, task)
         checks = parse_checks(task.instruction)
+        trusted = await _capture_limits(bridge, checks)
         await _draft(bridge, task, checks)
     except RuntimeError as exc:
         return Outcome(final_message=str(exc), error=str(exc))
@@ -131,7 +146,7 @@ async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient,
         messages.append(_assistant(reply))
         if not reply.tool_calls:
             await _apply_reply(bridge, task, checks, reply.content or "")
-            passed, last_detail = await _finish_gate(bridge, task, checks, reply.content or "")
+            passed, last_detail = await _finish_gate(bridge, checks, trusted, reply.content or "")
             if passed:
                 return Outcome(final_message=last_detail)
             messages.append({"role": "user", "content": last_detail})
@@ -139,12 +154,12 @@ async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient,
         ordinary = [call for call in reply.tool_calls if call.name != "finish"]
         finishes = [call for call in reply.tool_calls if call.name == "finish"]
         for call in ordinary:
-            text, checks = await _dispatch_tool(bridge, task, checks, call)
+            text, checks = await _dispatch_tool(bridge, task, checks, trusted, call)
             messages.append(_tool_result(call.id, text))
         if not finishes:
             continue
         summary = _finish_summary(finishes[-1], reply.content or "")
-        passed, last_detail = await _finish_gate(bridge, task, checks, summary)
+        passed, last_detail = await _finish_gate(bridge, checks, trusted, summary)
         if passed:
             return Outcome(final_message=last_detail)
         for call in finishes:
@@ -214,51 +229,128 @@ def _deliverable_paths(checks: tuple[CheckSpec, ...]) -> str:
     return ", ".join(paths) if paths else "(none)"
 
 
+async def _capture_limits(bridge: Bridge, checks: tuple[CheckSpec, ...]) -> TrustedLimits:
+    mesh: dict[str, MeshLimits] = {}
+    stability: dict[str, StabilityLimits] = {}
+    for spec in checks:
+        if spec.kind == "mesh":
+            mesh[spec.path] = await _initial_mesh_limits(bridge, spec)
+        elif spec.kind == "stability":
+            stability[spec.path] = await _initial_stability_limits(bridge, spec)
+    return TrustedLimits(mesh=mesh, stability=stability)
+
+
+async def _initial_mesh_limits(bridge: Bridge, spec: CheckSpec) -> MeshLimits:
+    raw_limits: dict[str, object] = {}
+    data = await _read_json_object(bridge, spec.path)
+    if data is not None:
+        raw_dict = data.get("limits")
+        if isinstance(raw_dict, dict):
+            for key, value in raw_dict.items():
+                if isinstance(key, str):
+                    raw_limits[key] = value
+    for key, value in spec.limits:
+        raw_limits[key] = value
+    try:
+        return parse_mesh_limits(raw_limits) if raw_limits else MeshLimits()
+    except ValueError:
+        return MeshLimits()
+
+
+async def _initial_stability_limits(bridge: Bridge, spec: CheckSpec) -> StabilityLimits:
+    base = StabilityLimits()
+    data = await _read_json_object(bridge, spec.path)
+    if data is not None:
+        try:
+            base = parse_stability_limits(data)
+        except ValueError:
+            base = StabilityLimits()
+    overrides = dict(spec.limits)
+    if "cfl_limit" in overrides:
+        return StabilityLimits(cfl_limit=overrides["cfl_limit"], require_cfl=True)
+    return base
+
+
+async def _read_json_object(bridge: Bridge, path: str) -> dict[str, object] | None:
+    raw = await bridge.read_file(path)
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 async def _finish_gate(
     bridge: Bridge,
-    task: TaskMessage,
     checks: tuple[CheckSpec, ...],
+    trusted: TrustedLimits,
     summary: str,
 ) -> tuple[bool, str]:
-    passed, stdout = await _run_gate(bridge, task, checks)
+    passed, stdout = await _run_gate(bridge, checks, trusted)
     await bridge.log(f"diagnostics gate ok={passed}")
     if passed:
         return True, _passed_message(summary, checks, stdout)
     return False, _refused_message(stdout)
 
 
-async def _run_gate(bridge: Bridge, task: TaskMessage, checks: tuple[CheckSpec, ...]) -> tuple[bool, str]:
-    payload = {"checks": [{"kind": spec.kind, "path": spec.path} for spec in checks]}
-    await _must_write(
-        bridge,
-        ".diagnostics/gate-plan.json",
-        json.dumps(payload).encode(),
-        task.limits.max_write_bytes,
-    )
-    result = await bridge.exec(
-        _cli_command(["gate", "--plan", ".diagnostics/gate-plan.json"]),
-        timeout_sec=task.limits.exec_timeout_sec,
-    )
-    return _interpret(result)
+async def _run_gate(
+    bridge: Bridge,
+    checks: tuple[CheckSpec, ...],
+    trusted: TrustedLimits,
+) -> tuple[bool, str]:
+    if not checks:
+        report = Report.from_findings((Finding("checks", False, "no checks configured"),))
+        return report.ok, json.dumps(report.to_json())
+    findings: list[Finding] = []
+    for spec in checks:
+        findings.extend((await _evaluate_check(bridge, spec, trusted)).findings)
+    if not any(spec.kind == "deliverable" for spec in checks):
+        findings.append(Finding("deliverable", False, "at least one completed deliverable is required"))
+    report = Report.from_findings(findings)
+    return report.ok, json.dumps(report.to_json())
 
 
-def _cli_command(args: list[str]) -> str:
-    quoted = " ".join(shlex.quote(arg) for arg in args)
-    return f"PYTHONPATH=.diagnostics python3 -m ple_diag {quoted}"
+async def _evaluate_check(bridge: Bridge, spec: CheckSpec, trusted: TrustedLimits) -> Report:
+    raw = await bridge.read_file(spec.path)
+    if raw is None:
+        report = Report.from_findings((Finding("open", False, "file is missing"),))
+    elif spec.kind == "deliverable":
+        report = check_deliverable_bytes(Path(spec.path).suffix, raw)
+    else:
+        try:
+            payload = _decode_json(spec.path, raw)
+        except ValueError as exc:
+            report = Report.from_findings((Finding("spec", False, str(exc)),))
+        else:
+            if spec.kind == "units":
+                report = check_units_data(payload)
+            elif spec.kind == "mesh":
+                report = check_mesh_data(payload, limits=trusted.mesh.get(spec.path, MeshLimits()))
+            else:
+                report = check_stability_data(payload, limits=trusted.stability.get(spec.path, StabilityLimits()))
+    return _prefix(spec.kind, spec.path, report)
 
 
-def _interpret(result: ExecResult) -> tuple[bool, str]:
-    if result.timed_out:
-        return False, "Diagnostic command timed out."
-    text = result.output.strip()
+def _decode_json(path: str, raw: bytes) -> object:
+    name = Path(path).name or path
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        detail = text or f"diagnostic command exited {result.exit_code}"
-        return False, detail
-    if not isinstance(data, dict):
-        return False, text
-    return data.get("ok") is True and result.exit_code == 0, text
+        text = raw.decode("utf-8")
+    except UnicodeError as exc:
+        msg = f"cannot read {name}: {exc}"
+        raise ValueError(msg) from exc
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        msg = f"invalid JSON in {name}: {exc.msg}"
+        raise ValueError(msg) from exc
+
+
+def _prefix(kind: CheckKind, path: str, report: Report) -> Report:
+    return Report.from_findings(
+        tuple(Finding(f"{kind}:{path}:{item.name}", item.ok, item.detail) for item in report.findings)
+    )
 
 
 def _passed_message(summary: str, checks: tuple[CheckSpec, ...], stdout: str) -> str:
@@ -324,11 +416,12 @@ async def _dispatch_tool(
     bridge: Bridge,
     task: TaskMessage,
     checks: tuple[CheckSpec, ...],
+    trusted: TrustedLimits,
     call: ToolCall,
 ) -> tuple[str, tuple[CheckSpec, ...]]:
     kind = _TOOL_KINDS.get(call.name)
     if kind is not None:
-        return await _run_check_tool(bridge, task, checks, call, kind)
+        return await _run_check_tool(bridge, checks, trusted, call, kind)
     if call.name == "write_file":
         return await _write_tool(bridge, task, call), checks
     if call.name == "read_file":
@@ -340,8 +433,8 @@ async def _dispatch_tool(
 
 async def _run_check_tool(
     bridge: Bridge,
-    task: TaskMessage,
     checks: tuple[CheckSpec, ...],
+    trusted: TrustedLimits,
     call: ToolCall,
     kind: CheckKind,
 ) -> tuple[str, tuple[CheckSpec, ...]]:
@@ -352,12 +445,8 @@ async def _run_check_tool(
     if not rel:
         return f"{call.name} needs a path inside the workdir", checks
     checks = with_check(checks, kind, rel)
-    result = await bridge.exec(
-        _cli_command([kind, "--path", rel]),
-        timeout_sec=task.limits.exec_timeout_sec,
-    )
-    _passed, stdout = _interpret(result)
-    return _finding_lines(stdout), checks
+    report = await _evaluate_check(bridge, CheckSpec(kind, rel), trusted)
+    return _finding_lines(json.dumps(report.to_json())), checks
 
 
 async def _write_tool(bridge: Bridge, task: TaskMessage, call: ToolCall) -> str:
