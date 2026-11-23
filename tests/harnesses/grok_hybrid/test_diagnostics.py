@@ -6,9 +6,11 @@ import pytest
 
 from ple_arena.harnesses.grok_hybrid import HARNESS
 from ple_arena.harnesses.grok_hybrid.gate import run_diagnostics
+from ple_arena.harnesses.grok_hybrid.plan import parse_checks
 from ple_arena.harnesses.grok_hybrid.ple_diag import __file__ as toolkit_init
 from ple_arena.harnesses.grok_hybrid.ple_diag.cli import main as diag_cli_main
 from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import check_deliverable_bytes, draft_bytes
+from ple_arena.harnesses.grok_hybrid.ple_diag.mesh import check_mesh_data
 from ple_arena.harnesses.grok_hybrid.ple_diag.report import Report
 from ple_arena.interface import Harness, Limits, TaskMessage, ToolCall
 from ple_arena.testing import FakeClock, LocalBridge, ModelReply, ScriptedModel
@@ -479,5 +481,195 @@ def test_stability_limit_tampering_cannot_bypass_gate(tmp_path: Path) -> None:
     assert "cfl" in json.dumps(model.calls[1])
     assert "Diagnostic gate refused finish." in json.dumps(model.calls[2])
     assert "cfl" in json.dumps(model.calls[2])
+    assert outcome.error is None
+    assert outcome.final_message.startswith("Diagnostics passed.")
+
+
+def test_bare_reply_cannot_overwrite_memo_or_pass_diagnostics(tmp_path: Path) -> None:
+    task = TaskMessage(instruction="Write the calculation memo to memo.md.")
+    replies = [
+        ModelReply(content="Done.", input_tokens=2, output_tokens=1, model="scripted"),
+        ModelReply(
+            content=None,
+            tool_calls=(
+                ToolCall(
+                    id="w1",
+                    name="write_file",
+                    arguments=json.dumps({"path": "memo.md", "content": "Peak moment is 20 kN*m.\n"}),
+                ),
+                ToolCall(id="f1", name="finish", arguments=json.dumps({"summary": "Wrote memo.md."})),
+            ),
+            input_tokens=5,
+            output_tokens=4,
+            model="scripted",
+        ),
+    ]
+    bridge = LocalBridge(tmp_path, task)
+    model = ScriptedModel(replies)
+    outcome = asyncio.run(run_diagnostics(task, bridge, model, FakeClock()))
+
+    assert len(model.calls) == 2
+    assert "Diagnostic gate refused finish." in json.dumps(model.calls[1])
+    assert (tmp_path / "memo.md").read_text() == "Peak moment is 20 kN*m.\n"
+    assert outcome.error is None
+    assert "Deliverable format checks passed" in outcome.final_message
+    assert not outcome.final_message.startswith("Diagnostics passed.")
+    assert "deliverable is complete" not in outcome.final_message
+
+
+def test_deliverable_check_reports_format_check_not_completeness() -> None:
+    report = check_deliverable_bytes(".md", b"Peak moment is 20 kN*m.\n")
+
+    assert report.ok is True
+    names = [finding.name for finding in report.findings]
+    details = " ".join(finding.detail.lower() for finding in report.findings)
+    assert "complete" not in names
+    assert "format" in names
+    assert "deliverable is complete" not in details
+    assert "format" in details
+
+
+def test_supplied_input_csv_is_tracked_separately_from_requested_deliverables(tmp_path: Path) -> None:
+    input_body = "case,load_kn\nA,10\n"
+    (tmp_path / "input.csv").write_text(input_body)
+    instruction = "Read input.csv and write the calculation summary to report.md."
+    deliverables = [spec.path for spec in parse_checks(instruction) if spec.kind == "deliverable"]
+    assert deliverables == ["report.md"]
+
+    task = TaskMessage(instruction=instruction)
+    replies = [
+        ModelReply(
+            content=None,
+            tool_calls=(
+                ToolCall(id="c1", name="check_deliverable", arguments=json.dumps({"path": "input.csv"})),
+                ToolCall(id="f1", name="finish", arguments=json.dumps({"summary": "Checked input."})),
+            ),
+            input_tokens=4,
+            output_tokens=3,
+            model="scripted",
+        ),
+        ModelReply(
+            content=None,
+            tool_calls=(
+                ToolCall(
+                    id="w1",
+                    name="write_file",
+                    arguments=json.dumps({"path": "report.md", "content": "Peak load is 10 kN.\n"}),
+                ),
+                ToolCall(id="f2", name="finish", arguments=json.dumps({"summary": "Wrote report.md."})),
+            ),
+            input_tokens=6,
+            output_tokens=4,
+            model="scripted",
+        ),
+    ]
+    bridge = LocalBridge(tmp_path, task)
+    model = ScriptedModel(replies)
+    outcome = asyncio.run(run_diagnostics(task, bridge, model, FakeClock()))
+
+    assert len(model.calls) == 2
+    assert "Diagnostic gate refused finish." in json.dumps(model.calls[1])
+    assert (tmp_path / "input.csv").read_text() == input_body
+    assert "Deliverables: report.md." in outcome.final_message
+    assert "deliverable:input.csv" not in outcome.final_message
+    assert outcome.error is None
+
+
+def test_input_only_instruction_refuses_finish_without_new_deliverable(tmp_path: Path) -> None:
+    (tmp_path / "input.csv").write_text("case,load_kn\nA,10\n")
+    task = TaskMessage(instruction="Read input.csv and compute the peak load.")
+    replies = [
+        ModelReply(
+            content=None,
+            tool_calls=(
+                ToolCall(id="c1", name="check_deliverable", arguments=json.dumps({"path": "input.csv"})),
+                ToolCall(id="f1", name="finish", arguments=json.dumps({"summary": "Done."})),
+            ),
+            input_tokens=3,
+            output_tokens=2,
+            model="scripted",
+        ),
+        ModelReply(
+            content=None,
+            tool_calls=(
+                ToolCall(
+                    id="w1",
+                    name="write_file",
+                    arguments=json.dumps({"path": "summary.md", "content": "Peak load is 10 kN.\n"}),
+                ),
+                ToolCall(id="c2", name="check_deliverable", arguments=json.dumps({"path": "summary.md"})),
+                ToolCall(id="f2", name="finish", arguments=json.dumps({"summary": "Wrote summary.md."})),
+            ),
+            input_tokens=5,
+            output_tokens=4,
+            model="scripted",
+        ),
+    ]
+    bridge = LocalBridge(tmp_path, task)
+    model = ScriptedModel(replies)
+    outcome = asyncio.run(run_diagnostics(task, bridge, model, FakeClock()))
+
+    assert len(model.calls) == 2
+    assert "Diagnostic gate refused finish." in json.dumps(model.calls[1])
+    assert "Deliverables: summary.md." in outcome.final_message
+    assert "input.csv" not in outcome.final_message
+    assert outcome.error is None
+
+
+def test_mesh_checker_rejects_self_crossing_and_invalid_quadrilaterals(tmp_path: Path) -> None:
+    bowtie = {"elements": [{"id": "bow", "nodes": [[0, 0], [1, 1], [1, 0], [0, 1]]}]}
+    dart = {"elements": [{"id": "dart", "nodes": [[0, 0], [2, 0], [0.5, 0.5], [0, 2]]}]}
+    flat = {"elements": [{"id": "flat", "nodes": [[0, 0], [1, 0], [2, 0]]}]}
+
+    bow_report = check_mesh_data(bowtie)
+    dart_report = check_mesh_data(dart)
+    flat_report = check_mesh_data(flat)
+
+    assert bow_report.ok is False
+    assert [finding.name for finding in bow_report.findings] == ["geometry:bow"]
+    assert dart_report.ok is False
+    assert [finding.name for finding in dart_report.findings] == ["geometry:dart"]
+    assert flat_report.ok is False
+    assert [finding.name for finding in flat_report.findings] == ["geometry:flat"]
+
+    (tmp_path / "mesh.json").write_text(json.dumps(bowtie))
+    task = TaskMessage(instruction="Review the mesh and write report.md.\n\n[diagnostics]\nmesh: mesh.json\n")
+    replies = [
+        ModelReply(
+            content=None,
+            tool_calls=(
+                ToolCall(
+                    id="r1",
+                    name="write_file",
+                    arguments=json.dumps({"path": "report.md", "content": "Checked mesh.\n"}),
+                ),
+                ToolCall(id="f1", name="finish", arguments=json.dumps({"summary": "Done."})),
+            ),
+            input_tokens=4,
+            output_tokens=3,
+            model="scripted",
+        ),
+        ModelReply(
+            content=None,
+            tool_calls=(
+                ToolCall(
+                    id="m1",
+                    name="write_file",
+                    arguments=json.dumps({"path": "mesh.json", "content": json.dumps(_SQUARE)}),
+                ),
+                ToolCall(id="f2", name="finish", arguments=json.dumps({"summary": "Fixed quad winding."})),
+            ),
+            input_tokens=6,
+            output_tokens=4,
+            model="scripted",
+        ),
+    ]
+    bridge = LocalBridge(tmp_path, task)
+    model = ScriptedModel(replies)
+    outcome = asyncio.run(run_diagnostics(task, bridge, model, FakeClock()))
+
+    assert len(model.calls) == 2
+    assert "Diagnostic gate refused finish." in json.dumps(model.calls[1])
+    assert "geometry:bow" in json.dumps(model.calls[1])
     assert outcome.error is None
     assert outcome.final_message.startswith("Diagnostics passed.")

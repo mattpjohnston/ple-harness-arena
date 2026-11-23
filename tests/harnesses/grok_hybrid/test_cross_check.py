@@ -6,8 +6,17 @@ from typing import Any
 
 from ple_arena.harnesses.grok_hybrid import HARNESS
 from ple_arena.harnesses.grok_hybrid.cross_check import run_cross_check
-from ple_arena.interface import Harness, ModelReply, TaskMessage
+from ple_arena.interface import Harness, ModelReply, TaskMessage, ToolCall
 from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
+
+_SKEWED = {
+    "elements": [{"id": "bad", "nodes": [[0, 0], [1, 0], [1.2, 0.1], [0.2, 0.1]]}],
+    "limits": {"max_aspect": 10, "max_skew": 0.5},
+}
+_SQUARE = {
+    "elements": [{"id": "q", "nodes": [[0, 0], [1, 0], [1, 1], [0, 1]]}],
+    "limits": {"max_aspect": 10, "max_skew": 0.5},
+}
 
 _MOMENT = {
     "name": "moment",
@@ -170,7 +179,7 @@ def test_model_supplied_tolerance_cannot_hide_disagreement(tmp_path: Path) -> No
     _assert_usage(bridge, model, [("scripted", 5, 5, 0), ("scripted", 5, 5, 0)])
 
 
-def test_explained_disagreement_publishes_only_after_separate_check_agrees(tmp_path: Path) -> None:
+def test_explained_disagreement_publishes_only_after_consistency_agreement(tmp_path: Path) -> None:
     task, bridge, clock = _task(tmp_path, "Deliverable: /app/calc.md\n\nReport the moment.\n")
     disputed = {
         **_MOMENT,
@@ -193,12 +202,94 @@ def test_explained_disagreement_publishes_only_after_separate_check_agrees(tmp_p
     assert len(model.calls) == 2
     sent_back = "\n".join(str(message.get("content", "")) for message in model.calls[1])
     assert "Conflict on moment" in sent_back
+    assert "separate check" not in sent_back.lower()
     delivered = (tmp_path / "calc.md").read_text()
     assert "status: agreed" in delivered
+    assert "consistency" in delivered.lower()
     assert "figure: 20 kN*m" in delivered
     assert "15" not in delivered
     assert "figure 20 kN*m" in outcome.final_message
+    assert "consistency" in outcome.final_message.lower()
     _assert_usage(bridge, model, [("scripted", 8, 8, 0), ("scripted", 7, 6, 0)])
+
+
+def test_deliverable_line_does_not_bypass_required_mesh_diagnostics(tmp_path: Path) -> None:
+    (tmp_path / "mesh.json").write_text(json.dumps(_SKEWED))
+    instruction = (
+        "Deliverable: /app/calc.json\n\n"
+        "Moment of a 10 kN force on a 2 m lever. Verify the mesh.\n\n"
+        "[diagnostics]\n"
+        "mesh: mesh.json\n"
+    )
+    task, bridge, clock = _task(tmp_path, instruction)
+    same_wrong = {
+        "name": "moment",
+        "expression": "F * L",
+        "bindings": {"F": "10*kN", "L": "1.5*m"},
+        "units": "kN*m",
+        "script": "print(15)",
+        "script_units": "kN*m",
+        "explanation": "",
+    }
+    replies = [
+        _reply(_body(same_wrong), 5, 4),
+        ModelReply(
+            content=None,
+            tool_calls=(
+                ToolCall(
+                    id="m1",
+                    name="write_file",
+                    arguments=json.dumps({"path": "mesh.json", "content": json.dumps(_SQUARE)}),
+                ),
+                ToolCall(
+                    id="c1",
+                    name="write_file",
+                    arguments=json.dumps({"path": "calc.json", "content": json.dumps({"moment_kn_m": 20})}),
+                ),
+                ToolCall(id="f1", name="finish", arguments=json.dumps({"summary": "Fixed mesh and wrote calc.json."})),
+            ),
+            input_tokens=7,
+            output_tokens=5,
+            model="scripted",
+        ),
+    ]
+    model = ScriptedModel(replies)
+
+    outcome = asyncio.run(HARNESS.run(task, bridge, model, clock))
+
+    assert len(model.calls) == 2
+    assert "Diagnostic gate refused finish." in json.dumps(model.calls[1])
+    assert "skew" in json.dumps(model.calls[1])
+    assert json.loads((tmp_path / "mesh.json").read_text()) == _SQUARE
+    assert json.loads((tmp_path / "calc.json").read_text()) == {"moment_kn_m": 20}
+    assert outcome.error is None
+    assert outcome.final_message.startswith("Diagnostics passed.")
+
+
+def test_matching_wrong_inputs_reports_consistency_check_not_checked(tmp_path: Path) -> None:
+    instruction = "Deliverable: /app/calc.md\nDeliverable: /app/calc.json\n\nMoment of a 10 kN force on a 2 m lever.\n"
+    task, bridge, clock = _task(tmp_path, instruction)
+    same_wrong = {
+        "name": "moment",
+        "expression": "F * L",
+        "bindings": {"F": "10*kN", "L": "1.5*m"},
+        "units": "kN*m",
+        "script": "print(15)",
+        "script_units": "kN*m",
+        "explanation": "",
+    }
+    model = ScriptedModel([_reply(_body(same_wrong), 6, 5)])
+
+    outcome = asyncio.run(HARNESS.run(task, bridge, model, clock))
+
+    payload = json.loads((tmp_path / "calc.json").read_text())
+    markdown = (tmp_path / "calc.md").read_text()
+    assert payload["status"] == "consistent"
+    assert payload["status"] != "checked"
+    assert payload["check_scope"] == "consistency_only"
+    assert "consistency" in markdown.lower()
+    assert "consistency" in outcome.final_message.lower()
+    assert outcome.error is None
 
 
 def test_stops_before_the_clock_runs_out(tmp_path: Path) -> None:
