@@ -123,17 +123,16 @@ def _non_negative(raw: object, label: str) -> float:
 
 
 def _check_element(element: Element, limits: MeshLimits) -> tuple[Finding, ...]:
+    geometry_error = _geometry_error(element.nodes)
+    if geometry_error is not None:
+        return (Finding(f"geometry:{element.id}", False, geometry_error),)
     lengths = _edge_lengths(element.nodes)
-    shortest = min(lengths)
-    if shortest == 0:
-        aspect = Finding(f"aspect:{element.id}", False, "zero length edge")
-    else:
-        ratio = max(lengths) / shortest
-        aspect = Finding(
-            f"aspect:{element.id}",
-            ratio <= limits.max_aspect,
-            f"aspect {ratio:.4g} limit {limits.max_aspect:.4g}",
-        )
+    ratio = max(lengths) / min(lengths)
+    aspect = Finding(
+        f"aspect:{element.id}",
+        ratio <= limits.max_aspect,
+        f"aspect {ratio:.4g} limit {limits.max_aspect:.4g}",
+    )
     ideal = 60.0 if len(element.nodes) == 3 else 90.0
     skewness = max(abs(angle - ideal) for angle in _angles(element.nodes)) / ideal
     skew = Finding(
@@ -153,6 +152,87 @@ def _check_element(element: Element, limits: MeshLimits) -> tuple[Finding, ...]:
             )
         )
     return tuple(findings)
+
+
+def _geometry_error(nodes: tuple[tuple[float, float], ...]) -> str | None:
+    lengths = _edge_lengths(nodes)
+    if min(lengths) == 0:
+        return "zero length edge"
+    max_len = max(lengths)
+    coord_eps = 1e-12 * max_len
+    area_eps = 1e-12 * max_len * max_len
+    duplicate = _duplicate_node_error(nodes, coord_eps)
+    if duplicate is not None:
+        return duplicate
+    if len(nodes) == 3:
+        return "degenerate zero-area triangle" if abs(_orient(nodes[0], nodes[1], nodes[2])) <= area_eps else None
+    return _quad_geometry_error(nodes, area_eps=area_eps, coord_eps=coord_eps)
+
+
+def _duplicate_node_error(nodes: tuple[tuple[float, float], ...], coord_eps: float) -> str | None:
+    count = len(nodes)
+    for i in range(count):
+        for j in range(i + 1, count):
+            if math.hypot(nodes[j][0] - nodes[i][0], nodes[j][1] - nodes[i][1]) <= coord_eps:
+                if j == i + 1 or (i == 0 and j == count - 1):
+                    return "zero length edge"
+                return "duplicate nodes"
+    return None
+
+
+def _quad_geometry_error(
+    nodes: tuple[tuple[float, float], ...],
+    *,
+    area_eps: float,
+    coord_eps: float,
+) -> str | None:
+    p0, p1, p2, p3 = nodes
+    if _segments_intersect(p0, p1, p2, p3, area_eps=area_eps, coord_eps=coord_eps) or _segments_intersect(
+        p1, p2, p3, p0, area_eps=area_eps, coord_eps=coord_eps
+    ):
+        return "self-crossing quadrilateral"
+    turns = tuple(_orient(nodes[(i - 1) % 4], nodes[i], nodes[(i + 1) % 4]) for i in range(4))
+    if any(abs(turn) <= area_eps for turn in turns):
+        return "degenerate quadrilateral with collinear vertices"
+    if not (all(turn > 0 for turn in turns) or all(turn < 0 for turn in turns)):
+        return "non-convex quadrilateral"
+    return None
+
+
+def _orient(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def _on_segment(a: tuple[float, float], b: tuple[float, float], p: tuple[float, float], eps: float) -> bool:
+    return (
+        min(a[0], b[0]) - eps <= p[0] <= max(a[0], b[0]) + eps
+        and min(a[1], b[1]) - eps <= p[1] <= max(a[1], b[1]) + eps
+    )
+
+
+def _segments_intersect(
+    a: tuple[float, float],
+    b: tuple[float, float],
+    c: tuple[float, float],
+    d: tuple[float, float],
+    *,
+    area_eps: float,
+    coord_eps: float,
+) -> bool:
+    o1 = _orient(a, b, c)
+    o2 = _orient(a, b, d)
+    o3 = _orient(c, d, a)
+    o4 = _orient(c, d, b)
+    if ((o1 > area_eps and o2 < -area_eps) or (o1 < -area_eps and o2 > area_eps)) and (
+        (o3 > area_eps and o4 < -area_eps) or (o3 < -area_eps and o4 > area_eps)
+    ):
+        return True
+    return (
+        (abs(o1) <= area_eps and _on_segment(a, b, c, coord_eps))
+        or (abs(o2) <= area_eps and _on_segment(a, b, d, coord_eps))
+        or (abs(o3) <= area_eps and _on_segment(c, d, a, coord_eps))
+        or (abs(o4) <= area_eps and _on_segment(c, d, b, coord_eps))
+    )
 
 
 def _edge_lengths(nodes: tuple[tuple[float, float], ...]) -> tuple[float, ...]:

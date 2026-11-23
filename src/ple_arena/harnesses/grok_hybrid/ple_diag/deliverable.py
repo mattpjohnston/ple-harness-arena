@@ -52,9 +52,11 @@ def check_deliverable_bytes(suffix: str, data: bytes) -> Report:
     opened = Finding("open", True, f"opened {kind or 'file'}")
     if is_draft_placeholder(kind, data):
         return Report.from_findings(
-            (opened, Finding("complete", False, "deliverable is still the generated draft placeholder"))
+            (opened, Finding("format", False, "deliverable is still the generated draft placeholder"))
         )
-    return Report.from_findings((opened, Finding("complete", True, "deliverable is complete")))
+    return Report.from_findings(
+        (opened, Finding("format", True, "format check passed (non-draft; content not verified)"))
+    )
 
 
 def draft_bytes(suffix: str) -> bytes | None:

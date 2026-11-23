@@ -8,7 +8,7 @@ from pathlib import Path
 
 from ple_arena.harnesses.grok_hybrid import HARNESS
 from ple_arena.harnesses.grok_hybrid.toolbelt import DIST_NAMES, import_check_command, wheel_root
-from ple_arena.interface import ExecResult, ModelReply, TaskMessage
+from ple_arena.interface import ExecResult, ModelReply, TaskMessage, ToolCall
 from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
 
 
@@ -42,7 +42,24 @@ def test_wheel_house_has_both_python_versions() -> None:
 def test_toolbelt_installs_in_the_scratch_directory_without_network(tmp_path: Path) -> None:
     task = TaskMessage(instruction="Write memo.md.")
     bridge = RecordingBridge(tmp_path, task)
-    model = ScriptedModel([ModelReply(content="Done.", input_tokens=2, output_tokens=1, model="scripted")])
+    model = ScriptedModel(
+        [
+            ModelReply(
+                content=None,
+                tool_calls=(
+                    ToolCall(
+                        id="w1",
+                        name="write_file",
+                        arguments=json.dumps({"path": "memo.md", "content": "Toolbelt check memo.\n"}),
+                    ),
+                    ToolCall(id="f1", name="finish", arguments=json.dumps({"summary": "Wrote memo.md."})),
+                ),
+                input_tokens=2,
+                output_tokens=1,
+                model="scripted",
+            )
+        ]
+    )
     outcome = asyncio.run(HARNESS.run(task, bridge, model, FakeClock()))
 
     assert outcome.error is None

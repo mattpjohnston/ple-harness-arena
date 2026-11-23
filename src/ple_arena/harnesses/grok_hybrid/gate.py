@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ple_arena.harnesses.grok_hybrid.office import render_deliverable
-from ple_arena.harnesses.grok_hybrid.plan import CheckKind, CheckSpec, normalize_path, parse_checks, with_check
+from ple_arena.harnesses.grok_hybrid.plan import CheckKind, CheckSpec, normalize_path, parse_plan, with_check
 from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import check_deliverable_bytes, draft_bytes
 from ple_arena.harnesses.grok_hybrid.ple_diag.mesh import MeshLimits, check_mesh_data, parse_mesh_limits
 from ple_arena.harnesses.grok_hybrid.ple_diag.report import Finding, Report
@@ -24,6 +24,7 @@ from ple_arena.interface import Bridge, Clock, ModelClient, ModelReply, Outcome,
 _STOP_MARGIN_SEC = 90.0
 _MAX_TURNS = 24
 _READ_CAP = 12_000
+_AUTO_RENDER_SUFFIXES: frozenset[str] = frozenset({".json", ".docx", ".xlsx"})
 _TOOL_KINDS: dict[str, CheckKind] = {
     "check_units": "units",
     "check_mesh": "mesh",
@@ -35,12 +36,13 @@ _SYSTEM = """You solve one physical-engineering task in the workdir.
 Call check_units, check_mesh, check_stability, or check_deliverable on each file the task depends on.
 The harness runs the verifier and enforces required limits outside the workdir.
 write_file and read_file move UTF-8 files. exec runs a shell command.
-finish ends the task. It is refused until a completed deliverable and all required checks pass.
+Write UTF-8 deliverables with write_file.
+finish ends the task. It is refused until requested deliverables pass format checks and required diagnostics pass.
 Fix failing files and call finish again.
 A mesh file is JSON. Each element has 3 or 4 nodes as [x, y] pairs.
 A units file is JSON. Each item has a quantity and a dimension, or an op of add, sub, mul, or div with left and right.
 A stability file is JSON with a residuals list. Optional dt, dx, and speed test abs(speed) * dt / dx against CFL.
-check_deliverable opens .md, .txt, .csv, .json, .docx, and .xlsx files and rejects draft placeholders.
+check_deliverable checks file format for .md, .txt, .csv, .json, .docx, and .xlsx files and rejects draft placeholders.
 """
 
 
@@ -125,7 +127,9 @@ _TOOLS: list[dict[str, Any]] = [
 async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
     try:
         await _install(bridge, task)
-        checks = parse_checks(task.instruction)
+        plan = parse_plan(task.instruction)
+        checks = plan.checks
+        input_paths = frozenset(plan.inputs)
         trusted = await _capture_limits(bridge, checks)
         await _draft(bridge, task, checks)
     except RuntimeError as exc:
@@ -154,7 +158,7 @@ async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient,
         ordinary = [call for call in reply.tool_calls if call.name != "finish"]
         finishes = [call for call in reply.tool_calls if call.name == "finish"]
         for call in ordinary:
-            text, checks = await _dispatch_tool(bridge, task, checks, trusted, call)
+            text, checks = await _dispatch_tool(bridge, task, checks, trusted, call, input_paths=input_paths)
             messages.append(_tool_result(call.id, text))
         if not finishes:
             continue
@@ -180,14 +184,27 @@ async def _apply_reply(bridge: Bridge, task: TaskMessage, checks: tuple[CheckSpe
     for spec in checks:
         if spec.kind != "deliverable":
             continue
+        suffix = Path(spec.path).suffix.lower()
+        if suffix not in _AUTO_RENDER_SUFFIXES:
+            continue
+        if suffix == ".json" and not _is_json_container(content):
+            continue
         existing = await bridge.read_file(spec.path)
-        draft = draft_bytes(Path(spec.path).suffix)
+        draft = draft_bytes(suffix)
         if existing and existing != draft:
             continue
         data = render_deliverable(spec.path, content, task.instruction)
         if data is None:
             continue
         await _must_write(bridge, spec.path, data, task.limits.max_write_bytes)
+
+
+def _is_json_container(content: str) -> bool:
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(parsed, (dict, list))
 
 
 def _toolkit_files() -> tuple[tuple[str, bytes], ...]:
@@ -307,7 +324,7 @@ async def _run_gate(
     for spec in checks:
         findings.extend((await _evaluate_check(bridge, spec, trusted)).findings)
     if not any(spec.kind == "deliverable" for spec in checks):
-        findings.append(Finding("deliverable", False, "at least one completed deliverable is required"))
+        findings.append(Finding("deliverable", False, "at least one non-draft deliverable is required"))
     report = Report.from_findings(findings)
     return report.ok, json.dumps(report.to_json())
 
@@ -354,8 +371,14 @@ def _prefix(kind: CheckKind, path: str, report: Report) -> Report:
 
 
 def _passed_message(summary: str, checks: tuple[CheckSpec, ...], stdout: str) -> str:
+    has_engineering_checks = any(spec.kind != "deliverable" for spec in checks)
+    header = (
+        "Diagnostics passed. Deliverable checks verify format only."
+        if has_engineering_checks
+        else "Deliverable format checks passed (content not verified)."
+    )
     lines = [
-        "Diagnostics passed.",
+        header,
         f"Deliverables: {_deliverable_paths(checks)}.",
         _finding_lines(stdout),
     ]
@@ -418,10 +441,12 @@ async def _dispatch_tool(
     checks: tuple[CheckSpec, ...],
     trusted: TrustedLimits,
     call: ToolCall,
+    *,
+    input_paths: frozenset[str],
 ) -> tuple[str, tuple[CheckSpec, ...]]:
     kind = _TOOL_KINDS.get(call.name)
     if kind is not None:
-        return await _run_check_tool(bridge, checks, trusted, call, kind)
+        return await _run_check_tool(bridge, checks, trusted, call, kind, input_paths=input_paths)
     if call.name == "write_file":
         return await _write_tool(bridge, task, call), checks
     if call.name == "read_file":
@@ -437,6 +462,8 @@ async def _run_check_tool(
     trusted: TrustedLimits,
     call: ToolCall,
     kind: CheckKind,
+    *,
+    input_paths: frozenset[str],
 ) -> tuple[str, tuple[CheckSpec, ...]]:
     path = _object_args(call).get("path")
     if not isinstance(path, str):
@@ -444,6 +471,12 @@ async def _run_check_tool(
     rel = normalize_path(path)
     if not rel:
         return f"{call.name} needs a path inside the workdir", checks
+    if (
+        kind == "deliverable"
+        and rel in input_paths
+        and not any(spec.kind == "deliverable" and spec.path == rel for spec in checks)
+    ):
+        return f"{rel} is a supplied input file, not a requested deliverable", checks
     checks = with_check(checks, kind, rel)
     report = await _evaluate_check(bridge, CheckSpec(kind, rel), trusted)
     return _finding_lines(json.dumps(report.to_json())), checks

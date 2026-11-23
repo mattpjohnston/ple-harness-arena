@@ -88,7 +88,7 @@ def test_scripted_run_writes_deliverables_and_records_usage(tmp_path: Path) -> N
 
     assert (tmp_path / "memo.md").read_text() == "Reaction is 12.5 kN.\n"
     assert (tmp_path / "loads.csv").read_text() == "case,kn\nA,12.5\n"
-    assert "Diagnostics passed." in outcome.final_message
+    assert "Deliverable format checks passed" in outcome.final_message
     assert "memo.md" in outcome.final_message
     assert "loads.csv" in outcome.final_message
     assert outcome.error is None
@@ -114,6 +114,11 @@ def test_refuses_finish_until_the_mesh_passes(tmp_path: Path) -> None:
                     id="w",
                     name="write_file",
                     arguments=json.dumps({"path": "mesh.json", "content": json.dumps(_SQUARE)}),
+                ),
+                ToolCall(
+                    id="r",
+                    name="write_file",
+                    arguments=json.dumps({"path": "report.md", "content": "Mesh corrected.\n"}),
                 ),
             ),
             input_tokens=8,
@@ -144,11 +149,26 @@ def test_toolkit_is_copied_under_the_write_limit_and_runs(tmp_path: Path) -> Non
 
     task = TaskMessage(instruction="Write memo.md.", limits=Limits(max_write_bytes=limit))
     bridge = RecordingBridge(tmp_path, task)
-    model = ScriptedModel([ModelReply(content="Done.", model="scripted")])
+    model = ScriptedModel(
+        [
+            ModelReply(
+                content=None,
+                tool_calls=(
+                    ToolCall(
+                        id="w1",
+                        name="write_file",
+                        arguments=json.dumps({"path": "memo.md", "content": "Reaction is 10 kN.\n"}),
+                    ),
+                    ToolCall(id="f1", name="finish", arguments=json.dumps({"summary": "Wrote memo.md."})),
+                ),
+                model="scripted",
+            )
+        ]
+    )
     outcome = asyncio.run(HARNESS.run(task, bridge, model, FakeClock()))
 
     assert outcome.error is None
-    assert outcome.final_message.startswith("Diagnostics passed.")
+    assert outcome.final_message.startswith("Deliverable format checks passed")
     assert bridge.writes
     assert all(size <= limit for _path, size in bridge.writes)
     assert any(sum(1 for path, _size in bridge.writes if path == written) > 1 for written, _size in bridge.writes)
@@ -224,7 +244,7 @@ def test_empty_check_set_refuses_finish_until_deliverable_passes(tmp_path: Path)
     assert "Diagnostic gate refused finish." in json.dumps(model.calls[1])
     assert (tmp_path / "memo.md").read_text() == "Reaction is 10 kN.\n"
     assert outcome.error is None
-    assert outcome.final_message.startswith("Diagnostics passed.")
+    assert outcome.final_message.startswith("Deliverable format checks passed")
 
 
 def test_mesh_only_plan_refuses_finish_without_deliverable(tmp_path: Path) -> None:
@@ -302,7 +322,7 @@ def test_markdown_placeholder_is_refused_until_completed(tmp_path: Path) -> None
     assert "Diagnostic gate refused finish." in json.dumps(model.calls[1])
     assert (tmp_path / "memo.md").read_text() == "Peak moment is 20 kN*m.\n"
     assert outcome.error is None
-    assert outcome.final_message.startswith("Diagnostics passed.")
+    assert outcome.final_message.startswith("Deliverable format checks passed")
 
 
 def test_verifier_tampering_in_workspace_cannot_bypass_gate(tmp_path: Path) -> None:

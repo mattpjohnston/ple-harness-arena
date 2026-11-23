@@ -70,7 +70,7 @@ def _gate(plan_path: Path) -> Report:
             has_deliverable = True
         findings.extend(_one_check(raw).findings)
     if not has_deliverable:
-        findings.append(Finding("deliverable", False, "at least one completed deliverable is required"))
+        findings.append(Finding("deliverable", False, "at least one non-draft deliverable is required"))
     return Report.from_findings(findings)
 
 
