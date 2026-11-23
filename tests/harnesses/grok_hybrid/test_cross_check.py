@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from ple_arena.harnesses.grok_hybrid import HARNESS
+from ple_arena.harnesses.grok_hybrid.cross_check import run_cross_check
 from ple_arena.interface import Harness, ModelReply, TaskMessage
 from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
 
@@ -110,26 +111,94 @@ def test_unit_mismatch_never_reaches_the_deliverable(tmp_path: Path) -> None:
 
 
 def test_explained_disagreement_records_both_values(tmp_path: Path) -> None:
-    task, bridge, clock = _task(tmp_path, "Deliverable: /app/calc.md\n\nReport the moment.\n")
+    instruction = "Deliverable: /app/calc.md\nDeliverable: /app/calc.json\n\nReport the moment.\n"
+    task, bridge, clock = _task(tmp_path, instruction)
     explained = {
+        **_MOMENT,
+        "units": "kN*m",
+        "script": "print(15)",
+        "script_units": "kN*m",
+        "explanation": "Unresolved.",
+    }
+    model = ScriptedModel([_reply(_body(explained), 8, 8), _reply(_body(explained), 9, 7)])
+
+    outcome = asyncio.run(HARNESS.run(task, bridge, model, clock))
+
+    delivered = (tmp_path / "calc.md").read_text()
+    payload = json.loads((tmp_path / "calc.json").read_text())
+    assert len(model.calls) == 2
+    assert "status: conflict" in delivered
+    assert "status: explained" not in delivered
+    assert "symbolic: 20 kN*m" in delivered
+    assert "numerical: 15 kN*m" in delivered
+    assert "Unresolved." in delivered
+    assert "figure:" not in delivered
+    assert payload["status"] == "unresolved"
+    assert payload["quantities"][0]["status"] == "conflict"
+    assert "figure" not in payload["quantities"][0]
+    assert "No figure was written." in outcome.final_message
+    assert "figure 20" not in outcome.final_message
+    _assert_usage(bridge, model, [("scripted", 8, 8, 0), ("scripted", 9, 7, 0)])
+
+
+def test_model_supplied_tolerance_cannot_hide_disagreement(tmp_path: Path) -> None:
+    instruction = "Deliverable: /app/calc.md\nDeliverable: /app/calc.json\n\nReport the moment.\n"
+    task, bridge, clock = _task(tmp_path, instruction)
+    widened = {
+        **_MOMENT,
+        "units": "kN*m",
+        "script": "print(15)",
+        "script_units": "kN*m",
+        "tolerance_rel": 1.0,
+        "tolerance_abs": 100.0,
+        "explanation": "",
+    }
+    model = ScriptedModel([_reply(_body(widened), 5, 5), _reply(_body(widened), 5, 5)])
+
+    outcome = asyncio.run(run_cross_check(task, bridge, model, clock))
+
+    delivered = (tmp_path / "calc.md").read_text()
+    payload = json.loads((tmp_path / "calc.json").read_text())
+    assert len(model.calls) == 2
+    assert "status: conflict" in delivered
+    assert "tolerance_rel: 1e-06" in delivered
+    assert "tolerance_abs: 1e-09" in delivered
+    assert "figure:" not in delivered
+    assert payload["quantities"][0]["status"] == "conflict"
+    assert "figure" not in payload["quantities"][0]
+    assert "No figure was written." in outcome.final_message
+    _assert_usage(bridge, model, [("scripted", 5, 5, 0), ("scripted", 5, 5, 0)])
+
+
+def test_explained_disagreement_publishes_only_after_separate_check_agrees(tmp_path: Path) -> None:
+    task, bridge, clock = _task(tmp_path, "Deliverable: /app/calc.md\n\nReport the moment.\n")
+    disputed = {
         **_MOMENT,
         "units": "kN*m",
         "script": "print(15)",
         "script_units": "kN*m",
         "explanation": "The script leaves out the second metre of the lever.",
     }
-    model = ScriptedModel([_reply(_body(explained), 8, 8)])
+    resolved = {
+        **_MOMENT,
+        "units": "kN*m",
+        "script": "print(20)",
+        "script_units": "kN*m",
+        "explanation": "",
+    }
+    model = ScriptedModel([_reply(_body(disputed), 8, 8), _reply(_body(resolved), 7, 6)])
 
-    outcome = asyncio.run(HARNESS.run(task, bridge, model, clock))
+    outcome = asyncio.run(run_cross_check(task, bridge, model, clock))
 
+    assert len(model.calls) == 2
+    sent_back = "\n".join(str(message.get("content", "")) for message in model.calls[1])
+    assert "Conflict on moment" in sent_back
     delivered = (tmp_path / "calc.md").read_text()
-    assert "status: explained" in delivered
-    assert "symbolic: 20 kN*m" in delivered
-    assert "numerical: 15 kN*m" in delivered
-    assert "The script leaves out the second metre of the lever." in delivered
+    assert "status: agreed" in delivered
     assert "figure: 20 kN*m" in delivered
-    assert "explained" in outcome.final_message
-    _assert_usage(bridge, model, [("scripted", 8, 8, 0)])
+    assert "15" not in delivered
+    assert "figure 20 kN*m" in outcome.final_message
+    _assert_usage(bridge, model, [("scripted", 8, 8, 0), ("scripted", 7, 6, 0)])
 
 
 def test_stops_before_the_clock_runs_out(tmp_path: Path) -> None:
