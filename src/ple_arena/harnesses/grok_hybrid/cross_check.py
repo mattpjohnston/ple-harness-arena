@@ -24,6 +24,8 @@ from ple_arena.interface import Bridge, Clock, ModelClient, Outcome, TaskMessage
 
 STOP_MARGIN_SEC = 30.0
 MAX_MODEL_CALLS = 4
+DEFAULT_TOLERANCE_REL = 1e-6
+DEFAULT_TOLERANCE_ABS = 1e-9
 _EXEC_CAP_SEC = 30
 _SCRIPT_BYTES = 100_000
 
@@ -42,8 +44,6 @@ You propose the quantities in a calculation. Reply with one JSON object only.
   "units": "kN*m",
   "script": "print(20)",
   "script_units": "kN*m",
-  "tolerance_rel": 1e-6,
-  "tolerance_abs": 1e-9,
   "explanation": ""
 }]}
 
@@ -52,21 +52,21 @@ Allowed unit names are N, kN, MN, m, mm, cm, km, s, kg, Pa, kPa, MPa and GPa.
 Write products as kN*m.
 The script is plain Python, run in the task container, and its last line must be one number in script_units.
 Each reply must repeat the full list.
-A figure is written only when the symbolic value and the script agree within the tolerance,
-or when explanation says why they differ.
+The harness sets tolerances independently (relative 1e-6, absolute 1e-9).
+A figure is written only when the symbolic value and the script agree within the harness tolerance.
+An explanation is recorded on a conflict but does not publish a disputed figure.
 kN against N*m is a unit mismatch and that number is not written.
 """
 
 _DRAFT = (
     "# Calculation\n\n"
     "Cross-check draft. A figure is written here only after the symbolic value "
-    "and the numerical script agree, or a written explanation accounts for the difference.\n"
+    "and the numerical script agree within the harness tolerance.\n"
 )
 
 
 class Status(Enum):
     AGREED = "agreed"
-    EXPLAINED = "explained"
     CONFLICT = "conflict"
     UNIT_MISMATCH = "unit_mismatch"
     FAILED = "failed"
@@ -80,9 +80,7 @@ class Proposal:
     units: str
     script: str
     script_units: str
-    tolerance_rel: float
-    tolerance_abs: float
-    explanation: str
+    explanation: str = ""
 
 
 @dataclass(frozen=True)
@@ -100,17 +98,26 @@ class Verdict:
 
     @property
     def admitted(self) -> bool:
-        return self.status in (Status.AGREED, Status.EXPLAINED)
+        return self.status is Status.AGREED
 
 
-async def run_cross_check(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+async def run_cross_check(
+    task: TaskMessage,
+    bridge: Bridge,
+    model: ModelClient,
+    clock: Clock,
+    *,
+    tolerance_rel: float = DEFAULT_TOLERANCE_REL,
+    tolerance_abs: float = DEFAULT_TOLERANCE_ABS,
+) -> Outcome:
+    tol_rel, tol_abs = _validate_tolerances(tolerance_rel, tolerance_abs)
     paths = deliverable_paths(task.instruction, task.workdir)
     if not await _write(bridge, paths, {path: _draft(path) for path in paths}, task.limits.max_write_bytes):
         return Outcome(final_message="Could not write a deliverable.", error="write failed")
     verdicts: list[Verdict] = []
     stopped = out_of_time(clock, STOP_MARGIN_SEC)
     if not stopped:
-        verdicts, stopped = await _rounds(task, bridge, model, clock)
+        verdicts, stopped = await _rounds(task, bridge, model, clock, tolerance_rel=tol_rel, tolerance_abs=tol_abs)
     await _write(bridge, paths, {path: _render(path, verdicts) for path in paths}, task.limits.max_write_bytes)
     return Outcome(final_message=_final_message(paths, verdicts, stopped=stopped))
 
@@ -152,29 +159,45 @@ def parse_proposals(text: str) -> list[Proposal]:
     return proposals
 
 
-async def check_proposal(proposal: Proposal, bridge: Bridge, clock: Clock, task: TaskMessage) -> Verdict:
+async def check_proposal(
+    proposal: Proposal,
+    bridge: Bridge,
+    clock: Clock,
+    task: TaskMessage,
+    *,
+    tolerance_rel: float = DEFAULT_TOLERANCE_REL,
+    tolerance_abs: float = DEFAULT_TOLERANCE_ABS,
+) -> Verdict:
+    tol_rel, tol_abs = _validate_tolerances(tolerance_rel, tolerance_abs)
     units = normalise_units(proposal.units)
     script_units = normalise_units(proposal.script_units)
     try:
         if not same_dimension(units, script_units):
             note = f"symbolic units {units} against numerical units {script_units}"
-            return _rejected(proposal, Status.UNIT_MISMATCH, note, units)
+            return _rejected(proposal, Status.UNIT_MISMATCH, note, units, tolerance_rel=tol_rel, tolerance_abs=tol_abs)
         symbolic = magnitude_in(proposal.expression, proposal.bindings, units)
     except UnitMismatchError:
         note = f"the expression is not the same dimension as {units}"
-        return _rejected(proposal, Status.UNIT_MISMATCH, note, units)
+        return _rejected(proposal, Status.UNIT_MISMATCH, note, units, tolerance_rel=tol_rel, tolerance_abs=tol_abs)
     except ValueError as exc:
-        return _rejected(proposal, Status.FAILED, str(exc), units)
+        return _rejected(proposal, Status.FAILED, str(exc), units, tolerance_rel=tol_rel, tolerance_abs=tol_abs)
 
     try:
         printed = await _run_script(proposal, bridge, clock, task)
         numerical = convert_magnitude(printed, script_units, units)
     except TimeoutError:
-        return _rejected(proposal, Status.FAILED, "not enough time left to run the numerical script", units)
+        return _rejected(
+            proposal,
+            Status.FAILED,
+            "not enough time left to run the numerical script",
+            units,
+            tolerance_rel=tol_rel,
+            tolerance_abs=tol_abs,
+        )
     except ValueError as exc:
-        return _rejected(proposal, Status.FAILED, str(exc), units)
+        return _rejected(proposal, Status.FAILED, str(exc), units, tolerance_rel=tol_rel, tolerance_abs=tol_abs)
 
-    return _compare(proposal, symbolic, numerical, units)
+    return _compare(proposal, symbolic, numerical, units, tolerance_rel=tol_rel, tolerance_abs=tol_abs)
 
 
 def feedback_for(verdicts: list[Verdict]) -> str | None:
@@ -186,7 +209,15 @@ def feedback_for(verdicts: list[Verdict]) -> str | None:
     return "\n".join(lines)
 
 
-async def _rounds(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> tuple[list[Verdict], bool]:
+async def _rounds(
+    task: TaskMessage,
+    bridge: Bridge,
+    model: ModelClient,
+    clock: Clock,
+    *,
+    tolerance_rel: float,
+    tolerance_abs: float,
+) -> tuple[list[Verdict], bool]:
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _SYSTEM},
         {"role": "user", "content": task.instruction},
@@ -214,7 +245,14 @@ async def _rounds(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: 
             if out_of_time(clock, STOP_MARGIN_SEC):
                 stopped = True
                 break
-            verdict = await check_proposal(proposal, bridge, clock, task)
+            verdict = await check_proposal(
+                proposal,
+                bridge,
+                clock,
+                task,
+                tolerance_rel=tolerance_rel,
+                tolerance_abs=tolerance_abs,
+            )
             verdicts.append(verdict)
             await bridge.log(_log_line(verdict))
         if stopped:
@@ -227,11 +265,19 @@ async def _rounds(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: 
     return verdicts, stopped
 
 
-def _compare(proposal: Proposal, symbolic: float, numerical: float, units: str) -> Verdict:
-    limit = max(proposal.tolerance_abs, proposal.tolerance_rel * max(abs(symbolic), abs(numerical)))
+def _compare(
+    proposal: Proposal,
+    symbolic: float,
+    numerical: float,
+    units: str,
+    *,
+    tolerance_rel: float,
+    tolerance_abs: float,
+) -> Verdict:
+    limit = max(tolerance_abs, tolerance_rel * max(abs(symbolic), abs(numerical)))
     record = (
         f"symbolic {_fmt(symbolic)} {units}, numerical {_fmt(numerical)} {units}, "
-        f"tolerance_rel {_fmt(proposal.tolerance_rel)}, tolerance_abs {_fmt(proposal.tolerance_abs)}"
+        f"tolerance_rel {_fmt(tolerance_rel)}, tolerance_abs {_fmt(tolerance_abs)}"
     )
     if abs(symbolic - numerical) <= limit:
         return Verdict(
@@ -240,21 +286,8 @@ def _compare(proposal: Proposal, symbolic: float, numerical: float, units: str) 
             symbolic,
             numerical,
             units,
-            proposal.tolerance_rel,
-            proposal.tolerance_abs,
-            proposal.explanation,
-            record,
-            "",
-        )
-    if proposal.explanation:
-        return Verdict(
-            proposal.name,
-            Status.EXPLAINED,
-            symbolic,
-            numerical,
-            units,
-            proposal.tolerance_rel,
-            proposal.tolerance_abs,
+            tolerance_rel,
+            tolerance_abs,
             proposal.explanation,
             record,
             "",
@@ -262,34 +295,38 @@ def _compare(proposal: Proposal, symbolic: float, numerical: float, units: str) 
     note = (
         f"Conflict on {proposal.name}: symbolic {_fmt(symbolic)} {units} and "
         f"numerical {_fmt(numerical)} {units} differ by more than "
-        f"tolerance_rel {_fmt(proposal.tolerance_rel)} and tolerance_abs {_fmt(proposal.tolerance_abs)}. "
-        "Change the expression or the script so both paths agree, or explain the disagreement in writing."
+        f"tolerance_rel {_fmt(tolerance_rel)} and tolerance_abs {_fmt(tolerance_abs)}. "
+        "The figure was not written. Run a separate check to fix the expression or the script so both paths agree."
     )
-    reason = "symbolic and numerical values differ by more than the tolerance, and no explanation was given"
+    reason = "symbolic and numerical values differ by more than the tolerance"
     return Verdict(
         proposal.name,
         Status.CONFLICT,
         symbolic,
         numerical,
         units,
-        proposal.tolerance_rel,
-        proposal.tolerance_abs,
-        "",
+        tolerance_rel,
+        tolerance_abs,
+        proposal.explanation,
         reason,
         note,
     )
 
 
-def _rejected(proposal: Proposal, status: Status, reason: str, units: str) -> Verdict:
+def _rejected(
+    proposal: Proposal,
+    status: Status,
+    reason: str,
+    units: str,
+    *,
+    tolerance_rel: float,
+    tolerance_abs: float,
+) -> Verdict:
     if status is Status.UNIT_MISMATCH:
         note = f"Unit mismatch on {proposal.name}: {reason}. The number was not written."
-        return Verdict(
-            proposal.name, status, None, None, units, proposal.tolerance_rel, proposal.tolerance_abs, "", reason, note
-        )
+        return Verdict(proposal.name, status, None, None, units, tolerance_rel, tolerance_abs, "", reason, note)
     note = f"Check failed on {proposal.name}: {reason}"
-    return Verdict(
-        proposal.name, status, None, None, units, proposal.tolerance_rel, proposal.tolerance_abs, "", reason, note
-    )
+    return Verdict(proposal.name, status, None, None, units, tolerance_rel, tolerance_abs, "", reason, note)
 
 
 def _log_line(verdict: Verdict) -> str:
@@ -370,8 +407,6 @@ def _one_proposal(item: object) -> Proposal:
         units=_text(item, "units"),
         script=script,
         script_units=_text(item, "script_units"),
-        tolerance_rel=_tolerance(item.get("tolerance_rel", 1e-6)),
-        tolerance_abs=_tolerance(item.get("tolerance_abs", 1e-9)),
         explanation=_optional_text(item.get("explanation", "")),
     )
 
@@ -406,6 +441,10 @@ def _optional_text(value: object) -> str:
         msg = "explanation must be a string"
         raise ValueError(msg)
     return value.strip()[:2000]
+
+
+def _validate_tolerances(tolerance_rel: float, tolerance_abs: float) -> tuple[float, float]:
+    return _tolerance(tolerance_rel), _tolerance(tolerance_abs)
 
 
 def _tolerance(value: object) -> float:
@@ -504,7 +543,8 @@ def _render_json(verdicts: list[Verdict]) -> str:
         else:
             row["reason"] = verdict.reason
         rows.append(row)
-    return json.dumps({"status": "checked", "quantities": rows}, indent=2) + "\n"
+    status = "checked" if all(verdict.admitted for verdict in verdicts) else "unresolved"
+    return json.dumps({"status": status, "quantities": rows}, indent=2) + "\n"
 
 
 def _number_fields(verdict: Verdict) -> dict[str, object]:
