@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ple_arena.harnesses.grok_hybrid.catalogue import SEARCH_NAME, prune_catalogue, search_hits
+from ple_arena.harnesses.grok_hybrid.catalogue import (
+    SEARCH_NAME,
+    CatalogueTool,
+    prune_catalogue,
+    public_name,
+    search_hits,
+)
 from ple_arena.harnesses.grok_hybrid.checkpoint import (
     BaselineCheckpoint,
     baseline_deadline,
@@ -52,7 +59,7 @@ Fix failing files and call finish again.
 A mesh file is JSON. Each element has 3 or 4 nodes as [x, y] pairs.
 A units file is JSON. Each item has a quantity and a dimension, or an op of add, sub, mul, or div with left and right.
 A stability file is JSON with a residuals list. Optional dt, dx, and speed test abs(speed) * dt / dx against CFL.
-check_deliverable checks file format for .md, .txt, .csv, .json, .docx, and .xlsx files and rejects draft placeholders.
+check_deliverable checks file format for text, Office, pdf, and ifc deliverables and rejects draft placeholders.
 """
 
 
@@ -121,7 +128,7 @@ _TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         "check_deliverable",
-        "Open a .md, .txt, .csv, .json, .docx, or .xlsx deliverable.",
+        "Open a text, Office, pdf, or ifc deliverable.",
         {"path": _string_prop("Path of the deliverable.")},
         ["path"],
     ),
@@ -150,6 +157,7 @@ async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient,
     )
     await capture_existing(bridge, checkpoint)
     catalogue = await load_catalogue(bridge, task.mcp_servers)
+    pinned: set[str] = set()
     return await _run_turns(
         task,
         bridge,
@@ -160,6 +168,7 @@ async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient,
         trusted=trusted,
         checkpoint=checkpoint,
         catalogue=catalogue,
+        pinned=pinned,
     )
 
 
@@ -174,6 +183,7 @@ async def _run_turns(
     trusted: TrustedLimits,
     checkpoint: BaselineCheckpoint,
     catalogue: CatalogueSnapshot,
+    pinned: set[str],
 ) -> Outcome:
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _SYSTEM},
@@ -181,8 +191,17 @@ async def _run_turns(
     ]
     last_detail = "The diagnostic gate did not run."
     for _turn in range(_MAX_TURNS):
-        reply = await _next_reply(task, bridge, model, clock, messages, checkpoint=checkpoint, catalogue=catalogue)
-        if reply is None:
+        reply = await _next_reply(
+            task,
+            bridge,
+            model,
+            clock,
+            messages,
+            checkpoint=checkpoint,
+            catalogue=catalogue,
+            pinned=pinned,
+        )
+        if reply is None or cancelled(clock):
             return await _halt_outcome(bridge, task, checks, checkpoint, clock)
         await report_usage(bridge, reply)
         messages.append(_assistant(reply))
@@ -205,6 +224,7 @@ async def _run_turns(
                 input_paths=input_paths,
                 checkpoint=checkpoint,
                 catalogue=catalogue,
+                pinned=pinned,
             )
             messages.append(_tool_result(call.id, text))
         if not finishes:
@@ -230,10 +250,17 @@ async def _next_reply(
     *,
     checkpoint: BaselineCheckpoint,
     catalogue: CatalogueSnapshot,
+    pinned: set[str],
 ) -> ModelReply | None:
-    if _stop_now(clock) or checkpoint.optimisation_blocked(clock.elapsed()):
+    if _stop_now(clock):
         return None
-    tools = [*_TOOLS, *prune_catalogue(catalogue.tools, _step_query(task.instruction, messages)).tools]
+    if checkpoint.optimisation_blocked(clock.elapsed()) and not checkpoint.prompted:
+        checkpoint.prompted = True
+        messages.append({"role": "user", "content": _checkpoint_message(checkpoint)})
+    tools = [
+        *_TOOLS,
+        *prune_catalogue(catalogue.tools, _step_query(task.instruction, messages), pinned=tuple(pinned)).tools,
+    ]
     return await complete_with_heartbeat(model, messages, tools, clock, bridge)
 
 
@@ -244,9 +271,7 @@ async def _halt_outcome(
     checkpoint: BaselineCheckpoint,
     clock: Clock,
 ) -> Outcome:
-    if checkpoint.optimisation_blocked(clock.elapsed()) and not _stop_now(clock):
-        return Outcome(final_message=_checkpoint_message(checks))
-    return await _stopped(bridge, task, checks, checkpoint)
+    return await _stopped(bridge, task, checks, checkpoint, clock)
 
 
 async def _must_write(
@@ -274,25 +299,29 @@ async def _stopped(
     task: TaskMessage,
     checks: tuple[CheckSpec, ...],
     checkpoint: BaselineCheckpoint,
+    clock: Clock,
 ) -> Outcome:
-    await restore_baseline(bridge, checkpoint, task.limits.max_write_bytes)
+    if not cancelled(clock):
+        await restore_baseline(bridge, checkpoint, task.limits.max_write_bytes)
     if checkpoint.sealed():
         return Outcome(final_message=_cancel_message(checks))
     return Outcome(final_message=_time_message(checks))
 
 
 def _step_query(instruction: str, messages: list[dict[str, Any]]) -> str:
-    for message in reversed(messages):
+    parts = [instruction]
+    for message in messages[-6:]:
         content = message.get("content")
         if isinstance(content, str) and content.strip():
-            return f"{instruction}\n{content}"
-    return instruction
+            parts.append(content)
+    return "\n".join(parts)
 
 
-def _checkpoint_message(checks: tuple[CheckSpec, ...]) -> str:
+def _checkpoint_message(checkpoint: BaselineCheckpoint) -> str:
+    listed = ", ".join(checkpoint.paths) if checkpoint.paths else "(none yet)"
     return (
-        "The 1.5 hour baseline is due and no complete deliverable set has passed the format check. "
-        f"Optimisation did not start. Deliverables: {_deliverable_paths(checks)}."
+        "The 1.5 hour baseline is due. Write each deliverable now, before any further optimisation. "
+        f"Deliverables: {listed}."
     )
 
 
@@ -571,11 +600,12 @@ async def _dispatch_tool(
     input_paths: frozenset[str],
     checkpoint: BaselineCheckpoint,
     catalogue: CatalogueSnapshot,
+    pinned: set[str],
 ) -> tuple[str, tuple[CheckSpec, ...]]:
     kind = _TOOL_KINDS.get(call.name)
     if kind is not None:
-        return await _run_check_tool(bridge, checks, trusted, call, kind, input_paths=input_paths)
-    text = await _plain_tool(bridge, task, call, checkpoint, catalogue)
+        return await _run_check_tool(bridge, checks, trusted, call, kind, input_paths=input_paths, workdir=task.workdir)
+    text = await _plain_tool(bridge, task, call, checkpoint, catalogue, pinned=pinned)
     return text, checks
 
 
@@ -585,17 +615,23 @@ async def _plain_tool(
     call: ToolCall,
     checkpoint: BaselineCheckpoint,
     catalogue: CatalogueSnapshot,
+    *,
+    pinned: set[str],
 ) -> str:
     if call.name == "write_file":
         return await _write_tool(bridge, task, call, checkpoint)
     if call.name == "read_file":
-        return await _read_tool(bridge, call)
+        return await _read_tool(bridge, task, call)
     if call.name == "exec":
-        return await _exec_tool(bridge, task, call)
+        return await _exec_tool(bridge, task, call, checkpoint)
     if call.name == SEARCH_NAME:
-        return search_hits(catalogue.tools, _query_arg(call))
-    listed = catalogue.named(call.name)
+        query, offset = _search_args(call)
+        text = search_hits(catalogue.tools, query, offset=offset)
+        _pin_search(text, pinned)
+        return text
+    listed = _mcp_tool(catalogue, call.name)
     if listed is not None:
+        pinned.add(listed.name)
         return await call_tool(bridge, listed, _object_args(call))
     return f"unknown tool {call.name}"
 
@@ -608,11 +644,12 @@ async def _run_check_tool(
     kind: CheckKind,
     *,
     input_paths: frozenset[str],
+    workdir: str,
 ) -> tuple[str, tuple[CheckSpec, ...]]:
     path = _object_args(call).get("path")
     if not isinstance(path, str):
         return f"{call.name} needs a path", checks
-    rel = normalize_path(path)
+    rel = normalize_path(path, workdir)
     if not rel:
         return f"{call.name} needs a path inside the workdir", checks
     if (
@@ -626,9 +663,25 @@ async def _run_check_tool(
     return _finding_lines(json.dumps(report.to_json())), checks
 
 
-def _query_arg(call: ToolCall) -> str:
-    query = _object_args(call).get("query")
-    return query if isinstance(query, str) else ""
+def _search_args(call: ToolCall) -> tuple[str, int]:
+    args = _object_args(call)
+    query = args.get("query")
+    offset = args.get("offset")
+    text = query if isinstance(query, str) else ""
+    start = offset if isinstance(offset, int) and offset >= 0 else 0
+    return text, start
+
+
+def _pin_search(text: str, pinned: set[str]) -> None:
+    for name in re.findall(r"\bname=([A-Za-z0-9_.-]+)", text):
+        pinned.add(name)
+
+
+def _mcp_tool(catalogue: CatalogueSnapshot, call_name: str) -> CatalogueTool | None:
+    for tool in catalogue.tools:
+        if public_name(tool) == call_name:
+            return tool
+    return None
 
 
 async def _write_tool(bridge: Bridge, task: TaskMessage, call: ToolCall, checkpoint: BaselineCheckpoint) -> str:
@@ -637,7 +690,7 @@ async def _write_tool(bridge: Bridge, task: TaskMessage, call: ToolCall, checkpo
     content = args.get("content")
     if not isinstance(path, str) or not isinstance(content, str):
         return "write_file needs path and content"
-    rel = normalize_path(path)
+    rel = normalize_path(path, task.workdir)
     if not rel:
         return "write_file needs a path inside the workdir"
     try:
@@ -647,11 +700,11 @@ async def _write_tool(bridge: Bridge, task: TaskMessage, call: ToolCall, checkpo
     return f"wrote {rel}"
 
 
-async def _read_tool(bridge: Bridge, call: ToolCall) -> str:
+async def _read_tool(bridge: Bridge, task: TaskMessage, call: ToolCall) -> str:
     path = _object_args(call).get("path")
     if not isinstance(path, str):
         return "read_file needs a path"
-    rel = normalize_path(path)
+    rel = normalize_path(path, task.workdir)
     if not rel:
         return "read_file needs a path inside the workdir"
     data = await bridge.read_file(rel)
@@ -663,11 +716,18 @@ async def _read_tool(bridge: Bridge, call: ToolCall) -> str:
     return text
 
 
-async def _exec_tool(bridge: Bridge, task: TaskMessage, call: ToolCall) -> str:
+async def _exec_tool(
+    bridge: Bridge,
+    task: TaskMessage,
+    call: ToolCall,
+    checkpoint: BaselineCheckpoint,
+) -> str:
     command = _object_args(call).get("command")
     if not isinstance(command, str) or not command.strip():
         return "exec needs a command"
-    result = await bridge.exec(command, timeout_sec=task.limits.exec_timeout_sec)
+    prefixed = f"PYTHONPATH=/tmp/.toolbelt/site${{PYTHONPATH:+:$PYTHONPATH}} {command}"
+    result = await bridge.exec(prefixed, timeout_sec=task.limits.exec_timeout_sec)
+    await capture_existing(bridge, checkpoint)
     body = result.output
     if len(body) > _READ_CAP:
         body = body[:_READ_CAP] + "\ntruncated"

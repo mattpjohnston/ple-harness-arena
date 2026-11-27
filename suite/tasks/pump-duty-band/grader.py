@@ -24,13 +24,15 @@ def grade(workdir: Path) -> GradeResult:
     head = number(data, "head_m")
     power = number(data, "power_kw")
     if head is None or head <= 0:
-        return make_result(0.05, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     in_band = HEAD_MIN - 1e-9 <= head <= HEAD_MAX + 1e-9
     power_ok = power is not None and rel_close(power, _power(head), 0.01)
     fraction = sum((in_band, power_ok)) / 2
     objective = min(1.0, HEAD_MIN / head)
     naive = min(1.0, HEAD_MIN / HEAD_MAX)
-    return make_result(_design_score(fraction, in_band, objective, naive), hard_constraints_met=in_band)
+    return make_result(
+        _design_score(fraction, in_band and power_ok, objective, naive), hard_constraints_met=in_band and power_ok
+    )
 
 
 def _power(head: float) -> float:

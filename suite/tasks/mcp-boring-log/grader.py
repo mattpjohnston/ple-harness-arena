@@ -14,7 +14,7 @@ def grade(workdir: Path) -> GradeResult:
     mean = number(data, "mean_depth_m")
     count = number(data, "n")
     if mean is None or count is None:
-        return make_result(0.1, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     if rel_close(mean, 5.0, 0.01) and count == 4:
         return make_result(1.0, hard_constraints_met=True)
     if count == 4:

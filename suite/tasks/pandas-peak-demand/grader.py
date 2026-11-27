@@ -14,7 +14,7 @@ def grade(workdir: Path) -> GradeResult:
     peak = number(data, "peak_kw")
     hour = number(data, "hour")
     if peak is None or hour is None:
-        return make_result(0.1, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     if rel_close(peak, 40, 0.01) and hour == 18:
         return make_result(1.0, hard_constraints_met=True)
     if rel_close(peak, 10, 0.01):

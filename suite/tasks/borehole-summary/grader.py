@@ -21,7 +21,7 @@ def grade(workdir: Path) -> GradeResult:
     reported_mean = number(data, "mean")
     reported_above = number(data, "n_above")
     if reported_n is None or reported_mean is None or reported_above is None:
-        return make_result(0.1, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     count, mean, above = series
     checks = (
         abs(reported_n - count) < 0.5,

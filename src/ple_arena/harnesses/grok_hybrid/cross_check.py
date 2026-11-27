@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from ple_arena.harnesses.grok_hybrid.catalogue import prune_catalogue
 from ple_arena.harnesses.grok_hybrid.checkpoint import (
     BaselineCheckpoint,
     baseline_deadline,
@@ -26,7 +25,6 @@ from ple_arena.harnesses.grok_hybrid.cross_units import (
     same_dimension,
 )
 from ple_arena.harnesses.grok_hybrid.heartbeat import cancelled, complete_with_heartbeat
-from ple_arena.harnesses.grok_hybrid.mcp_client import CatalogueSnapshot, load_catalogue
 from ple_arena.harnesses.grok_hybrid.runtime import out_of_time, report_usage, write_chunked
 from ple_arena.interface import Bridge, Clock, ModelClient, Outcome, TaskMessage
 
@@ -122,15 +120,12 @@ async def run_cross_check(
     tol_rel, tol_abs = _validate_tolerances(tolerance_rel, tolerance_abs)
     paths = deliverable_paths(task.instruction, task.workdir)
     checkpoint = BaselineCheckpoint(tuple(paths), baseline_deadline(clock, task.limits.agent_timeout_sec))
-    catalogue = await load_catalogue(bridge, task.mcp_servers)
     drafts = {path: _draft(path) for path in paths}
     if not await _write(bridge, paths, drafts, task.limits.max_write_bytes, checkpoint):
         return Outcome(final_message="Could not write a deliverable.", error="write failed")
     verdicts: list[Verdict] = []
     stopped = out_of_time(clock, STOP_MARGIN_SEC) or cancelled(clock)
-    if checkpoint.optimisation_blocked(clock.elapsed()):
-        stopped = True
-    elif not stopped:
+    if not stopped:
         verdicts, stopped = await _rounds(
             task,
             bridge,
@@ -138,7 +133,6 @@ async def run_cross_check(
             clock,
             tolerance_rel=tol_rel,
             tolerance_abs=tol_abs,
-            catalogue=catalogue,
         )
     rendered = {path: _render(path, verdicts) for path in paths}
     await _write(bridge, paths, rendered, task.limits.max_write_bytes, checkpoint)
@@ -240,7 +234,6 @@ async def _rounds(
     *,
     tolerance_rel: float,
     tolerance_abs: float,
-    catalogue: CatalogueSnapshot,
 ) -> tuple[list[Verdict], bool]:
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _SYSTEM},
@@ -249,12 +242,20 @@ async def _rounds(
     verdicts: list[Verdict] = []
     seen: set[str] = set()
     stopped = False
+    prompted = False
     for _ in range(MAX_MODEL_CALLS):
         if out_of_time(clock, STOP_MARGIN_SEC) or cancelled(clock):
             return verdicts, True
-        pruned = prune_catalogue(catalogue.tools, _step_text(task.instruction, messages))
-        reply = await complete_with_heartbeat(model, messages, list(pruned.tools) or None, clock, bridge)
-        if reply is None:
+        if not prompted and clock.elapsed() >= baseline_deadline(clock, task.limits.agent_timeout_sec):
+            prompted = True
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "The 1.5 hour baseline is due. Reply with the quantities JSON now.",
+                }
+            )
+        reply = await complete_with_heartbeat(model, messages, None, clock, bridge)
+        if reply is None or cancelled(clock):
             return verdicts, True
         await report_usage(bridge, reply)
         messages.append({"role": "assistant", "content": reply.content or ""})
@@ -663,14 +664,6 @@ def _final_message(paths: list[str], verdicts: list[Verdict], *, stopped: bool) 
 
 def _fmt(value: float) -> str:
     return format(value, ".12g")
-
-
-def _step_text(instruction: str, messages: list[dict[str, Any]]) -> str:
-    for message in reversed(messages):
-        content = message.get("content")
-        if isinstance(content, str) and content.strip():
-            return f"{instruction}\n{content}"
-    return instruction
 
 
 async def _write(

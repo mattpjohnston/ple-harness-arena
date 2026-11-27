@@ -13,7 +13,7 @@ def grade(workdir: Path) -> GradeResult:
         return make_result(0.0, hard_constraints_met=False)
     demand = number(data, "demand_kw")
     if demand is None:
-        return make_result(0.1, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     if rel_close(demand, 0.96, 0.01):
         return make_result(1.0, hard_constraints_met=True)
     if rel_close(demand, 960, 0.01):

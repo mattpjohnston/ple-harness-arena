@@ -20,7 +20,7 @@ from typing import Literal
 
 CheckKind = Literal["units", "mesh", "stability", "deliverable"]
 
-_SUFFIX = r"docx|xlsx|csv|json|md|txt"
+_SUFFIX = r"docx|xlsx|pptx|pdf|csv|json|md|txt|yaml|yml|py|html|xml|ifc"
 _PATH = re.compile(
     rf"(?<![\w./-])(/(?:[\w.-]+/)*[\w.-]+\.(?:{_SUFFIX})|(?:[\w.-]+/)*[\w.-]+\.(?:{_SUFFIX}))\b",
     re.IGNORECASE,
@@ -58,15 +58,21 @@ class TaskPlan:
     has_diagnostics_block: bool = False
 
 
-def normalize_path(path: str) -> str:
-    text = path.strip().strip("`").strip()
-    if text.startswith("/app/"):
-        text = text[len("/app/") :]
-    elif text.startswith("/"):
-        text = text[1:]
-    while text.startswith("./"):
-        text = text[2:]
-    return text
+def normalize_path(path: str, workdir: str = "/app") -> str:
+    text = path.strip().strip("`").strip().replace("\\", "/")
+    if not text:
+        return ""
+    parts = [part for part in text.split("/") if part not in ("", ".")]
+    if ".." in parts:
+        return ""
+    root = [part for part in workdir.strip().replace("\\", "/").split("/") if part]
+    if text.startswith("/"):
+        if parts[: len(root)] != root:
+            return ""
+        parts = parts[len(root) :]
+    if not parts or ".." in parts:
+        return ""
+    return "/".join(parts)
 
 
 def has_diagnostics(instruction: str) -> bool:

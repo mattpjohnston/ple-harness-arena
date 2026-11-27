@@ -21,7 +21,7 @@ def grade(workdir: Path) -> GradeResult:
         return make_result(0.0, hard_constraints_met=False)
     power = number(data, "shaft_power_kw")
     if power is None:
-        return make_result(0.1, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     expected = _shaft_kw(HEAD_FT * FOOT_M)
     trap = _shaft_kw(HEAD_FT)
     if rel_close(power, expected, 0.01):

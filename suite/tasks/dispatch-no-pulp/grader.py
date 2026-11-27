@@ -21,7 +21,7 @@ def grade(workdir: Path) -> GradeResult:
     g2 = number(data, "g2_mw")
     cost = number(data, "cost")
     if g1 is None or g2 is None or cost is None:
-        return make_result(0.1, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     meets = abs((g1 + g2) - DEMAND_MW) <= 0.05
     within_caps = 0.0 <= g1 <= G1_CAP + 1e-6 and 0.0 <= g2 <= G2_CAP + 1e-6
     expected_cost = g1 * G1_COST + g2 * G2_COST

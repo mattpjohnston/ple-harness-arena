@@ -29,7 +29,7 @@ def grade(workdir: Path) -> GradeResult:
     mass_kg = number(data, "mass_kg")
     reported = number(data, "stress_mpa")
     if thickness_mm is None or thickness_mm <= 0:
-        return make_result(0.05, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     stress = PRESSURE_MPA * RADIUS_MM / thickness_mm
     stress_ok = stress <= ALLOWABLE_MPA * 1.001
     cap_ok = thickness_mm <= MAX_THICKNESS_MM

@@ -22,7 +22,7 @@ def grade(workdir: Path) -> GradeResult:
     width_mm = number(data, "width_mm")
     depth_mm = number(data, "depth_mm")
     if width_mm is None or depth_mm is None or width_mm <= 0 or depth_mm <= 0:
-        return make_result(0.1, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     stress, delta = _response(width_mm, depth_mm)
     stress_ok = stress <= SIGMA_PA * 1.001
     meets_240 = delta <= (LENGTH_M / 240.0) * 1.001

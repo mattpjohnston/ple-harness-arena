@@ -26,15 +26,19 @@ def grade(workdir: Path) -> GradeResult:
     path = workdir / "quantities.xlsx"
     if not path.is_file() or not zipfile.is_zipfile(path):
         return make_result(0.0, hard_constraints_met=False)
+    with zipfile.ZipFile(path) as archive:
+        sheet = archive.read("xl/worksheets/sheet1.xml")
+    if b"Draft pending diagnostic review" in sheet:
+        return make_result(0.0, hard_constraints_met=False)
     try:
         cells = _cells(path)
     except (KeyError, ElementTree.ParseError, zipfile.BadZipFile, ValueError):
-        return make_result(0.1, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     live = _is_formula(cells.get("B4")) and _is_formula(cells.get("B5"))
     try:
         values = _evaluate(cells)
     except (ValueError, ZeroDivisionError, IndexError):
-        return make_result(0.3 if live else 0.1, hard_constraints_met=False)
+        return make_result(0.3 if live else 0.0, hard_constraints_met=False)
     return _score(values, live=live)
 
 

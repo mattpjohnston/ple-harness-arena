@@ -20,7 +20,7 @@ def grade(workdir: Path) -> GradeResult:
     diameter_mm = number(data, "diameter_mm")
     mass_kg = number(data, "mass_kg")
     if diameter_mm is None or diameter_mm <= 0 or mass_kg is None:
-        return make_result(0.1, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     diameter_m = diameter_mm / 1000.0
     stress = 16.0 * TORQUE_NM / (math.pi * diameter_m**3)
     expected_mass = DENSITY * math.pi * (diameter_m / 2.0) ** 2 * LENGTH_M

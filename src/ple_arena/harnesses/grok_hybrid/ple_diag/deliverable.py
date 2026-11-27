@@ -1,4 +1,4 @@
-"""Open the deliverable formats graders read directly: md, txt, csv, json, docx, xlsx."""
+"""Open the deliverable formats graders read directly."""
 
 from __future__ import annotations
 
@@ -11,8 +11,9 @@ from xml.etree import ElementTree
 
 from .report import Finding, Report
 
-_MAX_MEMBERS = 64
-_MAX_MEMBER_BYTES = 2_000_000
+_MAX_MEMBERS = 512
+_MAX_MEMBER_BYTES = 32_000_000
+_TEXT_SUFFIXES = {".md", ".txt", ".yaml", ".yml", ".py", ".html", ".xml", ".ifc"}
 _CONTENT_TYPES = "[Content_Types].xml"
 _DOCX_MAIN = "word/document.xml"
 _XLSX_WORKBOOK = "xl/workbook.xml"
@@ -35,12 +36,13 @@ def check_deliverable_path(path: Path) -> Report:
 def check_deliverable_bytes(suffix: str, data: bytes) -> Report:
     kind = suffix.lower()
     checkers = {
-        ".md": _check_text,
-        ".txt": _check_text,
         ".csv": _check_csv,
         ".json": _check_json,
         ".docx": _check_docx,
         ".xlsx": _check_xlsx,
+        ".pptx": _check_pptx,
+        ".pdf": _check_pdf,
+        **dict.fromkeys(_TEXT_SUFFIXES, _check_text),
     }
     checker = checkers.get(kind)
     if checker is None:
@@ -61,7 +63,7 @@ def check_deliverable_bytes(suffix: str, data: bytes) -> Report:
 
 def draft_bytes(suffix: str) -> bytes | None:
     kind = suffix.lower()
-    if kind in (".md", ".txt"):
+    if kind in _TEXT_SUFFIXES:
         return f"{_DRAFT_TEXT}\n".encode()
     if kind == ".csv":
         return b"item,value\npending,0\n"
@@ -80,12 +82,11 @@ def is_draft_placeholder(suffix: str, data: bytes) -> bool:
     if draft is not None and data == draft:
         return True
     detectors = {
-        ".md": _is_text_placeholder,
-        ".txt": _is_text_placeholder,
         ".csv": _is_csv_placeholder,
         ".json": _is_json_placeholder,
         ".docx": _is_docx_placeholder,
         ".xlsx": _is_xlsx_placeholder,
+        **dict.fromkeys(_TEXT_SUFFIXES, _is_text_placeholder),
     }
     detector = detectors.get(kind)
     return detector(data) if detector is not None else False
@@ -113,7 +114,14 @@ def _is_docx_placeholder(data: bytes) -> bool:
 
 
 def _is_xlsx_placeholder(data: bytes) -> bool:
-    root = ElementTree.fromstring(_zip_read(data, _XLSX_SHEET))
+    names = _worksheet_names(data)
+    if not names:
+        return False
+    return all(_sheet_is_placeholder(_zip_read(data, name)) for name in names)
+
+
+def _sheet_is_placeholder(sheet: bytes) -> bool:
+    root = ElementTree.fromstring(sheet)
     formulas = [node.text.strip() for node in root.iter(f"{_XLSX_NS}f") if node.text and node.text.strip()]
     if formulas:
         return False
@@ -164,7 +172,30 @@ def _check_docx(data: bytes) -> None:
 def _check_xlsx(data: bytes) -> None:
     _parse_xml(_zip_read(data, _CONTENT_TYPES))
     _parse_xml(_zip_read(data, _XLSX_WORKBOOK))
-    _parse_xml(_zip_read(data, _XLSX_SHEET))
+    names = _worksheet_names(data)
+    if not names:
+        msg = "workbook has no worksheets"
+        raise ValueError(msg)
+    for name in names:
+        _parse_xml(_zip_read(data, name))
+
+
+def _check_pptx(data: bytes) -> None:
+    _parse_xml(_zip_read(data, _CONTENT_TYPES))
+    _parse_xml(_zip_read(data, "ppt/presentation.xml"))
+
+
+def _check_pdf(data: bytes) -> None:
+    if not data.startswith(b"%PDF-"):
+        msg = "not a pdf"
+        raise ValueError(msg)
+
+
+def _worksheet_names(data: bytes) -> list[str]:
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        return sorted(
+            name for name in archive.namelist() if name.startswith("xl/worksheets/") and name.endswith(".xml")
+        )
 
 
 def _zip_read(data: bytes, name: str) -> bytes:

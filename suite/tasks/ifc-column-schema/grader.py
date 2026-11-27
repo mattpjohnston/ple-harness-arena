@@ -15,9 +15,15 @@ def grade(workdir: Path) -> GradeResult:
     width = number(data, "width_mm")
     depth = number(data, "depth_mm")
     if height is None or width is None or depth is None:
-        return make_result(0.1, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     schema_ok = data.get("entity") == "IFCCOLUMN"
-    size_ok = rel_close(height, 3600, 0.001) and rel_close(width * depth, 135000, 0.001)
+    size_ok = (
+        width > 0
+        and depth > 0
+        and rel_close(height, 3600, 0.001)
+        and rel_close(width, 300, 0.001)
+        and rel_close(depth, 450, 0.001)
+    )
     if schema_ok and size_ok:
         return make_result(1.0, hard_constraints_met=True)
     if size_ok:

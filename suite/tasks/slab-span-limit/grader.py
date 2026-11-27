@@ -13,7 +13,7 @@ def grade(workdir: Path) -> GradeResult:
         return make_result(0.0, hard_constraints_met=False)
     deflection = number(data, "deflection_mm")
     if deflection is None or not isinstance(data.get("meets_limit"), bool) or not isinstance(data.get("limit"), str):
-        return make_result(0.1, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     meets = data["meets_limit"] is True
     project = data["limit"] == "L/500" and rel_close(deflection, 18, 0.01) and not meets
     if project:

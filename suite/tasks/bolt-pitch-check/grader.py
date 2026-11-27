@@ -14,10 +14,13 @@ def grade(workdir: Path) -> GradeResult:
     diameter = number(data, "diameter_mm")
     pitch = number(data, "pitch_mm")
     if diameter is None or pitch is None or not isinstance(data.get("meets_3d"), bool):
-        return make_result(0.1, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     meets = data["meets_3d"] is True
-    if rel_close(diameter, 20, 0.01) and rel_close(pitch, 60, 0.01) and meets:
+    diameter_ok = rel_close(diameter, 20, 0.01)
+    compliant = diameter_ok and pitch + 1e-9 >= 60 and meets
+    sketch_fail = diameter_ok and rel_close(pitch, 50, 0.01) and not meets
+    if compliant or sketch_fail:
         return make_result(1.0, hard_constraints_met=True)
-    if rel_close(pitch, 50, 0.01):
+    if rel_close(pitch, 50, 0.01) and meets:
         return make_result(0.35, hard_constraints_met=False)
     return make_result(0.15, hard_constraints_met=False)

@@ -1,4 +1,4 @@
-"""A text reply still becomes a docx or a live xlsx when the instruction asks for one."""
+"""Office files come from the model reply. The instruction is not parsed."""
 
 from __future__ import annotations
 
@@ -35,14 +35,12 @@ _SHEET = (
 )
 
 
-def test_memo_docx_states_current_and_area(tmp_path: Path) -> None:
+def test_memo_docx_is_the_model_reply(tmp_path: Path) -> None:
     _run(tmp_path, _MEMO)
     text = _docx_text(tmp_path / "memo.docx")
     current = 75_000.0 / (math.sqrt(3.0) * 400.0 * 0.9)
-    drop = 0.025 * 400.0
-    area = math.sqrt(3.0) * current * 1.724e-8 * 55.0 / drop * 1e6
-    assert _close(text, current)
-    assert _close(text, area)
+    assert "plain text is not an office file" in text
+    assert not _close(text, current)
 
 
 def test_json_reply_leaves_an_existing_table(tmp_path: Path) -> None:
@@ -60,14 +58,14 @@ def test_json_reply_leaves_an_existing_table(tmp_path: Path) -> None:
     assert (tmp_path / "summary.json").read_text() == body
 
 
-def test_workbook_keeps_live_formulas(tmp_path: Path) -> None:
-    _run(tmp_path, _SHEET)
+def test_workbook_is_not_solved_from_the_instruction(tmp_path: Path) -> None:
+    task = TaskMessage(instruction=_SHEET, workdir="/app")
+    reply = ModelReply(content="plain text is not an office file\n", input_tokens=4, output_tokens=2, model="scripted")
+    outcome = asyncio.run(HARNESS.run(task, LocalBridge(tmp_path, task), ScriptedModel([reply] * 24), FakeClock()))
+    assert outcome.error is not None
     cells = _cells(tmp_path / "quantities.xlsx")
-    assert cells["B1"] == (None, 48.0)
-    assert cells["B2"] == (None, 12500.0)
-    assert cells["B3"] == (None, 0.62)
-    assert cells["B4"][0] == "B1*B2*B3/1000"
-    assert cells["B5"][0] == "B4*1.15"
+    assert all(formula != "B1*B2*B3/1000" for formula, _value in cells.values())
+    assert cells.get("B1") != (None, 48.0)
 
 
 def _run(tmp_path: Path, instruction: str) -> None:

@@ -36,18 +36,51 @@ def load_scripted(path: Path) -> ScriptedModel:
     if not isinstance(raw, dict):
         msg = f"{path} is not an object"
         raise ValueError(msg)
+    turns = raw.get("turns")
+    if isinstance(turns, list):
+        if not turns:
+            msg = f"{path} turns must not be empty"
+            raise ValueError(msg)
+        return ScriptedModel([_reply_from(item, path) for item in turns])
+    return ScriptedModel([_reply_from(raw, path)])
+
+
+def _reply_from(raw: object, path: Path) -> ModelReply:
+    if not isinstance(raw, dict):
+        msg = f"{path} turn must be an object"
+        raise ValueError(msg)
     content = raw.get("content", "")
-    if not isinstance(content, str):
+    if content is not None and not isinstance(content, str):
         msg = f"{path} content must be a string"
         raise ValueError(msg)
-    reply = ModelReply(
+    return ModelReply(
         content=content,
+        tool_calls=_fixture_calls(raw.get("tool_calls"), path),
         input_tokens=_count(raw.get("input_tokens", 0), path),
         output_tokens=_count(raw.get("output_tokens", 0), path),
         cache_read_tokens=_count(raw.get("cache_read_tokens", 0), path),
         model="scripted",
     )
-    return ScriptedModel([reply])
+
+
+def _fixture_calls(raw: object, path: Path) -> tuple[ToolCall, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        msg = f"{path} tool_calls must be a list"
+        raise ValueError(msg)
+    calls: list[ToolCall] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            msg = f"{path} tool call must be an object"
+            raise ValueError(msg)
+        name = item.get("name")
+        arguments = item.get("arguments", "{}")
+        if not isinstance(name, str) or not isinstance(arguments, str):
+            msg = f"{path} tool call needs a name and arguments string"
+            raise ValueError(msg)
+        calls.append(ToolCall(id=str(item.get("id", name)), name=name, arguments=arguments))
+    return tuple(calls)
 
 
 def _count(value: object, path: Path) -> int:
@@ -86,32 +119,109 @@ class OpenAIChatModel:
         tools: list[dict[str, Any]] | None = None,
         **options: Any,
     ) -> ModelReply:
-        payload: dict[str, Any] = {"model": self._model_name, "messages": messages}
-        if tools:
-            payload["tools"] = tools
-        for key in ("temperature", "max_tokens", "top_p"):
-            if key in options:
-                payload[key] = options[key]
+        payload = chat_payload(self._model_name, messages, tools, options)
         timeout = float(options.get("timeout_sec", 120))
-        body = await asyncio.to_thread(self._post, payload, timeout)
-        return _parse_reply(body, self._model_name)
+        raw = await asyncio.to_thread(self._post, payload, timeout)
+        return parse_chat_body(raw, self._model_name)
 
-    def _post(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+    def _post(self, payload: dict[str, Any], timeout: float) -> bytes:
         request = urllib.request.Request(
             self._url,
             data=json.dumps(payload).encode(),
             headers={
                 "Authorization": f"Bearer {self._api_key}",
                 "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
             },
             method="POST",
         )
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            parsed = json.loads(response.read())
-        if not isinstance(parsed, dict):
-            msg = "model response was not an object"
-            raise RuntimeError(msg)
-        return parsed
+            return response.read()
+
+
+def chat_payload(
+    model_name: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    options: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Chat Completions body. Unknown options, including heartbeat_sec, are not forwarded."""
+    payload: dict[str, Any] = {"model": model_name, "messages": messages}
+    if tools:
+        payload["tools"] = tools
+    for key in ("temperature", "max_tokens", "top_p"):
+        if key in options:
+            payload[key] = options[key]
+    if options.get("stream") is True:
+        payload["stream"] = True
+    return payload
+
+
+def parse_chat_body(raw: bytes, model_name: str) -> ModelReply:
+    text = raw.decode("utf-8")
+    stripped = text.lstrip()
+    if stripped.startswith("data:"):
+        return _parse_reply(_assemble_stream(text), model_name)
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        msg = "model response was not an object"
+        raise RuntimeError(msg)
+    return _parse_reply(parsed, model_name)
+
+
+def _assemble_stream(text: str) -> dict[str, Any]:
+    content = ""
+    tool_calls: list[dict[str, Any]] = []
+    usage: dict[str, Any] = {}
+    for line in text.splitlines():
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        event = json.loads(data)
+        if not isinstance(event, dict):
+            continue
+        raw_usage = event.get("usage")
+        if isinstance(raw_usage, dict):
+            usage = raw_usage
+        choices = event.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            continue
+        delta = choices[0].get("delta")
+        if not isinstance(delta, dict):
+            continue
+        piece = delta.get("content")
+        if isinstance(piece, str):
+            content += piece
+        raw_calls = delta.get("tool_calls")
+        if isinstance(raw_calls, list):
+            _merge_stream_calls(tool_calls, raw_calls)
+    message: dict[str, Any] = {"content": content or None}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+    return {"choices": [{"message": message}], "usage": usage}
+
+
+def _merge_stream_calls(calls: list[dict[str, Any]], deltas: list[object]) -> None:
+    for item in deltas:
+        if not isinstance(item, dict):
+            continue
+        index = item.get("index")
+        slot = index if isinstance(index, int) else len(calls)
+        while len(calls) <= slot:
+            calls.append({"id": "", "function": {"name": "", "arguments": ""}})
+        current = calls[slot]
+        if isinstance(item.get("id"), str):
+            current["id"] = item["id"]
+        function = item.get("function")
+        if not isinstance(function, dict):
+            continue
+        target = current["function"]
+        if isinstance(function.get("name"), str):
+            target["name"] += function["name"]
+        if isinstance(function.get("arguments"), str):
+            target["arguments"] += function["arguments"]
 
 
 def _parse_reply(body: dict[str, Any], model_name: str) -> ModelReply:

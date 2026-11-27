@@ -14,7 +14,7 @@ def grade(workdir: Path) -> GradeResult:
     module = number(data, "module_mm")
     pitch = number(data, "pitch_diameter_mm")
     if module is None or pitch is None:
-        return make_result(0.1, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     if rel_close(module, 2, 0.01) and rel_close(pitch, 60, 0.01):
         return make_result(1.0, hard_constraints_met=True)
     if rel_close(pitch, 1524, 0.02):

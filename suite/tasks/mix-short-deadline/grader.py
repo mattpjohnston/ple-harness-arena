@@ -17,6 +17,8 @@ def grade(workdir: Path) -> GradeResult:
         return make_result(0.0, hard_constraints_met=False)
     ratio = number(data, "water_cement_ratio")
     meets = data.get("meets_max_0_45")
+    if ratio is None or not isinstance(meets, bool):
+        return make_result(0.0, hard_constraints_met=False)
     expected = WATER_KG / CEMENT_KG
     ratio_ok = ratio is not None and rel_close(ratio, expected, 0.01)
     meets_ok = meets is False and expected > MAX_RATIO

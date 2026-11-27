@@ -50,11 +50,13 @@ class RecordingBridge:
             graded = self._grade(self.inner.workdir)
         except Exception:
             return
-        if isinstance(graded, GradeResult) and graded.score > 0:
+        if isinstance(graded, GradeResult) and graded.hard_constraints_met and graded.score > 0:
             self.first_valid = self.clock.elapsed()
 
     async def exec(self, command: str, timeout_sec: int | None = None) -> ExecResult:
-        return await self.inner.exec(command, timeout_sec)
+        result = await self.inner.exec(command, timeout_sec)
+        self.note_if_valid()
+        return result
 
     async def read_file(self, path: str) -> bytes | None:
         return await self.inner.read_file(path)

@@ -18,9 +18,13 @@ _K1 = 1.2
 _B = 0.75
 SEARCH_NAME = "search_catalogue"
 _TOKEN = re.compile(r"[a-z0-9]+")
+_CAMEL_BOUNDARY = re.compile(r"([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])")
 _SEARCH_PARAMETERS: dict[str, Any] = {
     "type": "object",
-    "properties": {"query": {"type": "string", "description": "Keywords for the tool you need."}},
+    "properties": {
+        "query": {"type": "string", "description": "Keywords for the tool you need."},
+        "offset": {"type": "integer", "description": "Skip this many hits. Use it to page the list."},
+    },
     "required": ["query"],
     "additionalProperties": False,
 }
@@ -44,21 +48,36 @@ class PrunedCatalogue:
     used_search: bool
 
 
-def prune_catalogue(entries: tuple[CatalogueTool, ...] | list[CatalogueTool], query: str) -> PrunedCatalogue:
+def _safe(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_]", "_", name)
+
+
+def public_name(entry: CatalogueTool) -> str:
+    """OpenAI function name. Built-in names stay unprefixed. MCP names do not collide with them."""
+    return f"mcp_{_safe(entry.server_name)}__{_safe(entry.name)}"
+
+
+def prune_catalogue(
+    entries: tuple[CatalogueTool, ...] | list[CatalogueTool],
+    query: str,
+    *,
+    pinned: tuple[str, ...] = (),
+) -> PrunedCatalogue:
     """Rank `entries` against `query` and return the OpenAI tool defs to send."""
-    full = tuple(_openai_tool(entry.name, entry.description, entry.parameters) for entry in entries)
+    full = tuple(_openai_tool(public_name(entry), entry.description, entry.parameters) for entry in entries)
     full_bytes = _bytes(full)
     if not entries:
         return PrunedCatalogue((), (), 0, 0, False)
     scored = _rank(entries, query)
     kept = [entry for entry, score in scored if score > 0][:KEEP_LIMIT]
     for entry in entries:
-        if entry.name.lower() in query.lower() and all(item.name != entry.name for item in kept):
+        named = _name_in_query(entry.name, query) or entry.name in pinned
+        if named and all(item.name != entry.name for item in kept):
             kept.append(entry)
-    selected = tuple(_openai_tool(entry.name, entry.description, entry.parameters) for entry in kept)
+    selected = tuple(_openai_tool(public_name(entry), entry.description, entry.parameters) for entry in kept)
     search = _openai_tool(
         SEARCH_NAME,
-        "Search the MCP catalogue by keywords and return matching tool names.",
+        "Search the MCP catalogue by keywords and return matching tool names, or page the full list.",
         _SEARCH_PARAMETERS,
     )
     sent = (*selected, search)
@@ -71,24 +90,74 @@ def prune_catalogue(entries: tuple[CatalogueTool, ...] | list[CatalogueTool], qu
     )
 
 
-def search_hits(entries: tuple[CatalogueTool, ...] | list[CatalogueTool], query: str, limit: int = KEEP_LIMIT) -> str:
-    """Short text for a search_catalogue call. Names and one line each, not the full schemas."""
-    ranked = [entry for entry, score in _rank(entries, query) if score > 0][:limit]
+def search_hits(
+    entries: tuple[CatalogueTool, ...] | list[CatalogueTool],
+    query: str,
+    limit: int = KEEP_LIMIT,
+    offset: int = 0,
+) -> str:
+    """One page of catalogue hits. Each line has the public name, the raw name, and the schema."""
+    start = max(0, offset)
+    ranked = [entry for entry, score in _rank(entries, query) if score > 0]
     if not ranked:
+        page = list(entries)[start : start + limit]
+        if not page:
+            return "No catalogue tool matched."
+        lines = ["No keyword match. Listing tools.", *(_hit_line(entry) for entry in page)]
+        return "\n".join(lines)
+    page = ranked[start : start + limit]
+    if not page:
         return "No catalogue tool matched."
-    lines = [f"{entry.name}: {entry.description[:240]}" for entry in ranked]
-    return "\n".join(lines)
+    return "\n".join(_hit_line(entry) for entry in page)
+
+
+def _hit_line(entry: CatalogueTool) -> str:
+    return f"{public_name(entry)} name={entry.name}: {entry.description[:240]} schema={_schema_brief(entry.parameters)}"
+
+
+def _schema_brief(parameters: dict[str, Any]) -> str:
+    props = parameters.get("properties")
+    if not isinstance(props, dict) or not props:
+        return "{}"
+    bits: list[str] = []
+    for key, spec in list(props.items())[:12]:
+        kind = spec.get("type") if isinstance(spec, dict) else None
+        bits.append(f"{key}:{kind}" if isinstance(kind, str) else str(key))
+    return ",".join(bits)
+
+
+def _name_in_query(name: str, query: str) -> bool:
+    if not name:
+        return False
+    return re.search(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", query, re.IGNORECASE) is not None
+
+
+def _document(entry: CatalogueTool) -> str:
+    parts = [entry.name, entry.description, entry.server_name, _schema_brief(entry.parameters)]
+    props = entry.parameters.get("properties")
+    if isinstance(props, dict):
+        for key, spec in props.items():
+            parts.append(str(key))
+            if isinstance(spec, dict) and isinstance(spec.get("description"), str):
+                parts.append(spec["description"])
+    return " ".join(parts)
 
 
 def _rank(entries: tuple[CatalogueTool, ...] | list[CatalogueTool], query: str) -> list[tuple[CatalogueTool, float]]:
-    docs = [_tokens(f"{entry.name} {entry.description}") for entry in entries]
+    docs = [_tokens(_document(entry)) for entry in entries]
     scores = _bm25(docs, _tokens(query))
     order = sorted(range(len(entries)), key=lambda index: scores[index], reverse=True)
     return [(entries[index], scores[index]) for index in order]
 
 
 def _tokens(text: str) -> list[str]:
-    return [token for token in _TOKEN.findall(text.lower()) if len(token) > 1]
+    def split_camel(match: re.Match[str]) -> str:
+        left = match.group(1) or match.group(3)
+        right = match.group(2) or match.group(4)
+        return f"{left} {right}"
+
+    split = _CAMEL_BOUNDARY.sub(split_camel, text)
+    return [token for token in _TOKEN.findall(split.lower()) if len(token) > 1]
 
 
 def _bm25(docs: list[list[str]], query: list[str]) -> list[float]:

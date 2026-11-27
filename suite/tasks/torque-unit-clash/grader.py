@@ -13,7 +13,7 @@ def grade(workdir: Path) -> GradeResult:
         return make_result(0.0, hard_constraints_met=False)
     torque = number(data, "torque_nm")
     if torque is None:
-        return make_result(0.1, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     if rel_close(torque, 2.5, 0.01):
         return make_result(1.0, hard_constraints_met=True)
     if rel_close(torque, 2500, 0.01) or rel_close(torque, 2_500_000, 0.01):

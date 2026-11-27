@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 from ple_arena.harnesses.grok_hybrid import HARNESS
-from ple_arena.harnesses.grok_hybrid.toolbelt import DIST_NAMES, import_check_command, wheel_root
+from ple_arena.harnesses.grok_hybrid.toolbelt import DIST_NAMES, wheel_root
 from ple_arena.interface import ExecResult, ModelReply, TaskMessage, ToolCall
 from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
 
@@ -66,15 +66,20 @@ def test_toolbelt_installs_in_the_scratch_directory_without_network(tmp_path: Pa
     limit = task.limits.max_write_bytes
     assert bridge.writes
     assert all(size <= limit for _path, size in bridge.writes)
-    wheel_writes = [path for path, _size in bridge.writes if path.startswith(".toolbelt/wheels/")]
+    wheel_writes = [path for path, _size in bridge.writes if path.startswith("/tmp/.toolbelt/wheels/")]
     assert wheel_writes
     assert any(wheel_writes.count(path) > 1 for path in wheel_writes)
+    assert not any(path.startswith(".toolbelt/") for path, _size in bridge.writes)
     assert all("pypi.org" not in command and "files.pythonhosted.org" not in command for command in bridge.commands)
     assert any("127.0.0.1:9" in command for command in bridge.commands)
+    assert any("/tmp/.toolbelt/unpack.py" in command for command in bridge.commands)
 
-    imported = asyncio.run(bridge.exec(import_check_command(), timeout_sec=60))
+    site = tmp_path / "tmp" / ".toolbelt" / "site"
+    assert site.is_dir()
+    imported = asyncio.run(
+        bridge.exec(f"PYTHONPATH={site} python3 -c 'import shapely'", timeout_sec=60),
+    )
     assert imported.exit_code == 0, imported.output
-    assert (tmp_path / ".toolbelt" / "site").is_dir()
 
 
 def _dist(name: str) -> str:

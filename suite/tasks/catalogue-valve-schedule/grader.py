@@ -14,7 +14,7 @@ def grade(workdir: Path) -> GradeResult:
     count = number(data, "count")
     tag = data.get("tag")
     if count is None or not isinstance(tag, str):
-        return make_result(0.1, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     if tag == "V-14" and count == 6:
         return make_result(1.0, hard_constraints_met=True)
     if tag == "V-14":

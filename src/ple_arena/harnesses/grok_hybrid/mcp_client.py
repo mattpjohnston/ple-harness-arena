@@ -6,6 +6,7 @@ an empty catalogue and the harness tools still work.
 
 from __future__ import annotations
 
+import itertools
 import json
 from dataclasses import dataclass
 from typing import Any
@@ -16,6 +17,8 @@ from ple_arena.interface import Bridge, HttpResult, McpServer
 _PROTOCOL = "2024-11-05"
 _MAX_PAGES = 20
 _ACCEPT = "application/json, text/event-stream"
+_SESSIONS: dict[tuple[int, str], _Session] = {}
+_IDS = itertools.count(1)
 
 
 @dataclass(frozen=True)
@@ -42,7 +45,7 @@ async def load_catalogue(bridge: Bridge, servers: tuple[McpServer, ...]) -> Cata
 async def call_tool(bridge: Bridge, tool: CatalogueTool, arguments: dict[str, Any]) -> str:
     server = McpServer(name=tool.server_name, url=tool.server_url)
     try:
-        session = await _initialize(bridge, server)
+        session = await _session(bridge, server)
         result = await _rpc(bridge, server, "tools/call", {"name": tool.name, "arguments": arguments}, session)
     except (ValueError, UnicodeError, json.JSONDecodeError):
         return f"tool call failed for {tool.name}"
@@ -50,8 +53,18 @@ async def call_tool(bridge: Bridge, tool: CatalogueTool, arguments: dict[str, An
     return text if text else f"{tool.name} returned no text"
 
 
-async def _list_server(bridge: Bridge, server: McpServer) -> list[CatalogueTool]:
+async def _session(bridge: Bridge, server: McpServer) -> _Session:
+    key = (id(bridge), server.url)
+    cached = _SESSIONS.get(key)
+    if cached is not None:
+        return cached
     session = await _initialize(bridge, server)
+    _SESSIONS[key] = session
+    return session
+
+
+async def _list_server(bridge: Bridge, server: McpServer) -> list[CatalogueTool]:
+    session = await _session(bridge, server)
     tools: list[CatalogueTool] = []
     cursor: str | None = None
     for _page in range(_MAX_PAGES):
@@ -119,9 +132,10 @@ async def _rpc_raw(
     params: dict[str, Any],
     session: _Session | None,
 ) -> tuple[Any, dict[str, str]]:
-    body = json.dumps({"jsonrpc": "2.0", "id": method, "method": method, "params": params}).encode()
+    request_id = _request_id()
+    body = json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}).encode()
     result = await bridge.http("POST", server.url, headers=_headers(session), body=body, timeout_sec=60)
-    return _decode(result, method)
+    return _decode(result, method, request_id)
 
 
 async def _notify(bridge: Bridge, server: McpServer, method: str, params: dict[str, Any], session: _Session) -> None:
@@ -139,20 +153,68 @@ def _headers(session: _Session | None) -> dict[str, str]:
     return headers
 
 
-def _decode(result: HttpResult, method: str) -> tuple[Any, dict[str, str]]:
+def _decode(result: HttpResult, method: str, request_id: int) -> tuple[Any, dict[str, str]]:
+    if result.truncated:
+        msg = f"{method} response was truncated"
+        raise ValueError(msg)
+    if result.status and not 200 <= result.status < 300:
+        msg = result.error or f"{method} HTTP {result.status}"
+        raise ValueError(msg)
     if not result.ok:
         msg = result.error or f"{method} failed"
         raise ValueError(msg)
     if not result.body:
         return {}, result.headers
-    payload = json.loads(result.body.decode("utf-8"))
-    if not isinstance(payload, dict):
-        msg = f"{method} response was not an object"
-        raise ValueError(msg)
+    text = result.body.decode("utf-8")
+    payload = _payload(text, result.headers, request_id, method)
     if "error" in payload:
         msg = f"{method} error"
         raise ValueError(msg)
     return payload.get("result"), result.headers
+
+
+def _request_id() -> int:
+    return next(_IDS)
+
+
+def _payload(text: str, headers: dict[str, str], request_id: int, method: str) -> dict[str, Any]:
+    content_type = _header(headers, "content-type") or ""
+    if "text/event-stream" in content_type or text.lstrip().startswith(("data:", "event:")):
+        return _sse_payload(text, request_id, method)
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        msg = f"{method} response was not an object"
+        raise ValueError(msg)
+    return parsed
+
+
+def _sse_payload(text: str, request_id: int, method: str) -> dict[str, Any]:
+    matched: dict[str, Any] | None = None
+    data_lines: list[str] = []
+
+    def finish() -> None:
+        nonlocal matched
+        if not data_lines:
+            return
+        raw = "\n".join(data_lines)
+        data_lines.clear()
+        if raw == "[DONE]":
+            return
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and parsed.get("id") == request_id:
+            matched = parsed
+
+    for line in text.splitlines():
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+            continue
+        if line.strip() == "":
+            finish()
+    finish()
+    if matched is None:
+        msg = f"{method} sse response had no matching id"
+        raise ValueError(msg)
+    return matched
 
 
 def _parse_tool(item: object, server: McpServer) -> CatalogueTool | None:
@@ -167,15 +229,25 @@ def _parse_tool(item: object, server: McpServer) -> CatalogueTool | None:
 
 
 def _call_text(result: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if result.get("isError") is True:
+        parts.append("isError")
     content = result.get("content")
     if isinstance(content, str):
-        return content
+        parts.append(content)
+        return "\n".join(parts)
     if not isinstance(content, list):
-        return ""
-    parts: list[str] = []
+        return "\n".join(parts)
     for block in content:
-        if isinstance(block, dict) and isinstance(block.get("text"), str):
-            parts.append(block["text"])
+        if not isinstance(block, dict):
+            continue
+        text = block.get("text")
+        if isinstance(text, str):
+            parts.append(text)
+            continue
+        kind = block.get("type")
+        if isinstance(kind, str) and kind != "text":
+            parts.append(f"{kind} content")
     return "\n".join(parts)
 
 

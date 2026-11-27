@@ -8,8 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from ple_arena.harnesses.grok_hybrid import HARNESS
-from ple_arena.harnesses.grok_hybrid.heartbeat import CANCEL_FLUSH_SEC, HEARTBEAT_SEC, PROXY_IDLE_SEC
-from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import draft_bytes
+from ple_arena.harnesses.grok_hybrid.heartbeat import (
+    CANCEL_FLUSH_SEC,
+    CANCEL_WINDOW_SEC,
+    DONE_RESERVE_SEC,
+    HEARTBEAT_SEC,
+    PROXY_IDLE_SEC,
+)
 from ple_arena.interface import HttpResult, McpServer, TaskMessage, ToolCall
 from ple_arena.testing import FakeClock, LocalBridge, ModelReply
 
@@ -196,7 +201,7 @@ def test_pruning_keeps_the_matching_tool_and_drops_the_fat_catalogue(tmp_path: P
     sent = model.tools[0]
     assert sent is not None
     names = _tool_names(sent)
-    assert "valve_export" in names
+    assert "mcp_apps__valve_export" in names
     assert "unused_000" not in names
     assert len(json.dumps(sent).encode()) < full_bytes * 0.1
     assert (tmp_path / "valve.json").read_text() == '{"tag": "V-14", "count": 6}\n'
@@ -215,7 +220,7 @@ def test_pruning_miss_still_reaches_the_tool_through_search(tmp_path: Path) -> N
     )
     call = ModelReply(
         content=None,
-        tool_calls=(ToolCall(id="c", name="valve_export", arguments="{}"),),
+        tool_calls=(ToolCall(id="c", name="mcp_apps__valve_export", arguments="{}"),),
         input_tokens=2,
         output_tokens=2,
         model="scripted",
@@ -254,17 +259,17 @@ def test_a_later_valid_write_replaces_the_baseline(tmp_path: Path) -> None:
     assert (tmp_path / "memo.md").read_text() == better
 
 
-def test_past_the_deadline_without_a_baseline_does_not_optimise(tmp_path: Path) -> None:
+def test_past_the_deadline_without_a_baseline_still_accepts_a_write(tmp_path: Path) -> None:
     task = TaskMessage(instruction="Write the calculation memo to memo.md.")
     clock = FakeClock()
     clock.advance(5400)
-    model = RecordingModel([_write("memo.md", _BAD, "a")])
+    model = RecordingModel([_write("memo.md", _GOOD, "a"), _finish("b")])
 
-    outcome = asyncio.run(HARNESS.run(task, LocalBridge(tmp_path, task), model, clock))
+    asyncio.run(HARNESS.run(task, LocalBridge(tmp_path, task), model, clock))
 
-    assert model.calls == []
-    assert (tmp_path / "memo.md").read_bytes() == draft_bytes(".md")
-    assert "1.5 hour" in outcome.final_message
+    assert model.calls
+    assert any("1.5 hour" in json.dumps(call) for call in model.calls)
+    assert (tmp_path / "memo.md").read_text() == _GOOD
 
 
 def test_an_existing_valid_file_survives_a_late_overwrite(tmp_path: Path) -> None:
@@ -302,6 +307,7 @@ def test_heartbeat_streams_before_the_proxy_cutoff(tmp_path: Path) -> None:
             await _until(lambda: clock._pending is not None, run)
             assert clock.requested == [HEARTBEAT_SEC]
             assert model.options[0]["stream"] is True
+            assert "heartbeat_sec" not in model.options[0]
             clock.release()
             await _until(lambda: "heartbeat" in bridge.logs, run)
             model.hold.set()
@@ -314,7 +320,8 @@ def test_heartbeat_streams_before_the_proxy_cutoff(tmp_path: Path) -> None:
 
 
 def test_cancel_flush_keeps_the_baseline_within_ten_seconds(tmp_path: Path) -> None:
-    assert CANCEL_FLUSH_SEC == 10
+    assert CANCEL_FLUSH_SEC + DONE_RESERVE_SEC == CANCEL_WINDOW_SEC
+    assert CANCEL_FLUSH_SEC < CANCEL_WINDOW_SEC
     clock = StepClock()
     task = TaskMessage(instruction="Write the calculation memo to memo.md.")
     model = HoldModel([_write("memo.md", _GOOD, "a"), _write("memo.md", _BAD, "b")], clock)

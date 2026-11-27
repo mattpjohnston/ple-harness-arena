@@ -26,12 +26,12 @@ def grade(workdir: Path) -> GradeResult:
     depth = number(data, "depth_m")
     cost = number(data, "cost")
     if width is None or width <= 0:
-        return make_result(0.05, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     width_ok = width + 1e-9 >= MIN_WIDTH_M
     depth_ok = depth is not None and rel_close(depth, DEPTH_M, 0.01)
     cost_ok = cost is not None and rel_close(cost, _cost(width), 0.01)
     fraction = sum((width_ok, depth_ok, cost_ok)) / 3
-    hard_ok = width_ok and depth_ok
+    hard_ok = width_ok and depth_ok and cost_ok
     objective = min(1.0, _cost(MIN_WIDTH_M) / _cost(width))
     naive = min(1.0, _cost(MIN_WIDTH_M) / _cost(NAIVE_WIDTH_M))
     return make_result(_design_score(fraction, hard_ok, objective, naive), hard_constraints_met=hard_ok)

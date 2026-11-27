@@ -7,20 +7,23 @@ format check after a file has passed is replaced with the saved bytes.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
-from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import check_deliverable_bytes
+from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import check_deliverable_bytes, is_draft_placeholder
 from ple_arena.harnesses.grok_hybrid.runtime import write_chunked
 from ple_arena.interface import Bridge, Clock
 
 BASELINE_DEADLINE_SEC = 5400.0
+_CROSS_CHECK_DRAFT = b"Cross-check draft"
 
 
 class BaselineCheckpoint:
     def __init__(self, paths: tuple[str, ...], deadline_sec: float) -> None:
-        self.paths = tuple(dict.fromkeys(paths))
+        self.paths: list[str] = list(dict.fromkeys(paths))
         self.deadline_sec = deadline_sec
         self.saved: dict[str, bytes] = {}
+        self.prompted = False
 
     def sealed(self) -> bool:
         return bool(self.paths) and all(path in self.saved for path in self.paths)
@@ -29,11 +32,14 @@ class BaselineCheckpoint:
         """True once the deadline has passed and a complete baseline is not sealed."""
         return elapsed >= self.deadline_sec and not self.sealed()
 
+    def register(self, path: str) -> None:
+        if path and path not in self.paths:
+            self.paths.append(path)
+
     def commit(self, path: str, data: bytes) -> bytes:
         """Bytes to write. A failing overwrite of a saved file returns the saved bytes."""
-        if path not in self.paths:
-            return data
-        if _passes(path, data):
+        if _sealable(path, data):
+            self.register(path)
             self.saved[path] = data
             return data
         held = self.saved.get(path)
@@ -69,9 +75,28 @@ async def write_guarded(
 
 async def restore_baseline(bridge: Bridge, checkpoint: BaselineCheckpoint, limit: int) -> None:
     for path, data in checkpoint.saved.items():
+        current = await bridge.read_file(path)
+        if current is not None and _sealable(path, current):
+            continue
         await write_chunked(bridge, path, data, limit)
+
+
+def _sealable(path: str, data: bytes) -> bool:
+    if not _passes(path, data) or is_draft_placeholder(Path(path).suffix, data):
+        return False
+    if _CROSS_CHECK_DRAFT in data:
+        return False
+    return not (path.lower().endswith(".json") and _json_status_draft(data))
 
 
 def _passes(path: str, data: bytes) -> bool:
     report = check_deliverable_bytes(Path(path).suffix, data)
     return report.ok
+
+
+def _json_status_draft(data: bytes) -> bool:
+    try:
+        parsed = json.loads(data.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("status") == "draft"

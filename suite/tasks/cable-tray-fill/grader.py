@@ -13,7 +13,7 @@ def grade(workdir: Path) -> GradeResult:
         return make_result(0.0, hard_constraints_met=False)
     fill = number(data, "fill")
     if fill is None or not isinstance(data.get("within_0_40"), bool):
-        return make_result(0.1, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     within = data["within_0_40"] is True
     if rel_close(fill, 0.36, 0.01) and within:
         return make_result(1.0, hard_constraints_met=True)

@@ -32,7 +32,7 @@ def grade(workdir: Path) -> GradeResult:
         return make_result(1.0, hard_constraints_met=True)
     if has_current or has_area:
         return make_result(0.5, hard_constraints_met=False)
-    return make_result(0.2, hard_constraints_met=False)
+    return make_result(0.0, hard_constraints_met=False)
 
 
 def _targets() -> tuple[float, float]:

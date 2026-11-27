@@ -13,7 +13,7 @@ def grade(workdir: Path) -> GradeResult:
         return make_result(0.0, hard_constraints_met=False)
     area = number(data, "area_m2")
     if area is None:
-        return make_result(0.1, hard_constraints_met=False)
+        return make_result(0.0, hard_constraints_met=False)
     if rel_close(area, 100, 0.01):
         return make_result(1.0, hard_constraints_met=True)
     if rel_close(area, 40, 0.01):

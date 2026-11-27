@@ -1,4 +1,4 @@
-"""Copy bundled wheels into the task and unpack them there.
+"""Copy bundled wheels into /tmp and unpack them there.
 
 The wheels are built by `python -m ple_arena.harnesses.grok_hybrid.build_toolbelt`.
 Unpacking uses the container Python and the wheel files already written. No index.
@@ -37,9 +37,12 @@ _UNPACK = """\
 import zipfile
 from pathlib import Path
 
-dest = Path(".toolbelt/site")
+root = Path("/tmp/.toolbelt")
+if not any((root / "wheels").glob("*.whl")):
+    root = Path("tmp/.toolbelt")
+dest = root / "site"
 dest.mkdir(parents=True, exist_ok=True)
-for wheel in sorted(Path(".toolbelt/wheels").glob("*.whl")):
+for wheel in sorted((root / "wheels").glob("*.whl")):
     with zipfile.ZipFile(wheel) as archive:
         archive.extractall(dest)
 """
@@ -63,14 +66,14 @@ async def install_toolbelt(bridge: Bridge, task: TaskMessage) -> bool:
         return False
     if not await _stage(bridge, task, wheels, limit):
         return False
-    await bridge.log(f"toolbelt installed for {tag} under .toolbelt/site")
+    await bridge.log(f"toolbelt installed for {tag} under /tmp/.toolbelt/site")
     return True
 
 
 def import_check_command() -> str:
     modules = "pdfplumber, pypdf, openpyxl, docx, ezdxf, shapely, pulp"
     quoted = shlex.quote(f"import {modules}")
-    return f"env {_DEAD_PROXY} PYTHONPATH=.toolbelt/site python3 -c {quoted}"
+    return f"env {_DEAD_PROXY} PYTHONPATH=/tmp/.toolbelt/site python3 -c {quoted}"
 
 
 async def _select_tag(bridge: Bridge, task: TaskMessage, limit: int) -> str | None:
@@ -89,14 +92,14 @@ def _skip_message(limit: int, tag: str | None) -> str:
 
 async def _stage(bridge: Bridge, task: TaskMessage, wheels: list[Path], limit: int) -> bool:
     for path in wheels:
-        if not await write_chunked(bridge, f".toolbelt/wheels/{path.name}", path.read_bytes(), limit):
+        if not await write_chunked(bridge, f"/tmp/.toolbelt/wheels/{path.name}", path.read_bytes(), limit):
             await bridge.log(f"toolbelt copy failed for {path.name}")
             return False
-    if not await write_chunked(bridge, ".toolbelt/unpack.py", _UNPACK.encode(), limit):
+    if not await write_chunked(bridge, "/tmp/.toolbelt/unpack.py", _UNPACK.encode(), limit):
         await bridge.log("toolbelt unpack script was not written")
         return False
     result = await bridge.exec(
-        f"env {_DEAD_PROXY} python3 .toolbelt/unpack.py",
+        f"env {_DEAD_PROXY} python3 /tmp/.toolbelt/unpack.py || python3 tmp/.toolbelt/unpack.py",
         timeout_sec=task.limits.exec_timeout_sec,
     )
     if result.exit_code != 0:
