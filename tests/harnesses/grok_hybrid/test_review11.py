@@ -275,8 +275,8 @@ def test_p1_6_model_exec_prefixes_the_toolbelt_path(tmp_path: Path) -> None:
         ]
     )
     asyncio.run(HARNESS.run(task, bridge, model, FakeClock()))
-    assert any(command.startswith("PYTHONPATH=/tmp/.toolbelt/site") for command in bridge.commands)
-    assert not any(path.startswith(".toolbelt/") for path in bridge.paths)
+    assert any(command.startswith("PYTHONPATH=.wheels/site") for command in bridge.commands)
+    assert not any(path.startswith("/tmp/.toolbelt/") for path in bridge.paths)
 
 
 def test_p1_7_session_is_reused_and_http_errors_fail(tmp_path: Path) -> None:

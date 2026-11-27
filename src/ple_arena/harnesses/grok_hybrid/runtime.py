@@ -6,11 +6,16 @@ from ple_arena.interface import Bridge, Clock, ModelReply
 
 # The serve protocol accepts at most 10 MB in one write_file frame.
 PROTOCOL_WRITE_LIMIT = 10_000_000
+DIAGNOSTIC_STOP_MARGIN_SEC = 90.0
 
 
 def out_of_time(clock: Clock, margin_sec: float) -> bool:
     remaining = clock.remaining()
     return remaining is not None and remaining < margin_sec
+
+
+def task_shell(command: str) -> str:
+    return f"PYTHONPATH=.wheels/site${{PYTHONPATH:+:$PYTHONPATH}} {command}"
 
 
 async def report_usage(bridge: Bridge, reply: ModelReply) -> None:

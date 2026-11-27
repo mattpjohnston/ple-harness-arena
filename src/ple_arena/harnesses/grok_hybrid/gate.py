@@ -35,7 +35,7 @@ from ple_arena.harnesses.grok_hybrid.ple_diag.stability import (
     parse_stability_limits,
 )
 from ple_arena.harnesses.grok_hybrid.ple_diag.units import check_units_data
-from ple_arena.harnesses.grok_hybrid.runtime import out_of_time, report_usage, write_chunked
+from ple_arena.harnesses.grok_hybrid.runtime import out_of_time, report_usage, task_shell, write_chunked
 from ple_arena.interface import Bridge, Clock, ModelClient, ModelReply, Outcome, TaskMessage, ToolCall
 
 _STOP_MARGIN_SEC = 90.0
@@ -53,6 +53,7 @@ _SYSTEM = """You solve one physical-engineering task in the workdir.
 Call check_units, check_mesh, check_stability, or check_deliverable on each file the task depends on.
 The harness runs the verifier and enforces required limits outside the workdir.
 write_file and read_file move UTF-8 files. exec runs a shell command.
+exec puts .wheels/site on PYTHONPATH so a staged solver imports from the task, not from the harness.
 Write UTF-8 deliverables with write_file.
 finish ends the task. It is refused until requested deliverables pass format checks and required diagnostics pass.
 Fix failing files and call finish again.
@@ -725,8 +726,7 @@ async def _exec_tool(
     command = _object_args(call).get("command")
     if not isinstance(command, str) or not command.strip():
         return "exec needs a command"
-    prefixed = f"PYTHONPATH=/tmp/.toolbelt/site${{PYTHONPATH:+:$PYTHONPATH}} {command}"
-    result = await bridge.exec(prefixed, timeout_sec=task.limits.exec_timeout_sec)
+    result = await bridge.exec(task_shell(command), timeout_sec=task.limits.exec_timeout_sec)
     await capture_existing(bridge, checkpoint)
     body = result.output
     if len(body) > _READ_CAP:
