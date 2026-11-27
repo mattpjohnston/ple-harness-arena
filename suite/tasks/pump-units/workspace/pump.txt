@@ -1,0 +1,7 @@
+flow_us_gpm 500
+head_ft 120
+efficiency 0.72
+density_kg_m3 1000
+gravity_m_s2 9.80665
+us_gallon_m3 0.003785411784
+foot_m 0.3048

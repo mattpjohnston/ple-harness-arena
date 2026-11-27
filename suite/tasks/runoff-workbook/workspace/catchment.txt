@@ -1,0 +1,4 @@
+rainfall_mm 48
+area_m2 12500
+runoff_coefficient 0.62
+design_factor 1.15

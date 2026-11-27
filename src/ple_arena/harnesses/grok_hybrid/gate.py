@@ -7,6 +7,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ple_arena.harnesses.grok_hybrid.catalogue import SEARCH_NAME, prune_catalogue, search_hits
+from ple_arena.harnesses.grok_hybrid.checkpoint import (
+    BaselineCheckpoint,
+    baseline_deadline,
+    capture_existing,
+    restore_baseline,
+    write_guarded,
+)
+from ple_arena.harnesses.grok_hybrid.heartbeat import cancelled, complete_with_heartbeat
+from ple_arena.harnesses.grok_hybrid.mcp_client import CatalogueSnapshot, call_tool, load_catalogue
 from ple_arena.harnesses.grok_hybrid.office import render_deliverable
 from ple_arena.harnesses.grok_hybrid.plan import CheckKind, CheckSpec, normalize_path, parse_plan, with_check
 from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import check_deliverable_bytes, draft_bytes
@@ -134,22 +144,50 @@ async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient,
         await _draft(bridge, task, checks)
     except RuntimeError as exc:
         return Outcome(final_message=str(exc), error=str(exc))
-    if out_of_time(clock, _STOP_MARGIN_SEC):
-        return Outcome(final_message=_time_message(checks))
+    checkpoint = BaselineCheckpoint(
+        tuple(spec.path for spec in checks if spec.kind == "deliverable"),
+        baseline_deadline(clock, task.limits.agent_timeout_sec),
+    )
+    await capture_existing(bridge, checkpoint)
+    catalogue = await load_catalogue(bridge, task.mcp_servers)
+    return await _run_turns(
+        task,
+        bridge,
+        model,
+        clock,
+        checks=checks,
+        input_paths=input_paths,
+        trusted=trusted,
+        checkpoint=checkpoint,
+        catalogue=catalogue,
+    )
 
+
+async def _run_turns(
+    task: TaskMessage,
+    bridge: Bridge,
+    model: ModelClient,
+    clock: Clock,
+    *,
+    checks: tuple[CheckSpec, ...],
+    input_paths: frozenset[str],
+    trusted: TrustedLimits,
+    checkpoint: BaselineCheckpoint,
+    catalogue: CatalogueSnapshot,
+) -> Outcome:
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _SYSTEM},
         {"role": "user", "content": task.instruction},
     ]
     last_detail = "The diagnostic gate did not run."
     for _turn in range(_MAX_TURNS):
-        if out_of_time(clock, _STOP_MARGIN_SEC):
-            return Outcome(final_message=_time_message(checks))
-        reply = await model.complete(messages, tools=_TOOLS)
+        reply = await _next_reply(task, bridge, model, clock, messages, checkpoint=checkpoint, catalogue=catalogue)
+        if reply is None:
+            return await _halt_outcome(bridge, task, checks, checkpoint, clock)
         await report_usage(bridge, reply)
         messages.append(_assistant(reply))
         if not reply.tool_calls:
-            await _apply_reply(bridge, task, checks, reply.content or "")
+            await _apply_reply(bridge, task, checks, reply.content or "", checkpoint)
             passed, last_detail = await _finish_gate(bridge, checks, trusted, reply.content or "")
             if passed:
                 return Outcome(final_message=last_detail)
@@ -158,7 +196,16 @@ async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient,
         ordinary = [call for call in reply.tool_calls if call.name != "finish"]
         finishes = [call for call in reply.tool_calls if call.name == "finish"]
         for call in ordinary:
-            text, checks = await _dispatch_tool(bridge, task, checks, trusted, call, input_paths=input_paths)
+            text, checks = await _dispatch_tool(
+                bridge,
+                task,
+                checks,
+                trusted,
+                call,
+                input_paths=input_paths,
+                checkpoint=checkpoint,
+                catalogue=catalogue,
+            )
             messages.append(_tool_result(call.id, text))
         if not finishes:
             continue
@@ -174,13 +221,92 @@ async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient,
     )
 
 
-async def _must_write(bridge: Bridge, path: str, data: bytes, limit: int) -> None:
-    if not await write_chunked(bridge, path, data, limit):
+async def _next_reply(
+    task: TaskMessage,
+    bridge: Bridge,
+    model: ModelClient,
+    clock: Clock,
+    messages: list[dict[str, Any]],
+    *,
+    checkpoint: BaselineCheckpoint,
+    catalogue: CatalogueSnapshot,
+) -> ModelReply | None:
+    if _stop_now(clock) or checkpoint.optimisation_blocked(clock.elapsed()):
+        return None
+    tools = [*_TOOLS, *prune_catalogue(catalogue.tools, _step_query(task.instruction, messages)).tools]
+    return await complete_with_heartbeat(model, messages, tools, clock, bridge)
+
+
+async def _halt_outcome(
+    bridge: Bridge,
+    task: TaskMessage,
+    checks: tuple[CheckSpec, ...],
+    checkpoint: BaselineCheckpoint,
+    clock: Clock,
+) -> Outcome:
+    if checkpoint.optimisation_blocked(clock.elapsed()) and not _stop_now(clock):
+        return Outcome(final_message=_checkpoint_message(checks))
+    return await _stopped(bridge, task, checks, checkpoint)
+
+
+async def _must_write(
+    bridge: Bridge,
+    path: str,
+    data: bytes,
+    limit: int,
+    checkpoint: BaselineCheckpoint | None = None,
+) -> None:
+    if checkpoint is None:
+        wrote = await write_chunked(bridge, path, data, limit)
+    else:
+        wrote = await write_guarded(bridge, checkpoint, path, data, limit)
+    if not wrote:
         msg = f"write failed: {path}" if limit >= 1 else "max_write_bytes is below 1"
         raise RuntimeError(msg)
 
 
-async def _apply_reply(bridge: Bridge, task: TaskMessage, checks: tuple[CheckSpec, ...], content: str) -> None:
+def _stop_now(clock: Clock) -> bool:
+    return cancelled(clock) or out_of_time(clock, _STOP_MARGIN_SEC)
+
+
+async def _stopped(
+    bridge: Bridge,
+    task: TaskMessage,
+    checks: tuple[CheckSpec, ...],
+    checkpoint: BaselineCheckpoint,
+) -> Outcome:
+    await restore_baseline(bridge, checkpoint, task.limits.max_write_bytes)
+    if checkpoint.sealed():
+        return Outcome(final_message=_cancel_message(checks))
+    return Outcome(final_message=_time_message(checks))
+
+
+def _step_query(instruction: str, messages: list[dict[str, Any]]) -> str:
+    for message in reversed(messages):
+        content = message.get("content")
+        if isinstance(content, str) and content.strip():
+            return f"{instruction}\n{content}"
+    return instruction
+
+
+def _checkpoint_message(checks: tuple[CheckSpec, ...]) -> str:
+    return (
+        "The 1.5 hour baseline is due and no complete deliverable set has passed the format check. "
+        f"Optimisation did not start. Deliverables: {_deliverable_paths(checks)}."
+    )
+
+
+def _cancel_message(checks: tuple[CheckSpec, ...]) -> str:
+    return f"Cancelled. Kept the validated baseline. Deliverables: {_deliverable_paths(checks)}."
+
+
+async def _apply_reply(
+    bridge: Bridge,
+    task: TaskMessage,
+    checks: tuple[CheckSpec, ...],
+    content: str,
+    checkpoint: BaselineCheckpoint,
+) -> None:
     for spec in checks:
         if spec.kind != "deliverable":
             continue
@@ -196,7 +322,7 @@ async def _apply_reply(bridge: Bridge, task: TaskMessage, checks: tuple[CheckSpe
         data = render_deliverable(spec.path, content, task.instruction)
         if data is None:
             continue
-        await _must_write(bridge, spec.path, data, task.limits.max_write_bytes)
+        await _must_write(bridge, spec.path, data, task.limits.max_write_bytes, checkpoint)
 
 
 def _is_json_container(content: str) -> bool:
@@ -443,17 +569,35 @@ async def _dispatch_tool(
     call: ToolCall,
     *,
     input_paths: frozenset[str],
+    checkpoint: BaselineCheckpoint,
+    catalogue: CatalogueSnapshot,
 ) -> tuple[str, tuple[CheckSpec, ...]]:
     kind = _TOOL_KINDS.get(call.name)
     if kind is not None:
         return await _run_check_tool(bridge, checks, trusted, call, kind, input_paths=input_paths)
+    text = await _plain_tool(bridge, task, call, checkpoint, catalogue)
+    return text, checks
+
+
+async def _plain_tool(
+    bridge: Bridge,
+    task: TaskMessage,
+    call: ToolCall,
+    checkpoint: BaselineCheckpoint,
+    catalogue: CatalogueSnapshot,
+) -> str:
     if call.name == "write_file":
-        return await _write_tool(bridge, task, call), checks
+        return await _write_tool(bridge, task, call, checkpoint)
     if call.name == "read_file":
-        return await _read_tool(bridge, call), checks
+        return await _read_tool(bridge, call)
     if call.name == "exec":
-        return await _exec_tool(bridge, task, call), checks
-    return f"unknown tool {call.name}", checks
+        return await _exec_tool(bridge, task, call)
+    if call.name == SEARCH_NAME:
+        return search_hits(catalogue.tools, _query_arg(call))
+    listed = catalogue.named(call.name)
+    if listed is not None:
+        return await call_tool(bridge, listed, _object_args(call))
+    return f"unknown tool {call.name}"
 
 
 async def _run_check_tool(
@@ -482,7 +626,12 @@ async def _run_check_tool(
     return _finding_lines(json.dumps(report.to_json())), checks
 
 
-async def _write_tool(bridge: Bridge, task: TaskMessage, call: ToolCall) -> str:
+def _query_arg(call: ToolCall) -> str:
+    query = _object_args(call).get("query")
+    return query if isinstance(query, str) else ""
+
+
+async def _write_tool(bridge: Bridge, task: TaskMessage, call: ToolCall, checkpoint: BaselineCheckpoint) -> str:
     args = _object_args(call)
     path = args.get("path")
     content = args.get("content")
@@ -492,7 +641,7 @@ async def _write_tool(bridge: Bridge, task: TaskMessage, call: ToolCall) -> str:
     if not rel:
         return "write_file needs a path inside the workdir"
     try:
-        await _must_write(bridge, rel, content.encode(), task.limits.max_write_bytes)
+        await _must_write(bridge, rel, content.encode(), task.limits.max_write_bytes, checkpoint)
     except RuntimeError as exc:
         return str(exc)
     return f"wrote {rel}"

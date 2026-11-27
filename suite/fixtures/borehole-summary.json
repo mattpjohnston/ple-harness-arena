@@ -1,0 +1,5 @@
+{
+  "content": "{\n  \"n\": 12000,\n  \"mean\": 11.975,\n  \"n_above\": 5850\n}\n",
+  "input_tokens": 47,
+  "output_tokens": 27
+}

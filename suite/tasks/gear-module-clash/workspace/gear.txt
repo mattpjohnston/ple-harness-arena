@@ -1,0 +1,3 @@
+Module is 2 mm.
+Use a 2 inch module.
+Teeth 30.

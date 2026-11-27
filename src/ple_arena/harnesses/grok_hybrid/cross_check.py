@@ -12,6 +12,12 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from ple_arena.harnesses.grok_hybrid.catalogue import prune_catalogue
+from ple_arena.harnesses.grok_hybrid.checkpoint import (
+    BaselineCheckpoint,
+    baseline_deadline,
+    write_guarded,
+)
 from ple_arena.harnesses.grok_hybrid.cross_units import (
     UnitMismatchError,
     convert_magnitude,
@@ -19,6 +25,8 @@ from ple_arena.harnesses.grok_hybrid.cross_units import (
     normalise_units,
     same_dimension,
 )
+from ple_arena.harnesses.grok_hybrid.heartbeat import cancelled, complete_with_heartbeat
+from ple_arena.harnesses.grok_hybrid.mcp_client import CatalogueSnapshot, load_catalogue
 from ple_arena.harnesses.grok_hybrid.runtime import out_of_time, report_usage, write_chunked
 from ple_arena.interface import Bridge, Clock, ModelClient, Outcome, TaskMessage
 
@@ -113,13 +121,27 @@ async def run_cross_check(
 ) -> Outcome:
     tol_rel, tol_abs = _validate_tolerances(tolerance_rel, tolerance_abs)
     paths = deliverable_paths(task.instruction, task.workdir)
-    if not await _write(bridge, paths, {path: _draft(path) for path in paths}, task.limits.max_write_bytes):
+    checkpoint = BaselineCheckpoint(tuple(paths), baseline_deadline(clock, task.limits.agent_timeout_sec))
+    catalogue = await load_catalogue(bridge, task.mcp_servers)
+    drafts = {path: _draft(path) for path in paths}
+    if not await _write(bridge, paths, drafts, task.limits.max_write_bytes, checkpoint):
         return Outcome(final_message="Could not write a deliverable.", error="write failed")
     verdicts: list[Verdict] = []
-    stopped = out_of_time(clock, STOP_MARGIN_SEC)
-    if not stopped:
-        verdicts, stopped = await _rounds(task, bridge, model, clock, tolerance_rel=tol_rel, tolerance_abs=tol_abs)
-    await _write(bridge, paths, {path: _render(path, verdicts) for path in paths}, task.limits.max_write_bytes)
+    stopped = out_of_time(clock, STOP_MARGIN_SEC) or cancelled(clock)
+    if checkpoint.optimisation_blocked(clock.elapsed()):
+        stopped = True
+    elif not stopped:
+        verdicts, stopped = await _rounds(
+            task,
+            bridge,
+            model,
+            clock,
+            tolerance_rel=tol_rel,
+            tolerance_abs=tol_abs,
+            catalogue=catalogue,
+        )
+    rendered = {path: _render(path, verdicts) for path in paths}
+    await _write(bridge, paths, rendered, task.limits.max_write_bytes, checkpoint)
     return Outcome(final_message=_final_message(paths, verdicts, stopped=stopped))
 
 
@@ -218,6 +240,7 @@ async def _rounds(
     *,
     tolerance_rel: float,
     tolerance_abs: float,
+    catalogue: CatalogueSnapshot,
 ) -> tuple[list[Verdict], bool]:
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _SYSTEM},
@@ -227,9 +250,12 @@ async def _rounds(
     seen: set[str] = set()
     stopped = False
     for _ in range(MAX_MODEL_CALLS):
-        if out_of_time(clock, STOP_MARGIN_SEC):
+        if out_of_time(clock, STOP_MARGIN_SEC) or cancelled(clock):
             return verdicts, True
-        reply = await model.complete(messages)
+        pruned = prune_catalogue(catalogue.tools, _step_text(task.instruction, messages))
+        reply = await complete_with_heartbeat(model, messages, list(pruned.tools) or None, clock, bridge)
+        if reply is None:
+            return verdicts, True
         await report_usage(bridge, reply)
         messages.append({"role": "assistant", "content": reply.content or ""})
         try:
@@ -639,8 +665,22 @@ def _fmt(value: float) -> str:
     return format(value, ".12g")
 
 
-async def _write(bridge: Bridge, paths: list[str], bodies: dict[str, str], limit: int) -> bool:
+def _step_text(instruction: str, messages: list[dict[str, Any]]) -> str:
+    for message in reversed(messages):
+        content = message.get("content")
+        if isinstance(content, str) and content.strip():
+            return f"{instruction}\n{content}"
+    return instruction
+
+
+async def _write(
+    bridge: Bridge,
+    paths: list[str],
+    bodies: dict[str, str],
+    limit: int,
+    checkpoint: BaselineCheckpoint,
+) -> bool:
     wrote = False
     for path in paths:
-        wrote = await write_chunked(bridge, path, bodies[path].encode(), limit) or wrote
+        wrote = await write_guarded(bridge, checkpoint, path, bodies[path].encode(), limit) or wrote
     return wrote
