@@ -1,11 +1,14 @@
 import asyncio
+import io
 import json
+import zipfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from ple_arena.harnesses.grok_hybrid import HARNESS
 from ple_arena.harnesses.grok_hybrid.cross_check import run_cross_check
+from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import check_deliverable_bytes
 from ple_arena.interface import Harness, ModelReply, TaskMessage, ToolCall
 from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
 
@@ -292,6 +295,50 @@ def test_matching_wrong_inputs_reports_consistency_check_not_checked(tmp_path: P
     assert outcome.error is None
 
 
+def test_agreed_office_deliverable_is_valid_and_not_the_draft(tmp_path: Path) -> None:
+    instruction = (
+        "Deliverable: /app/calc.docx\nDeliverable: /app/calc.xlsx\n\nMoment of a 10 kN force on a 2 m lever.\n"
+    )
+    task, bridge, clock = _task(tmp_path, instruction)
+    agreed = {**_MOMENT, "units": "kN*m", "script_units": "kN*m"}
+    outcome = asyncio.run(run_cross_check(task, bridge, ScriptedModel([_reply(_body(agreed), 4, 3)]), clock))
+
+    docx = (tmp_path / "calc.docx").read_bytes()
+    xlsx = (tmp_path / "calc.xlsx").read_bytes()
+    assert check_deliverable_bytes(".docx", docx).ok
+    assert check_deliverable_bytes(".xlsx", xlsx).ok
+    assert "Cross-check draft" not in _zip_xml(docx, "word/document.xml")
+    assert "20" in _zip_xml(docx, "word/document.xml")
+    assert "20" in _zip_xml(xlsx, "xl/worksheets/sheet1.xml")
+    assert outcome.error is None
+    assert "figure 20" in outcome.final_message
+
+
+def test_a_failed_update_does_not_report_the_figure(tmp_path: Path) -> None:
+    instruction = "Deliverable: /app/calc.md\n\nMoment of a 10 kN force on a 2 m lever.\n"
+    task = TaskMessage(instruction=instruction, workdir="/app")
+    bridge = _DropSecondMarkdown(tmp_path, task)
+    agreed = {**_MOMENT, "units": "kN*m", "script_units": "kN*m"}
+    outcome = asyncio.run(run_cross_check(task, bridge, ScriptedModel([_reply(_body(agreed), 4, 3)]), FakeClock()))
+
+    assert "Cross-check draft" in (tmp_path / "calc.md").read_text()
+    assert outcome.error is not None
+    assert "figure 20" not in outcome.final_message
+
+
+class _DropSecondMarkdown(LocalBridge):
+    def __init__(self, workdir: Path, task: TaskMessage) -> None:
+        super().__init__(workdir, task)
+        self._markdown_writes = 0
+
+    async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
+        if path.endswith("calc.md") and not append:
+            self._markdown_writes += 1
+            if self._markdown_writes > 1:
+                return False
+        return await super().write_file(path, content, append=append)
+
+
 def test_stops_before_the_clock_runs_out(tmp_path: Path) -> None:
     task, bridge, clock = _task(
         tmp_path,
@@ -311,6 +358,11 @@ def test_stops_before_the_clock_runs_out(tmp_path: Path) -> None:
     assert model.calls == []
     assert bridge.usage_records == []
     assert outcome.error is None
+
+
+def _zip_xml(data: bytes, name: str) -> str:
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        return archive.read(name).decode()
 
 
 def _task(tmp_path: Path, instruction: str, budget_sec: float = 21600) -> tuple[TaskMessage, LocalBridge, FakeClock]:

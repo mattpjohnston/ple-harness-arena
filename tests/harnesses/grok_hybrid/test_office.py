@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import math
 import re
 import zipfile
@@ -10,6 +11,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from ple_arena.harnesses.grok_hybrid import HARNESS
+from ple_arena.harnesses.grok_hybrid.office import docx_bytes
 from ple_arena.interface import ModelReply, TaskMessage
 from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
 
@@ -43,6 +45,34 @@ def test_memo_docx_states_current_and_area(tmp_path: Path) -> None:
     area = math.sqrt(3.0) * current * 1.724e-8 * 55.0 / drop * 1e6
     assert _close(text, current)
     assert _close(text, area)
+
+
+_ORDINARY = (
+    "Write a short cable-sizing memo as a Word document. The feeder is three-phase, "
+    "75 kW, 400 V line to line, power factor of 0.9, and 55 metres of copper with resistivity "
+    "of 1.724e-8 ohm metres. Hold the voltage drop to 2.5% of 400 V. Line current "
+    "is power divided by the square root of 3, the voltage and the power factor. Area "
+    "comes from the drop equation, square root of 3 times current times resistivity "
+    "times length, divided by the allowed drop. State the line current in amperes and "
+    "the minimum copper area in mm2. Write /app/memo.docx."
+)
+
+
+def test_ordinary_wording_states_amperes_and_area(tmp_path: Path) -> None:
+    _run(tmp_path, _ORDINARY)
+    text = _docx_text(tmp_path / "memo.docx")
+    assert "amperes" in text
+    assert "mm2" in text
+    current = 75_000.0 / (math.sqrt(3.0) * 400.0 * 0.9)
+    assert _close(text, current)
+
+
+def test_office_packages_use_a_fixed_zip_timestamp() -> None:
+    first = docx_bytes("Line current is 1.000000 amperes. Minimum copper area is 2.000000 mm2.\n")
+    second = docx_bytes("Line current is 1.000000 amperes. Minimum copper area is 2.000000 mm2.\n")
+    assert first == second
+    with zipfile.ZipFile(io.BytesIO(first)) as archive:
+        assert [info.date_time for info in archive.infolist()] == [(1980, 1, 1, 0, 0, 0)] * len(archive.infolist())
 
 
 def test_json_reply_leaves_an_existing_table(tmp_path: Path) -> None:

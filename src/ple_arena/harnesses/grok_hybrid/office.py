@@ -5,20 +5,18 @@ The numbers come from the instruction text. Nothing here names a task id.
 
 from __future__ import annotations
 
-import io
 import math
 import re
-import zipfile
 from pathlib import Path
 
-from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import check_deliverable_bytes
+from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import check_deliverable_bytes, package_zip
 
 _KW = re.compile(r"(\d+(?:\.\d+)?)\s*kW\b", re.IGNORECASE)
 _VOLT = re.compile(r"(\d+(?:\.\d+)?)\s*V\b")
-_PF = re.compile(r"power factor\s+(\d+(?:\.\d+)?)", re.IGNORECASE)
-_LENGTH = re.compile(r"(\d+(?:\.\d+)?)\s*m of copper", re.IGNORECASE)
-_RHO = re.compile(r"resistivity\s+(\d+(?:\.\d+)?(?:e[+-]?\d+)?)", re.IGNORECASE)
-_DROP = re.compile(r"(\d+(?:\.\d+)?)\s*percent", re.IGNORECASE)
+_PF = re.compile(r"power factor(?:\s+of)?\s+(\d+(?:\.\d+)?)", re.IGNORECASE)
+_LENGTH = re.compile(r"(\d+(?:\.\d+)?)\s*m(?:etres|eters)?\s+of copper", re.IGNORECASE)
+_RHO = re.compile(r"resistivity(?:\s+of)?\s+(\d+(?:\.\d+)?(?:e[+-]?\d+)?)", re.IGNORECASE)
+_DROP = re.compile(r"(\d+(?:\.\d+)?)\s*(?:percent|%)", re.IGNORECASE)
 _FACT = re.compile(r"([A-Za-z][A-Za-z ]{0,40}?)\s+is\s+(\d+(?:\.\d+)?)", re.IGNORECASE)
 _PUT = re.compile(r"([A-Za-z][A-Za-z ]{0,40}?)\s+in\s+(B\d+)", re.IGNORECASE)
 _CELL = re.compile(r"\bB\d+\b", re.IGNORECASE)
@@ -76,7 +74,7 @@ def cable_memo(instruction: str) -> str | None:
     current = (power_kw * 1000.0) / (math.sqrt(3.0) * volt * power_factor)
     drop_v = (drop_percent / 100.0) * volt
     area_mm2 = math.sqrt(3.0) * current * resistivity * length_m / drop_v * 1e6
-    return f"Line current is {current:.6f} A. Minimum copper area is {area_mm2:.6f} mm2.\n"
+    return f"Line current is {current:.6f} amperes. Minimum copper area is {area_mm2:.6f} mm2.\n"
 
 
 def workbook_sheet(instruction: str) -> dict[str, tuple[str | None, float | None]] | None:
@@ -105,7 +103,7 @@ def docx_bytes(text: str) -> bytes:
         '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
         f"<w:body><w:p><w:r><w:t>{safe}</w:t></w:r></w:p></w:body></w:document>"
     )
-    return _package(
+    return package_zip(
         {
             _CONTENT_TYPES: _content_types(
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
@@ -147,7 +145,7 @@ def xlsx_bytes(cells: dict[str, tuple[str | None, float | None]]) -> bytes:
         'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
         'Target="worksheets/sheet1.xml"/></Relationships>'
     )
-    return _package(
+    return package_zip(
         {
             _CONTENT_TYPES: _content_types(
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
@@ -228,11 +226,3 @@ def _root_rels(target: str) -> str:
         'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
         f'Target="{target}"/></Relationships>'
     )
-
-
-def _package(parts: dict[str, str]) -> bytes:
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for name, text in parts.items():
-            archive.writestr(name, text)
-    return buffer.getvalue()

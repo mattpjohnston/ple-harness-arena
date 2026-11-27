@@ -10,6 +10,7 @@ import re
 import shlex
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 from ple_arena.harnesses.grok_hybrid.cross_units import (
@@ -19,6 +20,7 @@ from ple_arena.harnesses.grok_hybrid.cross_units import (
     normalise_units,
     same_dimension,
 )
+from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import text_document
 from ple_arena.harnesses.grok_hybrid.runtime import out_of_time, report_usage, write_chunked
 from ple_arena.interface import Bridge, Clock, ModelClient, Outcome, TaskMessage
 
@@ -113,13 +115,18 @@ async def run_cross_check(
 ) -> Outcome:
     tol_rel, tol_abs = _validate_tolerances(tolerance_rel, tolerance_abs)
     paths = deliverable_paths(task.instruction, task.workdir)
-    if not await _write(bridge, paths, {path: _draft(path) for path in paths}, task.limits.max_write_bytes):
+    limit = task.limits.max_write_bytes
+    if not await _write(bridge, paths, {path: _render_bytes(path, []) for path in paths}, limit):
         return Outcome(final_message="Could not write a deliverable.", error="write failed")
     verdicts: list[Verdict] = []
     stopped = out_of_time(clock, STOP_MARGIN_SEC)
     if not stopped:
         verdicts, stopped = await _rounds(task, bridge, model, clock, tolerance_rel=tol_rel, tolerance_abs=tol_abs)
-    await _write(bridge, paths, {path: _render(path, verdicts) for path in paths}, task.limits.max_write_bytes)
+    if not await _write(bridge, paths, {path: _render_bytes(path, verdicts) for path in paths}, limit):
+        return Outcome(
+            final_message="Could not update a deliverable after the cross-check.",
+            error="write failed",
+        )
     return Outcome(final_message=_final_message(paths, verdicts, stopped=stopped))
 
 
@@ -479,22 +486,20 @@ def _json_object(text: str) -> dict[str, Any]:
     return payload
 
 
-def _draft(path: str) -> str:
-    if path.endswith(".json"):
-        return json.dumps({"status": "draft", "quantities": []}, indent=2) + "\n"
-    if path.endswith(".csv"):
-        return "name,status,symbolic,numerical,units,tolerance_rel,tolerance_abs,figure,explanation\n"
-    return _DRAFT
-
-
-def _render(path: str, verdicts: list[Verdict]) -> str:
-    if not verdicts:
-        return _draft(path)
-    if path.endswith(".json"):
-        return _render_json(verdicts)
-    if path.endswith(".csv"):
-        return _render_csv(verdicts)
-    return _render_text(verdicts)
+def _render_bytes(path: str, verdicts: list[Verdict]) -> bytes:
+    suffix = Path(path).suffix.lower()
+    if suffix == ".json":
+        draft = json.dumps({"status": "draft", "quantities": []}, indent=2) + "\n"
+        text = _render_json(verdicts) if verdicts else draft
+    elif suffix == ".csv":
+        header = "name,status,symbolic,numerical,units,tolerance_rel,tolerance_abs,figure,explanation\n"
+        text = _render_csv(verdicts) if verdicts else header
+    else:
+        text = _render_text(verdicts) if verdicts else _DRAFT
+    packed = text_document(suffix, text)
+    if packed is not None:
+        return packed
+    return text.encode()
 
 
 def _render_text(verdicts: list[Verdict]) -> str:
@@ -639,8 +644,9 @@ def _fmt(value: float) -> str:
     return format(value, ".12g")
 
 
-async def _write(bridge: Bridge, paths: list[str], bodies: dict[str, str], limit: int) -> bool:
-    wrote = False
+async def _write(bridge: Bridge, paths: list[str], bodies: dict[str, bytes], limit: int) -> bool:
+    ok = True
     for path in paths:
-        wrote = await write_chunked(bridge, path, bodies[path].encode(), limit) or wrote
-    return wrote
+        if not await write_chunked(bridge, path, bodies[path], limit):
+            ok = False
+    return ok

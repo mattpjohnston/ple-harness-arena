@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -90,16 +91,44 @@ def render(dimension: Dimension) -> str:
     return "*".join(parts) if parts else "1"
 
 
+_BASE_NAMES = tuple(sorted(_BASES, key=len, reverse=True))
+_UNIT_DOT = re.compile(r"(?<=[A-Za-z])\.(?=[A-Za-z])")
+
+
 def parse_unit(token: str) -> Dimension:
-    if token in _BASES:
-        return _BASES[token]
+    if not token:
+        msg = "unknown unit"
+        raise ValueError(msg)
+    dimension = Dimension()
+    index = 0
+    while index < len(token):
+        matched = _match_span(token[index:])
+        if matched is None:
+            msg = f"unknown unit {token}"
+            raise ValueError(msg)
+        length, part = matched
+        dimension = dimension.mul(part)
+        index += length
+    return dimension
+
+
+def _match_span(token: str) -> tuple[int, Dimension] | None:
+    best: tuple[int, Dimension] | None = None
+    for name in _BASE_NAMES:
+        if token.startswith(name):
+            best = (len(name), _BASES[name])
+            break
     for prefix in _PREFIXES:
-        if token.startswith(prefix):
-            rest = token[len(prefix) :]
-            if rest in _BASES:
-                return _BASES[rest]
-    msg = f"unknown unit {token}"
-    raise ValueError(msg)
+        if not token.startswith(prefix):
+            continue
+        rest = token[len(prefix) :]
+        for name in _BASE_NAMES:
+            if rest.startswith(name):
+                length = len(prefix) + len(name)
+                if best is None or length > best[0]:
+                    best = (length, _BASES[name])
+                break
+    return best
 
 
 class _Parser:
@@ -108,7 +137,12 @@ class _Parser:
         self._i = 0
 
     def parse(self) -> Dimension:
-        dimension = self._expr()
+        self._skip()
+        if self._peek() == "/":
+            self._i += 1
+            dimension = Dimension().div(self._expr())
+        else:
+            dimension = self._expr()
         self._skip()
         if self._i != len(self._text):
             msg = f"cannot parse unit expression {self._text!r}"
@@ -132,14 +166,16 @@ class _Parser:
 
     def _factor(self) -> Dimension:
         dimension = self._primary()
-        if self._peek() != "^":
-            return dimension
-        self._i += 1
-        sign = 1
-        if self._peek() == "-":
-            sign = -1
+        if self._peek() == "^":
             self._i += 1
-        return dimension.pow(sign * self._integer())
+            sign = 1
+            if self._peek() == "-":
+                sign = -1
+                self._i += 1
+            return dimension.pow(sign * self._integer())
+        if self._peek().isdigit():
+            return dimension.pow(self._integer())
+        return dimension
 
     def _primary(self) -> Dimension:
         if self._peek() == "(":
@@ -184,7 +220,7 @@ class _Parser:
 
 
 def parse_expression(text: str) -> Dimension:
-    stripped = text.strip()
+    stripped = _normalise_unit_text(text)
     if not stripped:
         msg = "empty unit expression"
         raise ValueError(msg)
@@ -192,9 +228,16 @@ def parse_expression(text: str) -> Dimension:
 
 
 def parse_quantity(text: str) -> Dimension:
-    raw = text.strip()
+    raw = _normalise_unit_text(text)
     if not raw:
         msg = "empty quantity"
+        raise ValueError(msg)
+    if raw.endswith("%"):
+        body = raw[:-1].strip()
+        number, unit = _split_number(body) if body else (None, "")
+        if number is not None and not unit:
+            return Dimension()
+        msg = f"cannot parse unit expression {text!r}"
         raise ValueError(msg)
     number, unit = _split_number(raw)
     if number is not None and not unit:
@@ -202,6 +245,11 @@ def parse_quantity(text: str) -> Dimension:
     if number is not None:
         return parse_expression(unit)
     return parse_expression(raw)
+
+
+def _normalise_unit_text(text: str) -> str:
+    cleaned = text.strip().replace("\u00b7", "*").replace("\u22c5", "*")
+    return _UNIT_DOT.sub("*", cleaned)
 
 
 def _split_number(text: str) -> tuple[str | None, str]:

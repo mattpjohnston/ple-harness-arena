@@ -19,6 +19,7 @@ from ple_arena.harnesses.grok_hybrid.ple_diag.stability import (
 )
 from ple_arena.harnesses.grok_hybrid.ple_diag.units import check_units_data
 from ple_arena.harnesses.grok_hybrid.runtime import out_of_time, report_usage, write_chunked
+from ple_arena.harnesses.grok_hybrid.verify import Kind, Verification, verify_bytes
 from ple_arena.interface import Bridge, Clock, ModelClient, ModelReply, Outcome, TaskMessage, ToolCall
 
 _STOP_MARGIN_SEC = 90.0
@@ -42,7 +43,8 @@ Fix failing files and call finish again.
 A mesh file is JSON. Each element has 3 or 4 nodes as [x, y] pairs.
 A units file is JSON. Each item has a quantity and a dimension, or an op of add, sub, mul, or div with left and right.
 A stability file is JSON with a residuals list. Optional dt, dx, and speed test abs(speed) * dt / dx against CFL.
-check_deliverable checks file format for .md, .txt, .csv, .json, .docx, and .xlsx files and rejects draft placeholders.
+check_deliverable checks .md, .txt, .csv, .json, .docx, and .xlsx and rejects draft placeholders.
+It also opens .pdf, .xlsx, and .ifc in the harness.
 """
 
 
@@ -111,7 +113,7 @@ _TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         "check_deliverable",
-        "Open a .md, .txt, .csv, .json, .docx, or .xlsx deliverable.",
+        "Open a .md, .txt, .csv, .json, .docx, .xlsx, .pdf, or .ifc deliverable.",
         {"path": _string_prop("Path of the deliverable.")},
         ["path"],
     ),
@@ -334,7 +336,7 @@ async def _evaluate_check(bridge: Bridge, spec: CheckSpec, trusted: TrustedLimit
     if raw is None:
         report = Report.from_findings((Finding("open", False, "file is missing"),))
     elif spec.kind == "deliverable":
-        report = check_deliverable_bytes(Path(spec.path).suffix, raw)
+        report = _deliverable_report(spec.path, raw)
     else:
         try:
             payload = _decode_json(spec.path, raw)
@@ -348,6 +350,23 @@ async def _evaluate_check(bridge: Bridge, spec: CheckSpec, trusted: TrustedLimit
             else:
                 report = check_stability_data(payload, limits=trusted.stability.get(spec.path, StabilityLimits()))
     return _prefix(spec.kind, spec.path, report)
+
+
+def _deliverable_report(path: str, raw: bytes) -> Report:
+    suffix = Path(path).suffix.lower()
+    if suffix in {".pdf", ".ifc"}:
+        kind: Kind = "pdf" if suffix == ".pdf" else "ifc"
+        return _from_verification(verify_bytes(kind, raw))
+    report = check_deliverable_bytes(suffix, raw)
+    if suffix == ".xlsx" and report.ok:
+        extra = verify_bytes("xlsx", raw)
+        if not extra.ok:
+            return Report.from_findings((*report.findings, Finding("xlsx", False, extra.detail)))
+    return report
+
+
+def _from_verification(result: Verification) -> Report:
+    return Report.from_findings((Finding("open", result.ok, result.detail),))
 
 
 def _decode_json(path: str, raw: bytes) -> object:

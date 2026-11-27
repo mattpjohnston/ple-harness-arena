@@ -18,6 +18,7 @@ _DOCX_MAIN = "word/document.xml"
 _XLSX_WORKBOOK = "xl/workbook.xml"
 _XLSX_SHEET = "xl/worksheets/sheet1.xml"
 _DRAFT_TEXT = "Draft pending diagnostic review."
+_ZIP_STAMP = (1980, 1, 1, 0, 0, 0)
 _DOCX_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 
@@ -279,9 +280,25 @@ def _xml_text(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _package(parts: dict[str, str]) -> bytes:
+def package_zip(parts: dict[str, str]) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, text in parts.items():
-            archive.writestr(name, text)
+            info = zipfile.ZipInfo(filename=name, date_time=_ZIP_STAMP)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 0
+            archive.writestr(info, text.encode())
     return buffer.getvalue()
+
+
+def text_document(suffix: str, text: str) -> bytes | None:
+    kind = suffix.lower()
+    if kind == ".docx":
+        return _docx(text)
+    if kind == ".xlsx":
+        return _xlsx(text)
+    return None
+
+
+def _package(parts: dict[str, str]) -> bytes:
+    return package_zip(parts)

@@ -20,7 +20,7 @@ from typing import Literal
 
 CheckKind = Literal["units", "mesh", "stability", "deliverable"]
 
-_SUFFIX = r"docx|xlsx|csv|json|md|txt"
+_SUFFIX = r"docx|xlsx|pdf|ifc|csv|json|md|txt"
 _PATH = re.compile(
     rf"(?<![\w./-])(/(?:[\w.-]+/)*[\w.-]+\.(?:{_SUFFIX})|(?:[\w.-]+/)*[\w.-]+\.(?:{_SUFFIX}))\b",
     re.IGNORECASE,

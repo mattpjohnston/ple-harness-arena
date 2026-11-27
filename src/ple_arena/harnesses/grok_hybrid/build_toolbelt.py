@@ -17,7 +17,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from ple_arena.harnesses.grok_hybrid.toolbelt import DIST_NAMES, PACKAGES, wheel_root
+from ple_arena.harnesses.grok_hybrid.toolbelt import SOLVER_PACKAGES, missing_solver_wheels, wheel_root
 
 _PLATFORM = "manylinux2014_x86_64"
 _TAGS = ("cp311", "cp312")
@@ -32,7 +32,7 @@ def main() -> int:
         _publish(staging, root)
     manifest = _manifest(root)
     (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    missing = _missing(manifest)
+    missing = missing_solver_wheels()
     if missing:
         sys.stderr.write("missing wheels: " + ", ".join(missing) + "\n")
         return 1
@@ -61,7 +61,7 @@ def _download(dest: Path, tag: str) -> None:
         tag,
         "--abi",
         "none",
-        *PACKAGES,
+        *SOLVER_PACKAGES,
     ]
     subprocess.run(command, check=True)
 
@@ -96,7 +96,7 @@ def _manifest(root: Path) -> dict[str, object]:
     for folder in ("py3", *_TAGS):
         directory = root / folder
         wheels[folder] = sorted(path.name for path in directory.glob("*.whl"))
-    return {"packages": list(PACKAGES), "wheels": wheels}
+    return {"packages": list(SOLVER_PACKAGES), "wheels": wheels}
 
 
 def _wheel_count(manifest: dict[str, object]) -> int:
@@ -108,26 +108,6 @@ def _wheel_count(manifest: dict[str, object]) -> int:
         if isinstance(names, list):
             total += len(names)
     return total
-
-
-def _missing(manifest: dict[str, object]) -> list[str]:
-    wheels = manifest["wheels"]
-    if not isinstance(wheels, dict):
-        return ["manifest"]
-    py3 = _names(wheels.get("py3"))
-    missing: list[str] = []
-    for tag in _TAGS:
-        have = py3 | _names(wheels.get(tag))
-        for package, dist in DIST_NAMES.items():
-            if dist not in have:
-                missing.append(f"{tag}:{package}")
-    return missing
-
-
-def _names(files: object) -> set[str]:
-    if not isinstance(files, list):
-        return set()
-    return {str(name).split("-", 1)[0] for name in files}
 
 
 if __name__ == "__main__":
