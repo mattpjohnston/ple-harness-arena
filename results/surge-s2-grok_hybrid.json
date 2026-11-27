@@ -1,15 +1,15 @@
 {
-  "run_id": "2026-11-21T1139Z-grok_hybrid-scripted",
+  "run_id": "2026-11-27T2051Z-grok_hybrid-scripted",
   "harness": "grok_hybrid",
-  "commit": "d6db80ba354652c7668640a6dfe5a1c9b7aadc59",
+  "commit": "62d2acb222bab04d587509e6442fb96b44952a28",
   "model": "scripted",
   "tasks": [
     {
       "id": "beam-hidden-deflection",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.485544,
-      "first_valid_deliverable_sec": 1.417115,
+      "seconds": 0.002739,
+      "first_valid_deliverable_sec": 0.002465,
       "input_tokens": 41,
       "output_tokens": 21,
       "error": null
@@ -18,8 +18,8 @@
       "id": "borehole-summary",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.560982,
-      "first_valid_deliverable_sec": 1.492925,
+      "seconds": 0.021669,
+      "first_valid_deliverable_sec": 0.021384,
       "input_tokens": 47,
       "output_tokens": 27,
       "error": null
@@ -28,8 +28,8 @@
       "id": "cantilever-mesh",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.518949,
-      "first_valid_deliverable_sec": 1.454301,
+      "seconds": 0.002028,
+      "first_valid_deliverable_sec": 0.00177,
       "input_tokens": 43,
       "output_tokens": 23,
       "error": null
@@ -38,8 +38,8 @@
       "id": "dispatch-no-pulp",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.617148,
-      "first_valid_deliverable_sec": 1.548322,
+      "seconds": 0.096419,
+      "first_valid_deliverable_sec": 0.096179,
       "input_tokens": 44,
       "output_tokens": 24,
       "error": null
@@ -48,8 +48,8 @@
       "id": "feeder-memo",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.422802,
-      "first_valid_deliverable_sec": 1.350697,
+      "seconds": 0.003732,
+      "first_valid_deliverable_sec": 0.00289,
       "input_tokens": 51,
       "output_tokens": 8,
       "error": null
@@ -58,8 +58,8 @@
       "id": "mix-short-deadline",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.414726,
-      "first_valid_deliverable_sec": 1.352935,
+      "seconds": 0.002026,
+      "first_valid_deliverable_sec": 0.001799,
       "input_tokens": 45,
       "output_tokens": 25,
       "error": null
@@ -68,8 +68,8 @@
       "id": "pump-units",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.593015,
-      "first_valid_deliverable_sec": 1.497073,
+      "seconds": 0.002083,
+      "first_valid_deliverable_sec": 0.001854,
       "input_tokens": 42,
       "output_tokens": 22,
       "error": null
@@ -78,8 +78,8 @@
       "id": "runoff-workbook",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.490599,
-      "first_valid_deliverable_sec": 1.40198,
+      "seconds": 0.00599,
+      "first_valid_deliverable_sec": 0.003619,
       "input_tokens": 50,
       "output_tokens": 8,
       "error": null
@@ -88,8 +88,8 @@
       "id": "shaft-optim-loop",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.591251,
-      "first_valid_deliverable_sec": 1.524742,
+      "seconds": 0.002239,
+      "first_valid_deliverable_sec": 0.002016,
       "input_tokens": 40,
       "output_tokens": 20,
       "error": null
@@ -98,8 +98,8 @@
       "id": "vessel-thickness",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.552919,
-      "first_valid_deliverable_sec": 1.455736,
+      "seconds": 0.002439,
+      "first_valid_deliverable_sec": 0.002214,
       "input_tokens": 46,
       "output_tokens": 26,
       "error": null
