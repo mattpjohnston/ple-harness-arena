@@ -40,7 +40,9 @@ def test_harness_satisfies_the_contract() -> None:
 
 
 def test_scripted_run_writes_the_deliverable_and_reports_usage(tmp_path: Path) -> None:
-    task, bridge, clock = _task(tmp_path, "Deliverable: /app/calc.md\n\nMoment of a 10 kN force on a 2 m lever.\n")
+    task, bridge, clock = _task(
+        tmp_path, "[cross-check]\nDeliverable: /app/calc.md\n\nMoment of a 10 kN force on a 2 m lever.\n"
+    )
     seen: dict[str, str] = {}
 
     def first(messages: list[dict[str, Any]]) -> ModelReply:
@@ -65,7 +67,7 @@ def test_scripted_run_writes_the_deliverable_and_reports_usage(tmp_path: Path) -
 
 
 def test_disagreement_is_sent_back_and_the_corrected_value_is_delivered(tmp_path: Path) -> None:
-    task, bridge, clock = _task(tmp_path, "Deliverable: /app/calc.md\n\nReport the moment.\n")
+    task, bridge, clock = _task(tmp_path, "[cross-check]\nDeliverable: /app/calc.md\n\nReport the moment.\n")
     wrong = {**_MOMENT, "units": "kN*m", "script": "print(15)", "script_units": "kN*m"}
     fixed = {**_MOMENT, "units": "kN*m", "script": "print(20)", "script_units": "kN*m"}
     model = ScriptedModel([_reply(_body(wrong), 4, 4), _reply(_body(fixed), 6, 5)])
@@ -84,7 +86,7 @@ def test_disagreement_is_sent_back_and_the_corrected_value_is_delivered(tmp_path
 
 
 def test_unit_mismatch_never_reaches_the_deliverable(tmp_path: Path) -> None:
-    instruction = "Deliverable: /app/calc.md\nDeliverable: /app/calc.json\n\nReport the reaction.\n"
+    instruction = "[cross-check]\nDeliverable: /app/calc.md\nDeliverable: /app/calc.json\n\nReport the reaction.\n"
     task, bridge, clock = _task(tmp_path, instruction)
     mismatch = {
         "name": "reaction",
@@ -123,7 +125,7 @@ def test_unit_mismatch_never_reaches_the_deliverable(tmp_path: Path) -> None:
 
 
 def test_explained_disagreement_records_both_values(tmp_path: Path) -> None:
-    instruction = "Deliverable: /app/calc.md\nDeliverable: /app/calc.json\n\nReport the moment.\n"
+    instruction = "[cross-check]\nDeliverable: /app/calc.md\nDeliverable: /app/calc.json\n\nReport the moment.\n"
     task, bridge, clock = _task(tmp_path, instruction)
     explained = {
         **_MOMENT,
@@ -270,7 +272,10 @@ def test_deliverable_line_does_not_bypass_required_mesh_diagnostics(tmp_path: Pa
 
 
 def test_matching_wrong_inputs_reports_consistency_check_not_checked(tmp_path: Path) -> None:
-    instruction = "Deliverable: /app/calc.md\nDeliverable: /app/calc.json\n\nMoment of a 10 kN force on a 2 m lever.\n"
+    instruction = (
+        "[cross-check]\nDeliverable: /app/calc.md\nDeliverable: /app/calc.json\n\n"
+        "Moment of a 10 kN force on a 2 m lever.\n"
+    )
     task, bridge, clock = _task(tmp_path, instruction)
     same_wrong = {
         "name": "moment",
@@ -342,7 +347,7 @@ class _DropSecondMarkdown(LocalBridge):
 def test_stops_before_the_clock_runs_out(tmp_path: Path) -> None:
     task, bridge, clock = _task(
         tmp_path,
-        "Deliverable: /app/calc.md\n\nReport the moment.\n",
+        "[cross-check]\nDeliverable: /app/calc.md\n\nReport the moment.\n",
         budget_sec=10,
     )
 

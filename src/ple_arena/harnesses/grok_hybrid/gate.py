@@ -18,11 +18,18 @@ from ple_arena.harnesses.grok_hybrid.ple_diag.stability import (
     parse_stability_limits,
 )
 from ple_arena.harnesses.grok_hybrid.ple_diag.units import check_units_data
-from ple_arena.harnesses.grok_hybrid.runtime import out_of_time, report_usage, write_chunked
+from ple_arena.harnesses.grok_hybrid.runtime import (
+    DIAGNOSTIC_STOP_MARGIN_SEC,
+    PROTOCOL_READ_LIMIT,
+    out_of_time,
+    report_usage,
+    task_shell,
+    write_chunked,
+)
 from ple_arena.harnesses.grok_hybrid.verify import Kind, Verification, verify_bytes
 from ple_arena.interface import Bridge, Clock, ModelClient, ModelReply, Outcome, TaskMessage, ToolCall
 
-_STOP_MARGIN_SEC = 90.0
+_STOP_MARGIN_SEC = DIAGNOSTIC_STOP_MARGIN_SEC
 _MAX_TURNS = 24
 _READ_CAP = 12_000
 _AUTO_RENDER_SUFFIXES: frozenset[str] = frozenset({".json", ".docx", ".xlsx"})
@@ -45,6 +52,7 @@ A units file is JSON. Each item has a quantity and a dimension, or an op of add,
 A stability file is JSON with a residuals list. Optional dt, dx, and speed test abs(speed) * dt / dx against CFL.
 check_deliverable checks .md, .txt, .csv, .json, .docx, and .xlsx and rejects draft placeholders.
 It also opens .pdf, .xlsx, and .ifc in the harness.
+exec puts .wheels/site on PYTHONPATH so a staged solver imports from the task, not from the harness.
 """
 
 
@@ -126,6 +134,11 @@ _TOOLS: list[dict[str, Any]] = [
 ]
 
 
+async def write_initial_drafts(bridge: Bridge, task: TaskMessage) -> None:
+    plan = parse_plan(task.instruction)
+    await _draft(bridge, task, plan.checks)
+
+
 async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
     try:
         await _install(bridge, task)
@@ -195,7 +208,7 @@ async def _apply_reply(bridge: Bridge, task: TaskMessage, checks: tuple[CheckSpe
         draft = draft_bytes(suffix)
         if existing and existing != draft:
             continue
-        data = render_deliverable(spec.path, content, task.instruction)
+        data = render_deliverable(spec.path, content)
         if data is None:
             continue
         await _must_write(bridge, spec.path, data, task.limits.max_write_bytes)
@@ -354,15 +367,27 @@ async def _evaluate_check(bridge: Bridge, spec: CheckSpec, trusted: TrustedLimit
 
 def _deliverable_report(path: str, raw: bytes) -> Report:
     suffix = Path(path).suffix.lower()
+    if len(raw) >= PROTOCOL_READ_LIMIT and _capped_magic(suffix, raw):
+        return Report.from_findings((Finding("open", True, "read_file capped the file"),))
+    if suffix == ".xlsx":
+        draft = draft_bytes(suffix)
+        if draft is not None and raw == draft:
+            return check_deliverable_bytes(suffix, raw)
+        return _from_verification(verify_bytes("xlsx", raw))
     if suffix in {".pdf", ".ifc"}:
         kind: Kind = "pdf" if suffix == ".pdf" else "ifc"
         return _from_verification(verify_bytes(kind, raw))
-    report = check_deliverable_bytes(suffix, raw)
-    if suffix == ".xlsx" and report.ok:
-        extra = verify_bytes("xlsx", raw)
-        if not extra.ok:
-            return Report.from_findings((*report.findings, Finding("xlsx", False, extra.detail)))
-    return report
+    return check_deliverable_bytes(suffix, raw)
+
+
+def _capped_magic(suffix: str, raw: bytes) -> bool:
+    if suffix in {".xlsx", ".docx"}:
+        return raw.startswith(b"PK\x03\x04")
+    if suffix == ".pdf":
+        return raw.startswith(b"%PDF")
+    if suffix == ".ifc":
+        return raw.startswith(b"ISO-10303-21")
+    return False
 
 
 def _from_verification(result: Verification) -> Report:
@@ -537,7 +562,7 @@ async def _exec_tool(bridge: Bridge, task: TaskMessage, call: ToolCall) -> str:
     command = _object_args(call).get("command")
     if not isinstance(command, str) or not command.strip():
         return "exec needs a command"
-    result = await bridge.exec(command, timeout_sec=task.limits.exec_timeout_sec)
+    result = await bridge.exec(task_shell(command), timeout_sec=task.limits.exec_timeout_sec)
     body = result.output
     if len(body) > _READ_CAP:
         body = body[:_READ_CAP] + "\ntruncated"

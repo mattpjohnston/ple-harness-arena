@@ -1,113 +1,69 @@
-"""Download pure-Python and manylinux wheels for Python 3.11 and 3.12.
+"""Download the pinned solver wheels during the /opt/harness image build.
 
-Run from the repo root:
+Run from the repo root, with network, on x86_64:
 
     python3 -m ple_arena.harnesses.grok_hybrid.build_toolbelt
 
-The test suite does not call this. It only unpacks the wheels this step leaves
-under `toolbelt/`.
+The test suite does not call this and does not need the downloaded files.
+`pins.json` is the list of versions, SHA-256 digests, and Python tags.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
-import shutil
-import subprocess
+import platform
 import sys
-import tempfile
+import urllib.request
 from pathlib import Path
 
-from ple_arena.harnesses.grok_hybrid.toolbelt import SOLVER_PACKAGES, missing_solver_wheels, wheel_root
-
-_PLATFORM = "manylinux2014_x86_64"
-_TAGS = ("cp311", "cp312")
+from ple_arena.harnesses.grok_hybrid.toolbelt import load_pins, wheel_root
 
 
 def main() -> int:
-    root = wheel_root()
-    with tempfile.TemporaryDirectory(prefix="grok-hybrid-wheels-") as tmp:
-        staging = Path(tmp)
-        for tag in _TAGS:
-            _download(staging / tag, tag)
-        _publish(staging, root)
-    manifest = _manifest(root)
-    (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    missing = missing_solver_wheels()
-    if missing:
-        sys.stderr.write("missing wheels: " + ", ".join(missing) + "\n")
+    pins = load_pins()
+    expected = pins.get("platform_machine")
+    machine = platform.machine()
+    if machine != expected:
+        sys.stderr.write(f"refusing to build wheels on {machine}, pins require {expected}\n")
         return 1
-    sys.stdout.write(f"wrote {_wheel_count(manifest)} wheels under {root}\n")
+    wheels = pins.get("wheels")
+    if not isinstance(wheels, list):
+        sys.stderr.write("pins.json has no wheels list\n")
+        return 1
+    root = wheel_root()
+    root.mkdir(parents=True, exist_ok=True)
+    for item in wheels:
+        if not isinstance(item, dict):
+            sys.stderr.write("pin entry is not an object\n")
+            return 1
+        if _download(root, item) != 0:
+            return 1
+    sys.stdout.write(f"wrote {len(wheels)} wheels under {root}\n")
     return 0
 
 
-def _download(dest: Path, tag: str) -> None:
-    dest.mkdir(parents=True)
-    version = tag.removeprefix("cp")
-    command = [
-        sys.executable,
-        "-m",
-        "pip",
-        "download",
-        "--dest",
-        str(dest),
-        "--python-version",
-        version,
-        "--only-binary=:all:",
-        "--platform",
-        _PLATFORM,
-        "--implementation",
-        "cp",
-        "--abi",
-        tag,
-        "--abi",
-        "none",
-        *SOLVER_PACKAGES,
-    ]
-    subprocess.run(command, check=True)
-
-
-def _publish(staging: Path, root: Path) -> None:
-    if root.exists():
-        shutil.rmtree(root)
-    (root / "py3").mkdir(parents=True)
-    for tag in _TAGS:
-        (root / tag).mkdir()
-    seen_py3: set[str] = set()
-    for tag in _TAGS:
-        for path in sorted((staging / tag).glob("*.whl")):
-            bucket = _bucket(path.name, tag)
-            if bucket == "py3":
-                if path.name in seen_py3:
-                    continue
-                seen_py3.add(path.name)
-            shutil.copy2(path, root / bucket / path.name)
-
-
-def _bucket(name: str, requested: str) -> str:
-    if "py3-none-any" in name or "abi3" in name or "py3-none-manylinux" in name:
-        return "py3"
-    if requested in name:
-        return requested
-    return "py3"
-
-
-def _manifest(root: Path) -> dict[str, object]:
-    wheels: dict[str, list[str]] = {}
-    for folder in ("py3", *_TAGS):
-        directory = root / folder
-        wheels[folder] = sorted(path.name for path in directory.glob("*.whl"))
-    return {"packages": list(SOLVER_PACKAGES), "wheels": wheels}
-
-
-def _wheel_count(manifest: dict[str, object]) -> int:
-    wheels = manifest.get("wheels")
-    if not isinstance(wheels, dict):
-        return 0
-    total = 0
-    for names in wheels.values():
-        if isinstance(names, list):
-            total += len(names)
-    return total
+def _download(root: Path, item: dict[str, object]) -> int:
+    filename = item.get("filename")
+    url = item.get("url")
+    digest = item.get("sha256")
+    if not isinstance(filename, str) or not isinstance(url, str) or not isinstance(digest, str):
+        sys.stderr.write("pin entry needs filename, url, and sha256\n")
+        return 1
+    try:
+        with urllib.request.urlopen(url, timeout=120) as response:
+            data = response.read()
+    except OSError as exc:
+        sys.stderr.write(f"download failed for {filename}: {exc}\n")
+        return 1
+    got = hashlib.sha256(data).hexdigest()
+    if got != digest:
+        sys.stderr.write(f"sha256 mismatch for {filename}\n")
+        return 1
+    (root / filename).write_bytes(data)
+    text = json.dumps({"filename": filename, "sha256": got})
+    sys.stdout.write(text + "\n")
+    return 0
 
 
 if __name__ == "__main__":

@@ -138,19 +138,21 @@ class _Parser:
 
     def parse(self) -> Dimension:
         self._skip()
+        if self._text[self._i :] == "%":
+            return Dimension()
         if self._peek() == "/":
             self._i += 1
-            dimension = Dimension().div(self._expr())
+            dimension = Dimension().div(self._factor())
         else:
-            dimension = self._expr()
+            dimension = self._factor()
+        dimension = self._operators(dimension)
         self._skip()
         if self._i != len(self._text):
             msg = f"cannot parse unit expression {self._text!r}"
             raise ValueError(msg)
         return dimension
 
-    def _expr(self) -> Dimension:
-        dimension = self._factor()
+    def _operators(self, dimension: Dimension) -> Dimension:
         while True:
             operator = self._peek()
             if operator == "*":
@@ -178,25 +180,35 @@ class _Parser:
         return dimension
 
     def _primary(self) -> Dimension:
+        if self._peek() == "%":
+            self._i += 1
+            return Dimension()
         if self._peek() == "(":
             self._i += 1
-            dimension = self._expr()
+            dimension = self._factor()
+            dimension = self._operators(dimension)
             if self._peek() != ")":
                 msg = f"missing closing parenthesis in {self._text!r}"
                 raise ValueError(msg)
             self._i += 1
             return dimension
-        return parse_unit(self._ident())
+        if self._peek().isdigit():
+            self._integer()
+            if self._peek() == "/":
+                self._i += 1
+                return Dimension().div(self._factor())
+            return Dimension()
+        return self._one_unit()
 
-    def _ident(self) -> str:
+    def _one_unit(self) -> Dimension:
         self._skip()
-        start = self._i
-        while self._i < len(self._text) and self._text[self._i].isalpha():
-            self._i += 1
-        if start == self._i:
+        matched = _match_span(self._text[self._i :])
+        if matched is None:
             msg = f"expected a unit in {self._text!r}"
             raise ValueError(msg)
-        return self._text[start : self._i]
+        length, dimension = matched
+        self._i += length
+        return dimension
 
     def _integer(self) -> int:
         self._skip()
@@ -232,6 +244,8 @@ def parse_quantity(text: str) -> Dimension:
     if not raw:
         msg = "empty quantity"
         raise ValueError(msg)
+    if raw == "%":
+        return Dimension()
     if raw.endswith("%"):
         body = raw[:-1].strip()
         number, unit = _split_number(body) if body else (None, "")

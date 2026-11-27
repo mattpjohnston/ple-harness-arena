@@ -20,8 +20,9 @@ from ple_arena.harnesses.grok_hybrid.cross_units import (
     normalise_units,
     same_dimension,
 )
+from ple_arena.harnesses.grok_hybrid.plan import has_diagnostics
 from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import text_document
-from ple_arena.harnesses.grok_hybrid.runtime import out_of_time, report_usage, write_chunked
+from ple_arena.harnesses.grok_hybrid.runtime import out_of_time, report_usage, task_shell, write_chunked
 from ple_arena.interface import Bridge, Clock, ModelClient, Outcome, TaskMessage
 
 STOP_MARGIN_SEC = 30.0
@@ -32,7 +33,12 @@ _EXEC_CAP_SEC = 30
 _SCRIPT_BYTES = 100_000
 
 _DELIVERABLE_LINE = re.compile(r"(?i)^\s*(?:deliverables?|write|output|save)\s*[:=]\s*(.+?)\s*$")
-_PATH = re.compile(r"(?<![\w./-])((?:/[\w.-]+)+|(?:[\w.-]+/)*[\w.-]+\.(?:md|txt|csv|json|yaml|yml))\b")
+_PATH_SUFFIX = r"md|txt|csv|json|yaml|yml|docx|xlsx|pdf|ifc"
+_PATH = re.compile(
+    rf"(?<![\w./-])((?:/[\w.-]+)+|(?:[\w.-]+/)*[\w.-]+\.(?:{_PATH_SUFFIX}))\b",
+)
+_OPT_IN = re.compile(r"(?im)^\s*\[cross-check\]\s*$")
+_RENDER_SUFFIXES = {".md", ".txt", ".csv", ".json", ".yaml", ".yml", ".docx", ".xlsx"}
 _QUANTITY_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,40}\Z")
 _PRINTED_NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\Z")
 
@@ -116,18 +122,32 @@ async def run_cross_check(
     tol_rel, tol_abs = _validate_tolerances(tolerance_rel, tolerance_abs)
     paths = deliverable_paths(task.instruction, task.workdir)
     limit = task.limits.max_write_bytes
-    if not await _write(bridge, paths, {path: _render_bytes(path, []) for path in paths}, limit):
+    drafts = _rendered(paths, [])
+    if drafts is None:
+        return Outcome(
+            final_message="Cross-check cannot build one of the requested deliverables.",
+            error="unsupported deliverable",
+        )
+    if not await _write(bridge, paths, drafts, limit):
         return Outcome(final_message="Could not write a deliverable.", error="write failed")
     verdicts: list[Verdict] = []
     stopped = out_of_time(clock, STOP_MARGIN_SEC)
     if not stopped:
         verdicts, stopped = await _rounds(task, bridge, model, clock, tolerance_rel=tol_rel, tolerance_abs=tol_abs)
-    if not await _write(bridge, paths, {path: _render_bytes(path, verdicts) for path in paths}, limit):
+    updated = _rendered(paths, verdicts)
+    if updated is None or not await _write(bridge, paths, updated, limit):
         return Outcome(
             final_message="Could not update a deliverable after the cross-check.",
             error="write failed",
         )
     return Outcome(final_message=_final_message(paths, verdicts, stopped=stopped))
+
+
+def cross_check_applies(instruction: str) -> bool:
+    if _OPT_IN.search(instruction) is None or has_diagnostics(instruction):
+        return False
+    paths = deliverable_paths(instruction, "/app")
+    return all(Path(path).suffix.lower() in _RENDER_SUFFIXES for path in paths)
 
 
 def deliverable_paths(instruction: str, workdir: str) -> list[str]:
@@ -362,7 +382,7 @@ async def _run_script(proposal: Proposal, bridge: Bridge, clock: Clock, task: Ta
         raise ValueError(msg)
     quoted = shlex.quote(path)
     try:
-        result = await bridge.exec(f"python3 {quoted}", timeout_sec=timeout)
+        result = await bridge.exec(task_shell(f"python3 {quoted}"), timeout_sec=timeout)
     finally:
         await bridge.exec(f"rm -f -- {quoted}", timeout_sec=timeout)
     if result.timed_out:
@@ -486,8 +506,20 @@ def _json_object(text: str) -> dict[str, Any]:
     return payload
 
 
-def _render_bytes(path: str, verdicts: list[Verdict]) -> bytes:
+def _rendered(paths: list[str], verdicts: list[Verdict]) -> dict[str, bytes] | None:
+    ready: dict[str, bytes] = {}
+    for path in paths:
+        data = _render_bytes(path, verdicts)
+        if data is None:
+            return None
+        ready[path] = data
+    return ready
+
+
+def _render_bytes(path: str, verdicts: list[Verdict]) -> bytes | None:
     suffix = Path(path).suffix.lower()
+    if suffix not in _RENDER_SUFFIXES:
+        return None
     if suffix == ".json":
         draft = json.dumps({"status": "draft", "quantities": []}, indent=2) + "\n"
         text = _render_json(verdicts) if verdicts else draft

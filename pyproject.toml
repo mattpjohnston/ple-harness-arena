@@ -12,6 +12,7 @@ dev = ["pytest>=8", "ruff>=0.8", "ty>=0.0.1a1"]
 grok_hybrid = [
     "ifcopenshell>=0.8",
     "openpyxl>=3.1",
+    "pulp==3.3.2",
     "pypdf>=5",
     "sympy>=1.13",
 ]
