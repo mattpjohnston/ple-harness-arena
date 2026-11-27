@@ -13,7 +13,7 @@ from openpyxl import Workbook
 
 from ple_arena.harnesses.grok_hybrid import HARNESS
 from ple_arena.harnesses.grok_hybrid import toolbelt as toolbelt_module
-from ple_arena.harnesses.grok_hybrid.cross_check import deliverable_paths
+from ple_arena.harnesses.grok_hybrid.cross_check import deliverable_paths, run_cross_check
 from ple_arena.harnesses.grok_hybrid.gate import _deliverable_report
 from ple_arena.harnesses.grok_hybrid.office import render_deliverable
 from ple_arena.harnesses.grok_hybrid.ple_diag.units import check_units_data
@@ -50,6 +50,20 @@ def test_xlsx_and_unnamed_solver_or_geometry_cues_stage_wheels() -> None:
 def test_relative_office_paths_stay_the_requested_files() -> None:
     assert deliverable_paths("Deliverable: calc.docx\n", "/app") == ["calc.docx"]
     assert deliverable_paths("Deliverable: out/calc.xlsx\n", "/app") == ["out/calc.xlsx"]
+
+
+def test_pdf_and_ifc_are_not_replaced_with_markdown(tmp_path: Path) -> None:
+    planted = b"%PDF-1.4 planted\n"
+    (tmp_path / "report.pdf").write_bytes(planted)
+    (tmp_path / "model.ifc").write_bytes(b"ISO-10303-21 planted\n")
+    task = TaskMessage(
+        instruction="[cross-check]\nDeliverable: /app/report.pdf\nDeliverable: /app/model.ifc\n",
+        workdir="/app",
+    )
+    outcome = asyncio.run(run_cross_check(task, LocalBridge(tmp_path, task), ScriptedModel([]), FakeClock()))
+    assert outcome.error == "unsupported deliverable"
+    assert (tmp_path / "report.pdf").read_bytes() == planted
+    assert (tmp_path / "model.ifc").read_bytes() == b"ISO-10303-21 planted\n"
 
 
 def test_prompt_text_is_not_solved_into_an_office_file() -> None:
