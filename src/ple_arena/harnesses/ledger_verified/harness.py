@@ -509,6 +509,20 @@ def _bridge_root(bridge: Bridge) -> Path | None:
         nested = _named_root(value)
         if nested is not None:
             return nested
+    return _string_storage(bridge)
+
+
+def _string_storage(bridge: Bridge) -> Path | None:
+    values: list[object] = [bridge]
+    values.extend(_attr_values(bridge))
+    for value in values:
+        for name in ("storage", "store", "root", "scratch", "directory", "folder", "base"):
+            raw = getattr(value, name, None)
+            if not isinstance(raw, str) or not raw.startswith("/"):
+                continue
+            candidate = Path(raw)
+            if candidate.is_dir():
+                return candidate
     return None
 
 

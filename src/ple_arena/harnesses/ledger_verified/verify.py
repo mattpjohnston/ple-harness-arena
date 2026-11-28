@@ -9,7 +9,7 @@ import re
 import threading
 import zipfile
 import zlib
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -33,10 +33,12 @@ _PROSE_PATH = re.compile(r"(/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+\.(?:md|txt|pdf
 _INPUT_DIR = re.compile(r"/(?:in|input|inputs|data|brief)(?:/|$)")
 _OUTPUT_DIR = re.compile(r"/(?:out|output|deliverables)(?:/|$)")
 _INPUT_CUE = re.compile(
-    r"(?i)\b(?:based\s+on|reading|read|input|source|given|attached|provided|consult|inspect|using|use|see|review|open|load|check|from)\b"
+    r"(?i)\b(?:based\s+on|is\s+the\s+input|reading|read|input|source|given|attached|provided|"
+    r"consult|inspect|using|use|see|review|open|load|check|from|contains|has|holds|lists|defines)\b"
 )
-_OUTPUT_CUE = re.compile(r"(?i)\b(?:write|deliver|save|produce|output|create|put)\b")
-_TAG_TOKEN = re.compile(r"<(/?)([A-Za-z!][\w:.-]*)[^>]*>")
+_OUTPUT_CUE = re.compile(r"(?i)\b(?:is\s+the\s+(?:deliverable|output)|write|deliver|save|produce|output|create|put)\b")
+_TAG_TOKEN = re.compile(r"<(/?)([A-Za-z!][\w:.-]*)([^>]*)>")
+_CELL_LINE = re.compile(r"(?i)^(equation:|objective:)")
 _ROW_TAGS = frozenset({"row", "tr"})
 _CELL_TAGS = frozenset({"c", "td", "th", "tc"})
 _BREAK_TAGS = frozenset({"p", "br", "div", "li"})
@@ -45,13 +47,26 @@ _SCORED_SUFFIX = frozenset(
     {
         ".md",
         ".txt",
+        ".csv",
+        ".tsv",
+        ".py",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".rst",
+        ".tex",
+        ".sql",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".log",
+        ".sh",
         ".pdf",
         ".xlsx",
         ".docx",
         ".pptx",
         ".ifc",
         ".json",
-        ".csv",
         ".html",
         ".htm",
         ".xml",
@@ -59,8 +74,6 @@ _SCORED_SUFFIX = frozenset(
         ".svg",
     }
 )
-_RECORD_LINE = re.compile(r"(?i)^(equation:|objective:|unit:|code:|residual:)")
-_CONTAINS = re.compile(r"(?i)\bcontains\b")
 _PUNCT_TAIL = re.compile(r"[\s`'\".,;:()\[\]{}]*$")
 _MAX_POW = 12
 _EVAL_SEC = 1.0
@@ -274,6 +287,7 @@ class _Mark:
     def __init__(self) -> None:
         self.lines: list[str] = []
         self.table: list[str] = []
+        self.seen: list[str] = []
         self.row: list[str] | None = None
         self.raw: list[str] = []
         self.cell: list[str] | None = None
@@ -283,11 +297,14 @@ class _Mark:
         for match in _TAG_TOKEN.finditer(text):
             self.take(text[cursor : match.start()])
             cursor = match.end()
-            self.tag(bool(match.group(1)), match.group(2).rsplit(":", 1)[-1].lower())
+            name = match.group(2).rsplit(":", 1)[-1].lower()
+            empty = match.group(3).rstrip().endswith("/")
+            self.tag(bool(match.group(1)), name, empty)
         self.take(text[cursor:])
         if self.row is not None:
             self.finish_row()
         self.flush()
+        self.lines.extend(self.seen)
         return "\n".join(self.lines)
 
     def flush(self) -> None:
@@ -312,16 +329,26 @@ class _Mark:
             self.row.append("".join(self.cell))
             self.cell = None
         if self.row:
-            _emit_cells(self.row, self.table, self.lines, self.flush)
+            csv_line = _plain_row(self.row)
+            if csv_line is not None:
+                self.table.append(csv_line)
+            for item in self.row:
+                self.seen.extend(line.strip() for line in item.splitlines() if line.strip())
         else:
             self.loose("".join(self.raw))
         self.row = None
         self.raw = []
 
-    def tag(self, closing: bool, name: str) -> None:
+    def tag(self, closing: bool, name: str, empty: bool) -> None:
         if name in _BREAK_TAGS:
             self.take("\n")
-        if name in _ROW_TAGS and not closing:
+        if empty and name in _CELL_TAGS and self.row is not None:
+            if self.cell is not None:
+                self.row.append("".join(self.cell))
+                self.cell = None
+            self.row.append("")
+            return
+        if name in _ROW_TAGS and not closing and not empty:
             if self.row is not None:
                 self.finish_row()
             self.row = []
@@ -341,15 +368,16 @@ def _markup_text(text: str) -> str:
     return _Mark().render(text)
 
 
-def _emit_cells(cells: list[str], table: list[str], lines: list[str], flush_table: Callable[[], None]) -> None:
-    parsed = [[line.strip() for line in item.splitlines() if line.strip()] for item in cells]
-    plain = [item[0] for item in parsed if len(item) == 1 and not item[0].lower().startswith("equation:")]
-    if len(plain) == len(parsed) and len(plain) >= 2:
-        table.append(",".join(plain))
-        return
-    flush_table()
-    for item in parsed:
-        lines.extend(item)
+def _plain_row(cells: list[str]) -> str | None:
+    flat: list[str] = []
+    for item in cells:
+        bits = [line.strip() for line in item.splitlines() if line.strip()]
+        if len(bits) > 1 or (bits and _CELL_LINE.match(bits[0])):
+            return None
+        flat.append(bits[0] if bits else "")
+    if len(flat) < 2:
+        return None
+    return ",".join(flat)
 
 
 def _pdf_visible(text: str) -> str:
@@ -460,22 +488,7 @@ def _hex_string(body: str, start: int) -> tuple[str | None, int]:
 
 
 def _assemble_show(parts: list[str]) -> str:
-    lines: list[str] = []
-    buf: list[str] = []
-
-    def flush() -> None:
-        if buf:
-            lines.append("".join(buf))
-            buf.clear()
-
-    for part in parts:
-        if _RECORD_LINE.match(part.strip()):
-            flush()
-            lines.append(part.strip())
-        else:
-            buf.append(part)
-    flush()
-    return "\n".join(lines)
+    return "".join(parts)
 
 
 def _string_ending_at(text: str, close: int) -> str | None:
@@ -541,26 +554,58 @@ def _input_path(instruction: str, raw: str) -> bool:
         return False
     if _INPUT_DIR.search(normalized):
         return True
-    if Path(normalized).suffix.lower() not in _SCORED_SUFFIX:
-        return True
     index = instruction.find(raw)
     if index < 0:
         return False
-    return _governing_role(instruction, index, len(raw)) == "input"
+    if _governing_role(instruction, index, len(raw)) == "input":
+        return True
+    return Path(normalized).suffix.lower() not in _SCORED_SUFFIX
 
 
 def _governing_role(instruction: str, index: int, length: int) -> str | None:
-    before = _closest_role(instruction[:index], side="before")
+    start, end = _clause_span(instruction, index)
+    before = _closest_role(instruction[start:index], side="before")
     if before is not None:
         return before
     nxt = _next_path(instruction, index, length)
-    gap = instruction[index + length : nxt if nxt is not None else index + length + 80]
-    framed = _framing_gap(gap)
-    if framed is not None:
-        return framed
-    if nxt is None:
+    stop = end if nxt is None or nxt > end else nxt
+    gap = instruction[index + length : stop]
+    if nxt is None or nxt > end:
         return _closest_role(gap, side="after")
     return _closest_role(_drop_introducer(gap), side="after")
+
+
+def _clause_span(instruction: str, index: int) -> tuple[int, int]:
+    spans = _path_spans(instruction)
+
+    def inside(pos: int) -> bool:
+        return any(start <= pos < end for start, end in spans)
+
+    start = 0
+    for pos, char in enumerate(instruction):
+        if pos >= index:
+            break
+        if not inside(pos) and _clause_break(instruction, pos, char):
+            start = pos + 1
+    end = len(instruction)
+    for pos in range(index, len(instruction)):
+        char = instruction[pos]
+        if not inside(pos) and _clause_break(instruction, pos, char):
+            end = pos
+            break
+    return start, end
+
+
+def _clause_break(instruction: str, pos: int, char: str) -> bool:
+    if char in ";\n":
+        return True
+    if char != ".":
+        return False
+    nxt = instruction[pos + 1] if pos + 1 < len(instruction) else ""
+    prev = instruction[pos - 1] if pos else ""
+    if prev.isdigit() and nxt.isdigit():
+        return False
+    return nxt == "" or nxt.isspace()
 
 
 def _next_path(instruction: str, index: int, length: int) -> int | None:
@@ -575,14 +620,6 @@ def _path_spans(instruction: str) -> list[tuple[int, int]]:
     spans.extend((match.start(), match.end()) for match in _PROSE_PATH.finditer(instruction))
     spans.sort()
     return spans
-
-
-def _framing_gap(gap: str) -> str | None:
-    matches = [*_INPUT_CUE.finditer(gap), *_OUTPUT_CUE.finditer(gap)]
-    head = gap if not matches else gap[: max(matches, key=lambda item: item.end()).start()]
-    if _CONTAINS.search(head):
-        return "input"
-    return None
 
 
 def _drop_introducer(text: str) -> str:

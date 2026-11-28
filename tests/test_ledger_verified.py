@@ -1229,7 +1229,7 @@ def test_a_cell_keeps_its_own_equation(tmp_path: Path) -> None:
 
 def test_a_bracket_inside_a_string_does_not_hide_the_equation(tmp_path: Path) -> None:
     bad = zlib.compress(b"[(equation: 1 - 2) (see [1])] TJ\n(objective: 0.40) Tj\n")
-    good = zlib.compress(b"[(equation: 100/400 - 1/4) (see [1])] TJ\n(objective: 0.40) Tj\n")
+    good = zlib.compress(b"[(equation: 100/400) -20 ( - 1/4)] TJ\n(see [1]) Tj\n(objective: 0.40) Tj\n")
     pdf = _binary_reply("/app/out/n.pdf", base64.b64encode(_direct_pdf(bad)).decode("ascii"))
     hidden, _bridge, model = _run(tmp_path, "deliverable: /app/out/n.pdf\n", [pdf] * MODEL_TURN_CAP + [_spare()])
     assert hidden.error == "gate failed; refused done"
@@ -1302,50 +1302,35 @@ def test_a_tiff_input_does_not_block_the_memo(tmp_path: Path) -> None:
     assert "/app/site.tiff" not in outcome.final_message
 
 
-def _clear_dir(path: Path) -> None:
-    if path.is_symlink() or path.is_file():
-        path.unlink()
-        return
-    if not path.exists():
-        return
-    for child in path.iterdir():
-        child.unlink()
-    path.rmdir()
-
-
 def test_a_pure_bridge_and_a_custom_workdir_do_not_follow_symlinks(tmp_path: Path) -> None:
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     (wheels / "proof.whl").write_bytes(b"WHEEL-BYTES")
-    host = Path("/tmp/.wheels")
-    saved = tmp_path / "saved-wheels"
-    moved = host.exists() or host.is_symlink()
-    if moved:
-        host.rename(saved)
-    try:
-        for name, parent in (("parent", True), ("leaf", False)):
-            victim = tmp_path / name
-            victim.mkdir()
-            secret = victim / "proof.whl"
-            secret.write_bytes(b"keep-me")
-            _clear_dir(host)
-            if parent:
-                host.symlink_to(victim, target_is_directory=True)
-            else:
-                host.mkdir()
-                (host / "proof.whl").symlink_to(secret)
-            task = TaskMessage(instruction="deliverable: /app/out/design.md\n")
-            outcome = asyncio.run(
-                LedgerVerifiedHarness(wheel_source=wheels).run(
-                    task, _PureBridge(), ScriptedModel([_reply("objective: 0.40\n", finish=True)]), FakeClock()
-                )
+    for name, parent in (("parent", True), ("leaf", False)):
+        store = tmp_path / name
+        store.mkdir()
+        victim = tmp_path / f"{name}-victim"
+        victim.mkdir()
+        secret = victim / "proof.whl"
+        secret.write_bytes(b"keep-me")
+        link_dir = store / "tmp"
+        link_dir.mkdir()
+        if parent:
+            (link_dir / ".wheels").symlink_to(victim, target_is_directory=True)
+        else:
+            (link_dir / ".wheels").mkdir()
+            (link_dir / ".wheels" / "proof.whl").symlink_to(secret)
+        task = TaskMessage(instruction="deliverable: /app/out/design.md\n")
+        outcome = asyncio.run(
+            LedgerVerifiedHarness(wheel_source=wheels).run(
+                task,
+                _StorageBridge(store),
+                ScriptedModel([_reply("objective: 0.40\n", finish=True)]),
+                FakeClock(),
             )
-            assert outcome.error is None
-            assert secret.read_bytes() == b"keep-me"
-    finally:
-        _clear_dir(host)
-        if moved:
-            saved.rename(host)
+        )
+        assert outcome.error is None
+        assert secret.read_bytes() == b"keep-me"
     shifted = tmp_path / "shifted"
     victim = shifted / "victim"
     victim.mkdir(parents=True)
@@ -1365,26 +1350,197 @@ def test_a_pure_bridge_and_a_custom_workdir_do_not_follow_symlinks(tmp_path: Pat
     assert secret.read_bytes() == b"keep-me"
 
 
-class _PureBridge:
-    def __init__(self) -> None:
+def test_a_tj_array_is_one_string(tmp_path: Path) -> None:
+    bad = (
+        b"[(equation: 1 - 1) -20 ( - 2)] TJ\n(objective: 0.40) Tj\n",
+        b"[(equation: 100/400 - 1/4) -20 ( - 5)] TJ\n(objective: 0.40) Tj\n",
+    )
+    good = (
+        b"[(equation: 100/400) -20 ( - 1/4)] TJ\n(objective: 0.40) Tj\n",
+        b"[(equation: 1 - 2) -20 ( + 1)] TJ\n(objective: 0.40) Tj\n",
+        b"[(equ) -20 (ation: 1 - 2 + 1)] TJ\n(objective: 0.40) Tj\n",
+    )
+    for index, payload in enumerate(bad):
+        work = tmp_path / f"bad-{index}"
+        work.mkdir()
+        blob = zlib.compress(payload)
+        pdf = _binary_reply("/app/out/n.pdf", base64.b64encode(_direct_pdf(blob)).decode("ascii"))
+        outcome, _bridge, model = _run(work, "deliverable: /app/out/n.pdf\n", [pdf] * MODEL_TURN_CAP + [_spare()])
+        assert outcome.error == "gate failed; refused done"
+        assert "equation residual failed" in model.calls[1][1]["content"]
+    for index, payload in enumerate(good):
+        work = tmp_path / f"good-{index}"
+        work.mkdir()
+        blob = zlib.compress(payload)
+        pdf = _binary_reply("/app/out/n.pdf", base64.b64encode(_direct_pdf(blob)).decode("ascii"))
+        outcome, _bridge, model = _run(work, "deliverable: /app/out/n.pdf\n", [pdf, _spare()])
+        assert len(model.calls) == 1
+        assert outcome.error is None
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "Write /app/out/design.md. `/app/spec.md` is the input.\n",
+        "Write /app/out/design.md; `/app/spec.md` holds the loads.\n",
+        "Write /app/out/design.md\n`/app/spec.md` lists the requirements.\n",
+    ],
+)
+def test_a_verb_does_not_cross_a_sentence(tmp_path: Path, instruction: str) -> None:
+    full = f"{instruction}unit: stress MPa\nresidual: required\ncode: phiMn 0 1\n"
+    spec = ToolCall("s", "write_file", json.dumps({"path": "/app/spec.md", "content": proof(objective="0.85")}))
+    replies = [
+        _reply(proof(objective="0.40"), finish=False, extra=(spec,)),
+        _reply(proof(objective="0.90"), finish=True),
+        _spare(),
+    ]
+    outcome, _bridge, _model = _run(tmp_path, full, replies)
+    assert outcome.error is None
+    assert "Best objective: 0.9" in outcome.final_message
+    assert "/app/spec.md" not in outcome.final_message
+    assert "0.90" in (tmp_path / "out" / "design.md").read_text()
+
+
+def test_a_deliverable_in_its_own_sentence_is_kept(tmp_path: Path) -> None:
+    instruction = "Read /app/spec.md. /app/report.md is the deliverable.\n"
+    outcome, _bridge, model = _run(tmp_path, instruction, [_reply("objective: 0.40\n", "/app/report.md", finish=True)])
+    assert len(model.calls) == 1
+    assert outcome.error is None
+    assert "/app/report.md" in outcome.final_message
+    assert "draft.md" not in outcome.final_message
+    assert "/app/spec.md" not in outcome.final_message
+
+
+@pytest.mark.parametrize("verb", ["has", "holds", "lists", "defines", "contains", "is the input"])
+def test_an_input_declaration_cannot_own_the_seal(tmp_path: Path, verb: str) -> None:
+    instruction = (
+        f"`/app/spec.md` {verb} the requirements and write the memo at /app/out/design.md\n"
+        "unit: stress MPa\nresidual: required\ncode: phiMn 0 1\n"
+    )
+    spec = ToolCall("s", "write_file", json.dumps({"path": "/app/spec.md", "content": proof(objective="0.85")}))
+    replies = [
+        _reply(proof(objective="0.40"), finish=False, extra=(spec,)),
+        _reply(proof(objective="0.90"), finish=True),
+        _spare(),
+    ]
+    outcome, _bridge, _model = _run(tmp_path, instruction, replies)
+    assert outcome.error is None
+    assert "Best objective: 0.9" in outcome.final_message
+    assert "/app/spec.md" not in outcome.final_message
+    assert "0.90" in (tmp_path / "out" / "design.md").read_text()
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/app/solver.py", "objective: 0.40\n"),
+        ("/app/params.yaml", "objective: 0.40\n"),
+        ("/app/params.yml", "objective: 0.40\n"),
+        ("/app/results.tsv", "objective: 0.40\n"),
+        ("/app/tune.toml", "objective: 0.40\n"),
+    ],
+)
+def test_a_text_deliverable_is_scored(tmp_path: Path, path: str, body: str) -> None:
+    outcome, _bridge, model = _run(tmp_path, f"Write `{path}`.\n", [_reply(body, path, finish=True)])
+    assert len(model.calls) == 1
+    assert outcome.error is None
+    assert path in outcome.final_message
+    assert "draft.md" not in outcome.final_message
+
+
+def test_coordinated_text_suffixes_and_a_binary_are_not_one_list(tmp_path: Path) -> None:
+    instruction = "Write `/app/report.md` and `/app/results.tsv`.\n"
+    table = ToolCall("t", "write_file", json.dumps({"path": "/app/results.tsv", "content": "objective: 0.40\n"}))
+    outcome, _bridge, _model = _run(
+        tmp_path, instruction, [_reply("objective: 0.40\n", "/app/report.md", finish=True, extra=(table,))]
+    )
+    assert outcome.error is None
+    assert "/app/report.md" in outcome.final_message
+    assert "/app/results.tsv" in outcome.final_message
+    binary = "`/app/site.tiff` contains the photo. Write `/app/solver.py`.\n"
+    work = tmp_path / "bin"
+    work.mkdir()
+    blob = base64.b64encode(b"II*\x00" + b"\x00" * 8).decode("ascii")
+    extra = ToolCall("p", "write_file", json.dumps({"path": "/app/site.tiff", "content_base64": blob}))
+    sealed, _bridge, calls = _run(
+        work, binary, [_reply("objective: 0.40\n", "/app/solver.py", finish=True, extra=(extra,))]
+    )
+    assert len(calls.calls) == 1
+    assert sealed.error is None
+    assert "/app/solver.py" in sealed.final_message
+    assert "/app/site.tiff" not in sealed.final_message
+
+
+def test_every_cell_is_visible(tmp_path: Path) -> None:
+    legit = (
+        "<row><c>phiMn</c><c>note</c></row><row><c>0.90</c><c/></row>"
+        "stress=250 MPa\nequation: 100/400 - 1/4\nobjective: 0.40\n"
+    )
+    book = _binary_reply("/app/out/book.xlsx", base64.b64encode(_ooxml("xlsx", legit)).decode("ascii"))
+    sealed, _bridge, model = _run(
+        tmp_path,
+        "deliverable: /app/out/book.xlsx\nunit: stress MPa\nresidual: required\ncode: phiMn 0 1\n",
+        [book, _spare()],
+    )
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    hidden = (
+        "<tr><td>phiMn</td><td>note</td></tr>"
+        "<tr><td>0.40</td><td></td></tr>"
+        "<tr><td>0.40</td><td>line\n2</td></tr>"
+        "<tr><td>0.40</td><td/></tr>"
+        "<tr><td>1.5</td><td>bad</td></tr>\nobjective: 0.40\n"
+    )
+    work = tmp_path / "html"
+    work.mkdir()
+    rejected, _bridge, calls = _run(
+        work,
+        "deliverable: /app/out/n.html\ncode: phiMn 0 1\n",
+        [_reply(hidden, "/app/out/n.html", finish=True)] * MODEL_TURN_CAP + [_spare()],
+    )
+    assert rejected.error == "gate failed; refused done"
+    assert "phiMn=1.5 outside [0, 1]" in calls.calls[1][1]["content"]
+    sheet = (
+        "<row><c>memo</c><c>objective: -1</c></row>\n"
+        "<row><c>equation: 1 - 2</c><c>x</c></row>\n"
+        "<row><c>phiMn</c><c>note</c></row><row><c>0.90</c><c>ok</c></row>\n"
+    )
+    work = tmp_path / "xlsx"
+    work.mkdir()
+    blob = _binary_reply("/app/out/n.xlsx", base64.b64encode(_ooxml("xlsx", sheet)).decode("ascii"))
+    failed, _bridge, calls = _run(work, "deliverable: /app/out/n.xlsx\n", [blob] * MODEL_TURN_CAP + [_spare()])
+    detail = calls.calls[1][1]["content"]
+    assert failed.error == "gate failed; refused done"
+    assert "objective is not positive: -1" in detail or "equation residual failed: 1 - 2" in detail
+
+
+class _StorageBridge:
+    def __init__(self, storage: Path) -> None:
+        self.storage = str(storage)
         self.logs: list[str] = []
-        self.files: dict[str, bytes] = {}
+
+    def _mapped(self, path: str) -> Path:
+        if path.startswith("/app/"):
+            relative = path[len("/app/") :]
+        elif path.startswith("/"):
+            relative = path.lstrip("/")
+        else:
+            relative = path
+        return (Path(self.storage) / relative).resolve()
 
     async def exec(self, command: str, timeout_sec: int | None = None):
         del command, timeout_sec
         return ExecResult(0, "")
 
     async def read_file(self, path: str) -> bytes | None:
-        if path.startswith("/tmp/"):
-            return _host_bytes(path)
-        return self.files.get(path)
+        mapped = self._mapped(path)
+        return mapped.read_bytes() if mapped.is_file() else None
 
     async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
         del append
-        if path.startswith("/tmp/"):
-            _write_host(path, content)
-            return True
-        self.files[path] = content
+        mapped = self._mapped(path)
+        mapped.parent.mkdir(parents=True, exist_ok=True)
+        mapped.write_bytes(content)
         return True
 
     async def http(
@@ -1403,17 +1559,6 @@ class _PureBridge:
 
     async def usage(self, model: str | None, input_tokens: int, output_tokens: int, cache_read_tokens: int = 0) -> None:
         del model, input_tokens, output_tokens, cache_read_tokens
-
-
-def _host_bytes(path: str) -> bytes | None:
-    host = Path(path)
-    return host.read_bytes() if host.is_file() else None
-
-
-def _write_host(path: str, content: bytes) -> None:
-    host = Path(path)
-    host.parent.mkdir(parents=True, exist_ok=True)
-    host.write_bytes(content)
 
 
 class _FolderBridge:
