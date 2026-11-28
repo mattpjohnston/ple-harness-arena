@@ -12,7 +12,7 @@ from ple_arena.harnesses.grok_hybrid.ple_diag.cli import main as diag_cli_main
 from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import check_deliverable_bytes, draft_bytes
 from ple_arena.harnesses.grok_hybrid.ple_diag.mesh import check_mesh_data
 from ple_arena.harnesses.grok_hybrid.ple_diag.report import Report
-from ple_arena.interface import Harness, Limits, TaskMessage, ToolCall
+from ple_arena.interface import ExecResult, Harness, Limits, TaskMessage, ToolCall
 from ple_arena.testing import FakeClock, LocalBridge, ModelReply, ScriptedModel
 
 _SKEWED = {
@@ -633,6 +633,90 @@ def test_input_only_instruction_refuses_finish_without_new_deliverable(tmp_path:
     assert "Diagnostic gate refused finish." in json.dumps(model.calls[1])
     assert "Deliverables: summary.md." in outcome.final_message
     assert "input.csv" not in outcome.final_message
+    assert outcome.error is None
+
+
+def test_absolute_paths_resolve_against_a_non_app_workdir(tmp_path: Path) -> None:
+    task = TaskMessage(instruction="Write /job/memo.md.", workdir="/job")
+    memo = "Peak moment is 20 kN*m.\n"
+    replies = [
+        ModelReply(
+            content=None,
+            tool_calls=(
+                ToolCall(
+                    id="w",
+                    name="write_file",
+                    arguments=json.dumps({"path": "/job/memo.md", "content": memo}),
+                ),
+                ToolCall(id="c", name="check_deliverable", arguments=json.dumps({"path": "/job/memo.md"})),
+                ToolCall(id="f", name="finish", arguments=json.dumps({"summary": "Wrote the memo."})),
+            ),
+            input_tokens=4,
+            output_tokens=3,
+            model="scripted",
+        ),
+    ]
+    bridge = LocalBridge(tmp_path, task)
+    outcome = asyncio.run(run_diagnostics(task, bridge, ScriptedModel(replies), FakeClock()))
+
+    assert not (tmp_path / "job" / "memo.md").exists()
+    assert (tmp_path / "memo.md").read_text() == memo
+    assert "Deliverables: memo.md." in outcome.final_message
+    assert "job/memo.md" not in outcome.final_message
+    assert outcome.error is None
+
+
+class _TimeoutBridge(LocalBridge):
+    def __init__(self, workdir: Path, task: TaskMessage) -> None:
+        super().__init__(workdir, task)
+        self.timeouts: list[int | None] = []
+
+    async def exec(self, command: str, timeout_sec: int | None = None) -> ExecResult:
+        self.timeouts.append(timeout_sec)
+        return await super().exec(command, timeout_sec)
+
+
+def test_diagnostic_command_timeout_stays_within_the_remaining_budget(tmp_path: Path) -> None:
+    remaining = 91
+    task = TaskMessage(
+        instruction="Write memo.md.",
+        limits=Limits(exec_timeout_sec=600),
+    )
+    memo = "Peak moment is 20 kN*m.\n"
+    replies = [
+        ModelReply(
+            content=None,
+            tool_calls=(ToolCall(id="e", name="exec", arguments=json.dumps({"command": "echo ok"})),),
+            input_tokens=3,
+            output_tokens=2,
+            model="scripted",
+        ),
+        ModelReply(
+            content=None,
+            tool_calls=(
+                ToolCall(
+                    id="w",
+                    name="write_file",
+                    arguments=json.dumps({"path": "memo.md", "content": memo}),
+                ),
+                ToolCall(id="f", name="finish", arguments=json.dumps({"summary": "Wrote the memo."})),
+            ),
+            input_tokens=4,
+            output_tokens=3,
+            model="scripted",
+        ),
+    ]
+    bridge = _TimeoutBridge(tmp_path, task)
+    clock = FakeClock(budget_sec=remaining)
+    model = ScriptedModel(replies)
+    outcome = asyncio.run(run_diagnostics(task, bridge, model, clock))
+
+    usable = int(remaining - 90)
+    assert bridge.timeouts
+    assert all(timeout is not None and timeout <= usable for timeout in bridge.timeouts)
+    assert all(timeout < task.limits.exec_timeout_sec for timeout in bridge.timeouts)
+    assert "exit 0" in json.dumps(model.calls[1])
+    assert (tmp_path / "memo.md").read_text() == memo
     assert outcome.error is None
 
 

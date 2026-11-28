@@ -365,6 +365,21 @@ def test_stops_before_the_clock_runs_out(tmp_path: Path) -> None:
     assert outcome.error is None
 
 
+def test_read_only_input_is_left_untouched_while_the_write_target_is_produced(tmp_path: Path) -> None:
+    original = b'{"force_kN": 10, "lever_m": 2}\n'
+    (tmp_path / "loads.json").write_bytes(original)
+    task, bridge, clock = _task(tmp_path, "[cross-check]\nRead /app/loads.json and write /app/calc.md.")
+    agreed = {**_MOMENT, "units": "kN*m", "script_units": "kN*m"}
+    outcome = asyncio.run(run_cross_check(task, bridge, ScriptedModel([_reply(_body(agreed), 4, 3)]), clock))
+
+    assert (tmp_path / "loads.json").read_bytes() == original
+    delivered = (tmp_path / "calc.md").read_text()
+    assert "figure: 20 kN*m" in delivered
+    assert outcome.error is None
+    assert "calc.md" in outcome.final_message
+    assert "loads.json" not in outcome.final_message
+
+
 def _zip_xml(data: bytes, name: str) -> str:
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         return archive.read(name).decode()
