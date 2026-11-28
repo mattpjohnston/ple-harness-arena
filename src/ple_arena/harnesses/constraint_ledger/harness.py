@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -12,20 +13,29 @@ from ple_arena.harnesses.constraint_ledger.gates import GateReport, evaluate
 from ple_arena.harnesses.constraint_ledger.ledger import parse_deliverables, parse_ledger
 from ple_arena.harnesses.constraint_ledger.tools import (
     builtin_tools,
+    json_payloads,
     mcp_tools_from_body,
     prune_tools,
     stage_wheels,
 )
-from ple_arena.interface import Bridge, Clock, HttpResult, ModelClient, Outcome, TaskMessage, ToolCall
+from ple_arena.interface import Bridge, Clock, HttpResult, ModelClient, ModelReply, Outcome, TaskMessage, ToolCall
 
-_MAX_TURNS = 4
+MAX_TURNS = 32
 _STOP_REMAINING_SEC = 30.0
 _ACCEPT = "application/json, text/event-stream"
-_WHEELS = "/tmp/.wheels"
+_TOOL_TEXT = 8_000
+_BUILTIN = {"write_file", "read_file", "exec", "finish"}
 
 
 class _McpError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class _Remote:
+    url: str
+    session_id: str | None
+    version: str | None
 
 
 class ConstraintLedgerHarness:
@@ -42,19 +52,22 @@ class ConstraintLedgerHarness:
         ledger_text = ledger.text()
         await bridge.log("ledger " + ledger_text)
         required = parse_deliverables(task.instruction, task.workdir)
-        await stage_wheels(bridge, self.wheel_source)
-        catalogue = await _catalogue(task, bridge)
+        chunk = max(1, min(task.limits.max_write_bytes, 8_000_000))
+        await stage_wheels(bridge, self.wheel_source, chunk=chunk)
+        catalogue, remote = await _catalogue(task, bridge)
         seal_by = _seal_by(task)
         memory = Memory(sealed=None, best=None, accepts=0, rejects=0)
         gate_line = "none"
-        for _ in range(_MAX_TURNS):
+        messages = _messages(task.instruction, ledger_text, memory, gate_line)
+        for _ in range(MAX_TURNS):
             remaining = clock.remaining()
             if remaining is not None and remaining < _STOP_REMAINING_SEC:
                 break
-            messages = _messages(task.instruction, ledger_text, memory, gate_line)
             reply = await model.complete(messages, tools=catalogue)
             await bridge.usage(reply.model, reply.input_tokens, reply.output_tokens, reply.cache_read_tokens)
-            finish = await _apply(task, bridge, reply.tool_calls)
+            messages.append(_assistant(reply))
+            finish, results = await _apply(task, bridge, reply.tool_calls, remote)
+            messages.extend(_tool_messages(results))
             files = await _read_required(bridge, required)
             report = evaluate(files, required, ledger, task.instruction)
             gate_line = _gate_line(report)
@@ -62,14 +75,15 @@ class ConstraintLedgerHarness:
             objective = objective_of(files)
             present = tuple((path, data) for path, data in files.items() if data is not None)
             memory, decision = step(memory, g=report.g, objective=objective, files=present)
-            await _record(
+            if not await _record(
                 bridge,
                 decision=decision,
                 objective=objective,
                 memory=memory,
                 elapsed=clock.elapsed(),
                 seal_by=seal_by,
-            )
+            ):
+                return Outcome(final_message=_summary(required, memory), error="rollback failed")
             if _done(finish, memory, report, decision):
                 return Outcome(final_message=_summary(required, memory), error=None)
             if finish:
@@ -116,20 +130,29 @@ def _seal_by(task: TaskMessage) -> float:
     return 0.25 * float(timeout)
 
 
-async def _catalogue(task: TaskMessage, bridge: Bridge) -> list[dict[str, Any]]:
+async def _catalogue(task: TaskMessage, bridge: Bridge) -> tuple[list[dict[str, Any]], dict[str, _Remote]]:
     base = builtin_tools()
     if not task.mcp_servers:
-        return base
-    remote: list[dict[str, Any]] = []
+        return base, {}
+    extra: list[dict[str, Any]] = []
+    found: dict[str, _Remote] = {}
     for server in task.mcp_servers:
         try:
-            remote.extend(await _server_tools(bridge, server.url))
+            tools, spec = await _server_tools(bridge, server.url)
         except _McpError:
             continue
-    return prune_tools([*base, *remote])
+        for tool in tools:
+            name = _function_name(tool)
+            if not name or name in _BUILTIN or name in found:
+                continue
+            found[name] = spec
+            extra.append(tool)
+    kept = prune_tools([*base, *extra])
+    names = {_function_name(tool) for tool in kept}
+    return kept, {name: spec for name, spec in found.items() if name in names}
 
 
-async def _server_tools(bridge: Bridge, url: str) -> list[dict[str, Any]]:
+async def _server_tools(bridge: Bridge, url: str) -> tuple[list[dict[str, Any]], _Remote]:
     initialized = await _post(
         bridge,
         url,
@@ -147,9 +170,10 @@ async def _server_tools(bridge: Bridge, url: str) -> list[dict[str, Any]]:
     )
     session = _session_id(initialized.headers)
     version = _protocol_version(initialized.body)
+    spec = _Remote(url, session, version)
     await _post(bridge, url, {"jsonrpc": "2.0", "method": "notifications/initialized"}, session, version)
     listed = await _post(bridge, url, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, session, version)
-    return mcp_tools_from_body(listed.body)
+    return mcp_tools_from_body(listed.body), spec
 
 
 async def _post(
@@ -173,54 +197,134 @@ async def _post(
 
 def _session_id(headers: dict[str, str]) -> str | None:
     for key, value in headers.items():
-        if key.lower() == "mcp-session-id" and value:
+        if key.lower() == "mcp-session-id" and _header_value(value):
             return value
     return None
 
 
 def _protocol_version(body: bytes) -> str | None:
-    try:
-        payload = json.loads(body)
-    except json.JSONDecodeError:
-        return None
-    result = payload.get("result") if isinstance(payload, dict) else None
-    if not isinstance(result, dict):
-        return None
-    version = result.get("protocolVersion")
-    if isinstance(version, str) and version:
-        return version
+    for payload in json_payloads(body):
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            continue
+        version = result.get("protocolVersion")
+        if isinstance(version, str) and _header_value(version):
+            return version
     return None
 
 
-async def _apply(task: TaskMessage, bridge: Bridge, calls: tuple[ToolCall, ...]) -> bool:
+def _header_value(value: str) -> str | None:
+    if not value or "\x00" in value:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value
+
+
+def _function_name(tool: dict[str, Any]) -> str | None:
+    function = tool.get("function")
+    if not isinstance(function, dict):
+        return None
+    name = function.get("name")
+    if isinstance(name, str) and name:
+        return name
+    return None
+
+
+def _assistant(reply: ModelReply) -> dict[str, Any]:
+    message: dict[str, Any] = {"role": "assistant", "content": reply.content or ""}
+    if reply.tool_calls:
+        message["tool_calls"] = [
+            {
+                "id": call.id,
+                "type": "function",
+                "function": {"name": call.name, "arguments": call.arguments},
+            }
+            for call in reply.tool_calls
+        ]
+    return message
+
+
+def _tool_messages(results: list[tuple[str, str]]) -> list[dict[str, str]]:
+    return [{"role": "tool", "tool_call_id": call_id, "content": text} for call_id, text in results]
+
+
+async def _apply(
+    task: TaskMessage,
+    bridge: Bridge,
+    calls: tuple[ToolCall, ...],
+    remote: dict[str, _Remote],
+) -> tuple[bool, list[tuple[str, str]]]:
     finish = False
+    results: list[tuple[str, str]] = []
     for call in calls:
         args = _arguments(call.arguments)
         if call.name == "write_file":
-            await _write(task, bridge, args)
+            text = "wrote" if await _write(task, bridge, args) else "rejected"
         elif call.name == "read_file":
-            path = args.get("path")
-            if isinstance(path, str):
-                await bridge.read_file(path)
+            text = await _read_text(bridge, args)
         elif call.name == "exec":
-            command = args.get("command")
-            if isinstance(command, str):
-                await bridge.exec(command)
+            text = await _exec_text(bridge, args)
         elif call.name == "finish":
             finish = True
-    return finish
+            text = "finish"
+        elif call.name in remote:
+            text = await _call_remote(bridge, remote[call.name], call.name, args)
+        else:
+            text = "unknown tool"
+        results.append((call.id or call.name, text[:_TOOL_TEXT]))
+    return finish, results
 
 
-async def _write(task: TaskMessage, bridge: Bridge, args: dict[str, Any]) -> None:
+async def _call_remote(bridge: Bridge, spec: _Remote, name: str, args: dict[str, Any]) -> str:
+    try:
+        result = await _post(
+            bridge,
+            spec.url,
+            {
+                "jsonrpc": "2.0",
+                "id": name,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            },
+            spec.session_id,
+            spec.version,
+        )
+    except _McpError as exc:
+        return str(exc)
+    return result.body.decode("utf-8", errors="replace")
+
+
+async def _read_text(bridge: Bridge, args: dict[str, Any]) -> str:
+    path = args.get("path")
+    if not isinstance(path, str):
+        return "missing"
+    data = await bridge.read_file(path)
+    if data is None:
+        return "missing"
+    return data.decode("utf-8", errors="replace")
+
+
+async def _exec_text(bridge: Bridge, args: dict[str, Any]) -> str:
+    command = args.get("command")
+    if not isinstance(command, str):
+        return "missing"
+    result = await bridge.exec(command)
+    return result.output
+
+
+async def _write(task: TaskMessage, bridge: Bridge, args: dict[str, Any]) -> bool:
     path = args.get("path")
     content = args.get("content")
     if not isinstance(path, str) or not isinstance(content, str):
-        return
+        return False
     workdir = task.workdir.rstrip("/") or "/"
     normalized = _normalize(path, workdir)
     if not _write_allowed(normalized, workdir):
-        return
-    await bridge.write_file(normalized, content.encode("utf-8"))
+        return False
+    return await bridge.write_file(normalized, content.encode("utf-8"))
 
 
 def _normalize(path: str, workdir: str) -> str:
@@ -240,9 +344,7 @@ def _normalize(path: str, workdir: str) -> str:
 
 
 def _write_allowed(path: str, workdir: str) -> bool:
-    if _under(path, workdir):
-        return not path.endswith(".whl")
-    return _under(path, _WHEELS)
+    return _under(path, workdir) and not path.lower().endswith(".whl")
 
 
 def _under(path: str, root: str) -> bool:
@@ -275,20 +377,24 @@ async def _record(
     memory: Memory,
     elapsed: float,
     seal_by: float,
-) -> None:
+) -> bool:
     if decision is Decision.HOLD:
-        return
+        return True
     if decision is Decision.SEAL and memory.sealed is not None:
         label = "untimed" if math.isinf(seal_by) else str(int(seal_by))
         late = " late" if elapsed > seal_by else ""
         await bridge.log(f"sealed objective={memory.sealed.objective:g} seal_by={label} elapsed={elapsed:g}{late}")
-        return
+        return True
     if decision is Decision.ACCEPT and objective is not None:
         await bridge.log(f"checkpoint accept objective={objective:g}")
-        return
+        return True
     if decision is Decision.REJECT:
         shown = "none" if objective is None else f"{objective:g}"
         await bridge.log(f"checkpoint reject objective={shown}")
-        if memory.best is not None:
-            for path, content in memory.best.files:
-                await bridge.write_file(path, content)
+        if memory.best is None:
+            return True
+        for path, content in memory.best.files:
+            if not await bridge.write_file(path, content):
+                await bridge.log("rollback failed")
+                return False
+    return True

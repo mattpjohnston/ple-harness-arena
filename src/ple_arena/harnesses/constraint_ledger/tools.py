@@ -69,19 +69,24 @@ def prune_tools(tools: list[dict[str, Any]], budget: int = TOOL_BUDGET) -> list[
     seen: set[str] = set()
     for tool in tools:
         name = _tool_name(tool)
-        if name in _PROTECTED and name not in seen:
-            protected.append(tool)
-            seen.add(name)
+        if not name or name in seen:
             continue
+        seen.add(name)
         if name in _PROTECTED:
-            continue
-        rest.append(tool)
+            protected.append(tool)
+        else:
+            rest.append(tool)
     kept = _fit(protected, budget)
+    rest.sort(key=_dump_size_one)
     for tool in rest:
         candidate = [*kept, tool]
         if _dump_size(candidate) <= budget:
             kept = candidate
-    return kept
+    return _fit(kept, budget)
+
+
+def json_payloads(body: bytes) -> list[dict[str, Any]]:
+    return _payloads(body)
 
 
 def mcp_tools_from_body(body: bytes) -> list[dict[str, Any]]:
@@ -100,19 +105,40 @@ def mcp_tools_from_body(body: bytes) -> list[dict[str, Any]]:
     return tools
 
 
-async def stage_wheels(bridge: Bridge, source: Path, dest: str = _WHEELS) -> None:
+async def stage_wheels(bridge: Bridge, source: Path, dest: str = _WHEELS, chunk: int = 8_000_000) -> None:
+    size = max(1, chunk)
     for target, data in _wheel_files(source, dest):
         current = await bridge.read_file(target)
         if current == data:
             continue
-        await bridge.write_file(target, data)
+        if not await _write_chunked(bridge, target, data, size):
+            await bridge.log(f"wheel stage failed {target}")
 
 
 def _wheel_files(source: Path, dest: str) -> tuple[tuple[str, bytes], ...]:
     if not source.is_dir():
         return ()
     root = dest.rstrip("/") or _WHEELS
-    return tuple((f"{root}/{wheel.name}", wheel.read_bytes()) for wheel in sorted(source.glob("*.whl")))
+    chosen: list[tuple[str, bytes]] = []
+    for wheel in sorted(source.glob("*.whl")):
+        if wheel.is_symlink() or not wheel.is_file():
+            continue
+        chosen.append((f"{root}/{wheel.name}", wheel.read_bytes()))
+    return tuple(chosen)
+
+
+async def _write_chunked(bridge: Bridge, path: str, data: bytes, chunk: int) -> bool:
+    if not data:
+        return await bridge.write_file(path, data)
+    start = 0
+    first = True
+    while start < len(data):
+        piece = data[start : start + chunk]
+        if not await bridge.write_file(path, piece, append=not first):
+            return False
+        first = False
+        start += len(piece)
+    return True
 
 
 def _mcp_tool(item: object) -> dict[str, Any] | None:
@@ -131,7 +157,7 @@ def _mcp_tool(item: object) -> dict[str, Any] | None:
 
 
 def _payloads(body: bytes) -> list[dict[str, Any]]:
-    text = body.decode("utf-8", errors="replace").strip()
+    text = body.decode("utf-8", errors="replace").replace("\x00", "").strip()
     if not text:
         return []
     parsed = _json_value(text)
@@ -162,19 +188,30 @@ def _fit(tools: list[dict[str, Any]], budget: int) -> list[dict[str, Any]]:
     if _dump_size(tools) <= budget:
         return list(tools)
     fitted = [_copy_tool(tool) for tool in tools]
-    for _ in range(64):
-        if _dump_size(fitted) <= budget:
+    empty = {"type": "object", "properties": {}}
+    for _ in range(len(fitted) * 16 + 1):
+        if not fitted or _dump_size(fitted) <= budget:
             return fitted
-        index = max(range(len(fitted)), key=lambda item: len(_description(fitted[item])))
-        description = _description(fitted[index])
-        if not description:
-            return fitted
-        fitted[index] = _with_description(fitted[index], description[: len(description) // 2])
+        wordy = max(range(len(fitted)), key=lambda item: len(_description(fitted[item])))
+        description = _description(fitted[wordy])
+        if description:
+            fitted[wordy] = _with_description(fitted[wordy], description[: len(description) // 2])
+            continue
+        widest = max(range(len(fitted)), key=lambda item: _dump_size_one(fitted[item]))
+        if _parameters(fitted[widest]) == empty:
+            break
+        fitted[widest] = _with_schema(fitted[widest], empty)
+    while fitted and _dump_size(fitted) > budget:
+        fitted.pop()
     return fitted
 
 
 def _dump_size(tools: list[dict[str, Any]]) -> int:
     return len(json.dumps(tools).encode("utf-8"))
+
+
+def _dump_size_one(tool: dict[str, Any]) -> int:
+    return _dump_size([tool])
 
 
 def _tool_name(tool: dict[str, Any]) -> str | None:
@@ -184,6 +221,13 @@ def _tool_name(tool: dict[str, Any]) -> str | None:
     name = function.get("name")
     if isinstance(name, str):
         return name
+    return None
+
+
+def _parameters(tool: dict[str, Any]) -> object:
+    function = tool.get("function")
+    if isinstance(function, dict):
+        return function.get("parameters")
     return None
 
 
@@ -198,6 +242,13 @@ def _with_description(tool: dict[str, Any], description: str) -> dict[str, Any]:
     function = tool.get("function")
     copied = dict(function) if isinstance(function, dict) else {}
     copied["description"] = description
+    return {**tool, "function": copied}
+
+
+def _with_schema(tool: dict[str, Any], schema: dict[str, Any]) -> dict[str, Any]:
+    function = tool.get("function")
+    copied = dict(function) if isinstance(function, dict) else {}
+    copied["parameters"] = schema
     return {**tool, "function": copied}
 
 

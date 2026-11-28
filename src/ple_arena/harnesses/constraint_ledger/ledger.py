@@ -52,7 +52,8 @@ _BUDGET = re.compile(
     r"\bbudget(?:[ \t]+of)?[ \t]*:?[ \t]*(\$?)[ \t]*(\d+(?:\.\d+)?)",
     re.IGNORECASE,
 )
-_DELIVERABLE = re.compile(r"(?<![\w])((?:/)?(?:[\w.-]+/)*[\w.-]+\.(?:pdf|xlsx|docx|ifc))(?![\w])")
+_WRITE_CLAUSE = re.compile(r"(?i)\b(?:write|deliver|save|produce|output|submit|create)\b([^\n]*)")
+_PATH = re.compile(r"(?i)(?<![\w])((?:/)?(?:[\w.-]+/)*[\w.-]+\.(?:pdf|xlsx|docx|ifc|pptx|md|csv|json|txt))(?![\w])")
 _LIMITS = (
     "agent_timeout_sec",
     "exec_timeout_sec",
@@ -129,11 +130,12 @@ def _dedupe(constraints: list[Constraint]) -> tuple[Constraint, ...]:
 
 def parse_deliverables(instruction: str, workdir: str) -> tuple[str, ...]:
     found: list[str] = []
-    for match in _DELIVERABLE.finditer(instruction):
-        raw = match.group(1)
-        path = raw if raw.startswith("/") else str(PurePosixPath(workdir) / raw)
-        if path not in found:
-            found.append(path)
+    for clause in _WRITE_CLAUSE.finditer(instruction):
+        for match in _PATH.finditer(clause.group(1) or ""):
+            raw = match.group(1)
+            path = raw if raw.startswith("/") else str(PurePosixPath(workdir) / raw)
+            if path not in found:
+                found.append(path)
     return tuple(found)
 
 

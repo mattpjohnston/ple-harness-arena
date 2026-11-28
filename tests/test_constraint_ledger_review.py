@@ -1,0 +1,417 @@
+import asyncio
+import io
+import json
+import zipfile
+import zlib
+from pathlib import Path
+from typing import Any
+
+from ple_arena.harnesses.constraint_ledger import HARNESS, ConstraintLedgerHarness
+from ple_arena.harnesses.constraint_ledger.gates import evaluate
+from ple_arena.harnesses.constraint_ledger.harness import MAX_TURNS
+from ple_arena.harnesses.constraint_ledger.ledger import parse_deliverables, parse_ledger
+from ple_arena.harnesses.constraint_ledger.tools import openai_tool, prune_tools
+from ple_arena.interface import HttpResult, Limits, McpServer, ModelReply, TaskMessage, ToolCall
+from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
+
+_PAIR = """
+Compute sigma = 1000/2.
+Use units of MPa.
+Tolerance ±0.1 MPa.
+Write /app/report.pdf and /app/notes.pdf.
+"""
+_ONE = """
+Compute sigma = 1000/2.
+Use units of MPa.
+Tolerance ±0.1 MPa.
+Write /app/report.pdf.
+"""
+
+
+def pdf_bytes(body: str) -> bytes:
+    stream = body.encode("ascii")
+    return (
+        b"%PDF-1.4\n1 0 obj\n<< /Length "
+        + str(len(stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + stream
+        + b"\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n"
+    )
+
+
+def task_for(instruction: str) -> TaskMessage:
+    return TaskMessage(instruction=instruction, limits=Limits(agent_timeout_sec=21600))
+
+
+def write_call(path: str, content: str) -> ToolCall:
+    return ToolCall("w", "write_file", json.dumps({"path": path, "content": content}))
+
+
+def finish_call() -> ToolCall:
+    return ToolCall("f", "finish", "{}")
+
+
+def scripted(*replies: ModelReply) -> ScriptedModel:
+    queued = list(replies) if replies else [ModelReply(content="")]
+    last = queued[-1]
+    while len(queued) < MAX_TURNS:
+        queued.append(last)
+    return ScriptedModel(queued)
+
+
+def xlsx_bytes(text: str, *, marker: bool = True) -> bytes:
+    kind = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml" if marker else "text/plain"
+    content_types = (
+        '<?xml version="1.0"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        f'<Override PartName="/xl/workbook.xml" ContentType="{kind}"/>'
+        "</Types>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("xl/workbook.xml", f"<workbook>{text}</workbook>")
+    return buf.getvalue()
+
+
+def docx_bytes() -> bytes:
+    content_types = (
+        '<?xml version="1.0"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Override PartName="/word/document.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        "</Types>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("word/document.xml", "<document><t>hello</t></document>")
+    return buf.getvalue()
+
+
+def corrupt(data: bytes) -> bytes:
+    flipped = bytearray(data)
+    flipped[len(flipped) // 2] ^= 0xFF
+    return bytes(flipped)
+
+
+def test_equal_objective_overwrite_restores_the_sealed_file(tmp_path: Path) -> None:
+    task = task_for(_PAIR)
+    bridge = LocalBridge(tmp_path, task)
+    kept = pdf_bytes("sigma = 500\nMPa\nobjective: 0.40\nKEEP\n").decode("ascii")
+    changed = pdf_bytes("sigma = 500\nMPa\nobjective: 0.40\nOVERWRITE\n").decode("ascii")
+    replies = (
+        ModelReply(None, (write_call("/app/report.pdf", kept), write_call("/app/notes.pdf", kept))),
+        ModelReply(None, (write_call("/app/notes.pdf", changed), finish_call())),
+    )
+    outcome = asyncio.run(HARNESS.run(task, bridge, scripted(*replies), FakeClock()))
+    notes = (tmp_path / "notes.pdf").read_bytes()
+    assert b"KEEP" in notes
+    assert b"OVERWRITE" not in notes
+    assert outcome.error is None
+    assert any(line.startswith("checkpoint reject") for line in bridge.logs)
+
+
+def test_missing_objective_after_seal_restores_the_sealed_file(tmp_path: Path) -> None:
+    task = task_for(_ONE)
+    bridge = LocalBridge(tmp_path, task)
+    sealed = pdf_bytes("sigma = 500\nMPa\nobjective: 0.40\nSEALED\n").decode("ascii")
+    bare = pdf_bytes("sigma = 500\nMPa\nNOOBJ\n").decode("ascii")
+    replies = (
+        ModelReply(None, (write_call("/app/report.pdf", sealed),)),
+        ModelReply(None, (write_call("/app/report.pdf", bare), finish_call())),
+    )
+    outcome = asyncio.run(HARNESS.run(task, bridge, scripted(*replies), FakeClock()))
+    data = (tmp_path / "report.pdf").read_bytes()
+    assert b"SEALED" in data
+    assert b"NOOBJ" not in data
+    assert outcome.error is None
+    assert "checkpoint reject objective=none" in bridge.logs
+
+
+def test_failed_rollback_surfaces_an_error(tmp_path: Path) -> None:
+    task = task_for(_ONE)
+    bridge = _FailRestore(tmp_path, task)
+    high = pdf_bytes("sigma = 500\nMPa\nobjective: 0.70\nHIGH\n").decode("ascii")
+    low = pdf_bytes("sigma = 500\nMPa\nobjective: 0.20\nLOW\n").decode("ascii")
+    replies = (
+        ModelReply(None, (write_call("/app/report.pdf", high),)),
+        ModelReply(None, (write_call("/app/report.pdf", low), finish_call())),
+    )
+    outcome = asyncio.run(HARNESS.run(task, bridge, scripted(*replies), FakeClock()))
+    assert outcome.error == "rollback failed"
+
+
+def test_corrupt_containers_fail_their_gates(tmp_path: Path) -> None:
+    ten = b"%PDF-%%EOF"
+    assert len(ten) == 10
+    _assert_gate(tmp_path, "report.pdf", ten, "Write /app/report.pdf.", "pdf")
+    _assert_gate(tmp_path, "book.xlsx", corrupt(xlsx_bytes("cell")), "Write /app/book.xlsx.", "xlsx")
+    _assert_gate(tmp_path, "memo.docx", corrupt(docx_bytes()), "Write /app/memo.docx.", "docx")
+    empty_ifc = b"ISO-10303-21;\nHEADER;\nENDSEC;\nEND-ISO-10303-21;\n"
+    _assert_gate(tmp_path, "model.ifc", empty_ifc, "Write /app/model.ifc.", "ifc")
+    assert len(empty_ifc) >= 40
+    page = pdf_bytes("/Type /Page\n")
+    _assert_gate(tmp_path, "report.pdf", page, "Use units of Pa.\nWrite /app/report.pdf.", "units")
+    ledger = parse_ledger("Use units of Pa.\n", Limits())
+    report = evaluate({"/app/report.pdf": page}, ("/app/report.pdf",), ledger, "Use units of Pa.\n")
+    assert report.g == 0
+    assert any(item.name == "units" and not item.passed for item in report.verdicts)
+    real = evaluate(
+        {"/app/report.pdf": pdf_bytes("Pa\n")},
+        ("/app/report.pdf",),
+        ledger,
+        "Use units of Pa.\n",
+    )
+    assert any(item.name == "units" and item.passed for item in real.verdicts)
+    good_ifc = b"ISO-10303-21;\nDATA;\n#1=IFCWALL('x');\nENDSEC;\nEND-ISO-10303-21;\n"
+    ifc_report = evaluate({"/app/model.ifc": good_ifc}, ("/app/model.ifc",), parse_ledger("", Limits()), "")
+    assert any(item.name == "ifc" and item.passed for item in ifc_report.verdicts)
+    book = evaluate({"/app/book.xlsx": xlsx_bytes("cell")}, ("/app/book.xlsx",), parse_ledger("", Limits()), "")
+    memo = evaluate({"/app/memo.docx": docx_bytes()}, ("/app/memo.docx",), parse_ledger("", Limits()), "")
+    assert any(item.name == "xlsx" and item.passed for item in book.verdicts)
+    assert any(item.name == "docx" and item.passed for item in memo.verdicts)
+
+
+def test_scientific_notation_is_checked_and_bad_syntax_does_not_crash() -> None:
+    ledger = parse_ledger("sigma = 1e-3.\nUse units of MPa.\n", Limits())
+    instruction = "sigma = 1e-3.\nUse units of MPa.\n"
+    wrong = evaluate(
+        {"/app/report.pdf": pdf_bytes("sigma = 1\nMPa\n")},
+        ("/app/report.pdf",),
+        ledger,
+        instruction,
+    )
+    right = evaluate(
+        {"/app/report.pdf": pdf_bytes("sigma = 1e-3\nMPa\n")},
+        ("/app/report.pdf",),
+        ledger,
+        instruction,
+    )
+    assert any(item.name == "sympy" and not item.passed for item in wrong.verdicts)
+    assert any(item.name == "sympy" and item.passed for item in right.verdicts)
+    broken = evaluate(
+        {"/app/report.pdf": pdf_bytes("sigma = 1\n")},
+        ("/app/report.pdf",),
+        parse_ledger("sigma = (1+.\n", Limits()),
+        "sigma = (1+.\n",
+    )
+    assert any(item.name == "sympy" and item.passed for item in broken.verdicts)
+
+
+def test_flate_pdf_text_is_visible_to_the_gates(tmp_path: Path) -> None:
+    payload = b"sigma = 500\nMPa\nobjective: 0.40\n"
+    compressed = zlib.compress(payload)
+    data = (
+        b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode /Length "
+        + str(len(compressed)).encode("ascii")
+        + b" >>\nstream\n"
+        + compressed
+        + b"\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n"
+    )
+    assert b"MPa" not in data
+    task = task_for(_ONE)
+    bridge = LocalBridge(tmp_path, task)
+    asyncio.run(bridge.write_file("/app/report.pdf", data))
+    outcome = asyncio.run(HARNESS.run(task, bridge, scripted(ModelReply(None, (finish_call(),))), FakeClock()))
+    assert outcome.error is None
+    assert any(line.startswith("sealed ") for line in bridge.logs)
+
+
+def test_tool_results_stay_in_later_turns_and_mcp_tools_run(tmp_path: Path) -> None:
+    assert MAX_TURNS > 4
+    task = TaskMessage(
+        instruction="Write /app/note.md.",
+        limits=Limits(agent_timeout_sec=21600),
+        mcp_servers=(McpServer(name="docs", url="http://mcp.local/rpc"),),
+    )
+    bridge = _ToolBridge(tmp_path, task)
+    model = _Recording(scripted(ModelReply(None, (ToolCall("lookup", "lookup", "{}"),)), ModelReply(content="next")))
+    asyncio.run(HARNESS.run(task, bridge, model, FakeClock()))
+    assert "tools/call" in bridge.methods
+    assert any("found-beam" in json.dumps(call) for call in model.calls[1:])
+    plain = TaskMessage(instruction="Write /app/note.md.", limits=Limits(agent_timeout_sec=21600))
+    counted = scripted(ModelReply(content="ok"))
+    asyncio.run(HARNESS.run(plain, LocalBridge(tmp_path / "b", plain), counted, FakeClock()))
+    assert len(counted.calls) > 4
+
+
+def test_bad_initialize_bytes_do_not_crash_and_sse_keeps_the_version(tmp_path: Path) -> None:
+    task = TaskMessage(
+        instruction="Write /app/note.md.",
+        limits=Limits(agent_timeout_sec=21600),
+        mcp_servers=(McpServer(name="docs", url="http://mcp.local/rpc"),),
+    )
+    broken = _InitBridge(tmp_path, task, b"\xff\xfe\x00 not-json")
+    asyncio.run(HARNESS.run(task, broken, scripted(ModelReply(content="ok")), FakeClock()))
+    sse = b'data: {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26"}}\n\n'
+    versioned = _InitBridge(tmp_path / "sse", task, sse)
+    asyncio.run(HARNESS.run(task, versioned, scripted(ModelReply(content="ok")), FakeClock()))
+    assert versioned.listed_version == "2025-03-26"
+
+
+def test_wheels_skip_links_and_dirs_and_chunk_large_files(tmp_path: Path) -> None:
+    source = tmp_path / "wheels"
+    source.mkdir()
+    (source / "nested.whl").mkdir()
+    payload = b"real-wheel"
+    (source / "real.whl").write_bytes(payload)
+    (source / "link.whl").symlink_to(source / "real.whl")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    task = task_for("Write /app/note.md.")
+    bridge = _CountBridge(scratch, task)
+    asyncio.run(
+        ConstraintLedgerHarness(wheel_source=source).run(task, bridge, scripted(ModelReply(content="ok")), FakeClock())
+    )
+    assert (scratch / "tmp" / ".wheels" / "real.whl").read_bytes() == payload
+    assert bridge.written.count("/tmp/.wheels/real.whl") == 1
+    assert "/tmp/.wheels/link.whl" not in bridge.written
+    assert "/tmp/.wheels/nested.whl" not in bridge.written
+    blocked = LocalBridge(tmp_path / "block", task)
+    reply = ModelReply(None, (write_call("/tmp/.wheels/evil.whl", "nope"),))
+    asyncio.run(HARNESS.run(task, blocked, scripted(reply), FakeClock()))
+    assert not (tmp_path / "block" / "tmp" / ".wheels" / "evil.whl").exists()
+    big_source = tmp_path / "big"
+    big_source.mkdir()
+    blob = b"w" * 12_000_000
+    (big_source / "big.whl").write_bytes(blob)
+    big_scratch = tmp_path / "big-scratch"
+    big_scratch.mkdir()
+    big_bridge = LocalBridge(big_scratch, task)
+    asyncio.run(
+        ConstraintLedgerHarness(wheel_source=big_source).run(
+            task, big_bridge, scripted(ModelReply(content="ok")), FakeClock()
+        )
+    )
+    assert (big_scratch / "tmp" / ".wheels" / "big.whl").read_bytes() == blob
+
+
+def test_output_paths_ignore_inputs_and_a_note_can_finish(tmp_path: Path) -> None:
+    instruction = "Read /app/inputs/beam.csv.\nWrite /app/out/Memo.MD.\n"
+    assert parse_deliverables(instruction, "/app") == ("/app/out/Memo.MD",)
+    task = TaskMessage(instruction=instruction, limits=Limits(agent_timeout_sec=21600))
+    bridge = LocalBridge(tmp_path, task)
+    reply = ModelReply(None, (write_call("/app/out/Memo.MD", "hello"), finish_call()))
+    outcome = asyncio.run(HARNESS.run(task, bridge, scripted(reply), FakeClock()))
+    assert outcome.error is None
+    assert (tmp_path / "out" / "Memo.MD").read_text() == "hello"
+
+
+def test_prune_keeps_small_tools_and_stays_inside_the_budget() -> None:
+    huge = openai_tool("verbose", "x" * 490_000, {"type": "object", "properties": {}})
+    small = openai_tool("solve", "critical", {"type": "object", "properties": {}})
+    kept = prune_tools([huge, small, openai_tool("solve", "duplicate", {"type": "object"})])
+    names = [tool["function"]["name"] for tool in kept]
+    assert names.count("solve") == 1
+    assert "solve" in names
+    assert len(json.dumps(kept).encode("utf-8")) <= 500_000
+    schema = {"type": "object", "properties": {"blob": {"type": "string", "description": "y" * 600_000}}}
+    protected = prune_tools([openai_tool("write_file", "", schema)])
+    assert any(tool["function"]["name"] == "write_file" for tool in protected)
+    assert len(json.dumps(protected).encode("utf-8")) <= 500_000
+
+
+def _assert_gate(tmp_path: Path, name: str, data: bytes, instruction: str, gate: str) -> None:
+    task = TaskMessage(instruction=instruction, limits=Limits(agent_timeout_sec=21600))
+    bridge = LocalBridge(tmp_path / name, task)
+    asyncio.run(bridge.write_file(f"/app/{name}", data))
+    outcome = asyncio.run(HARNESS.run(task, bridge, scripted(ModelReply(None, (finish_call(),))), FakeClock()))
+    assert outcome.error == "G=0; refused done"
+    assert any(f"{gate}=fail" in line and "g=0" in line for line in bridge.logs)
+
+
+class _FailRestore(LocalBridge):
+    def __init__(self, workdir: Path, task: TaskMessage) -> None:
+        super().__init__(workdir, task)
+        self.writes = 0
+
+    async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
+        self.writes += 1
+        if self.writes >= 3:
+            return False
+        return await super().write_file(path, content, append=append)
+
+
+class _CountBridge(LocalBridge):
+    def __init__(self, workdir: Path, task: TaskMessage) -> None:
+        super().__init__(workdir, task)
+        self.written: list[str] = []
+
+    async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
+        self.written.append(path)
+        return await super().write_file(path, content, append=append)
+
+
+class _Recording:
+    def __init__(self, inner: ScriptedModel) -> None:
+        self.inner = inner
+        self.calls: list[list[dict[str, Any]]] = []
+
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        **options: Any,
+    ) -> ModelReply:
+        del tools, options
+        self.calls.append(messages)
+        return await self.inner.complete(messages)
+
+
+class _ToolBridge(LocalBridge):
+    def __init__(self, workdir: Path, task: TaskMessage) -> None:
+        super().__init__(workdir, task)
+        self.methods: list[str] = []
+
+    async def http(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+        timeout_sec: int | None = None,
+    ) -> HttpResult:
+        del method, url, headers, timeout_sec
+        payload = json.loads(body or b"{}")
+        rpc = payload.get("method") if isinstance(payload, dict) else ""
+        self.methods.append(str(rpc))
+        if rpc == "initialize":
+            return HttpResult(
+                ok=True,
+                status=200,
+                headers={"Mcp-Session-Id": "sess"},
+                body=b'{"result":{"protocolVersion":"2025-03-26"}}',
+            )
+        if rpc == "tools/list":
+            listed = {
+                "result": {"tools": [{"name": "lookup", "description": "find", "inputSchema": {"type": "object"}}]}
+            }
+            return HttpResult(ok=True, status=200, body=json.dumps(listed).encode())
+        if rpc == "tools/call":
+            return HttpResult(ok=True, status=200, body=b"found-beam")
+        return HttpResult(ok=True, status=200, body=b"{}")
+
+
+class _InitBridge(LocalBridge):
+    def __init__(self, workdir: Path, task: TaskMessage, initialize: bytes) -> None:
+        super().__init__(workdir, task)
+        self.initialize = initialize
+        self.listed_version: str | None = None
+
+    async def http(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+        timeout_sec: int | None = None,
+    ) -> HttpResult:
+        del method, url, timeout_sec
+        text = (body or b"").decode("utf-8", errors="replace")
+        if "initialize" in text and "tools/list" not in text and "notifications" not in text:
+            return HttpResult(ok=True, status=200, headers={"Mcp-Session-Id": "sess"}, body=self.initialize)
+        if "tools/list" in text:
+            self.listed_version = (headers or {}).get("MCP-Protocol-Version")
+            return HttpResult(ok=True, status=200, body=b'{"result":{"tools":[]}}')
+        return HttpResult(ok=True, status=200, body=b"{}")

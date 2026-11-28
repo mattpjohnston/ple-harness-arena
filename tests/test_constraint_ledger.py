@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from ple_arena.harnesses.constraint_ledger import HARNESS, ConstraintLedgerHarness
+from ple_arena.harnesses.constraint_ledger.harness import MAX_TURNS
 from ple_arena.interface import Harness, HttpResult, Limits, McpServer, ModelReply, TaskMessage, ToolCall
 from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
 
@@ -29,7 +30,15 @@ PDF_INSTRUCTION = (
 
 
 def pdf_bytes(body: str) -> bytes:
-    return b"%PDF-1.1\n" + body.encode("ascii") + b"\n%%EOF"
+    stream = body.encode("ascii")
+    length = str(len(stream)).encode("ascii")
+    return (
+        b"%PDF-1.4\n1 0 obj\n<< /Length "
+        + length
+        + b" >>\nstream\n"
+        + stream
+        + b"\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n"
+    )
 
 
 def valid_pdf(objective: str) -> bytes:
@@ -50,8 +59,9 @@ def finish_call() -> ToolCall:
 
 def scripted(*replies: ModelReply) -> ScriptedModel:
     queued = list(replies) if replies else [ModelReply(content="")]
-    while len(queued) < 4:
-        queued.append(queued[-1])
+    last = queued[-1]
+    while len(queued) < MAX_TURNS:
+        queued.append(last)
     return ScriptedModel(queued)
 
 
