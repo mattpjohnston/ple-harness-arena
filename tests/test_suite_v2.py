@@ -300,6 +300,38 @@ def test_oil_cooler_rewards_an_ntu_draft(tmp_path: Path) -> None:
     assert heated.hard_constraints_met is False
 
 
+def test_unavailable_motor_frame_fails_hard_constraints(tmp_path: Path) -> None:
+    work = _workspace("motor-frame", tmp_path)
+    grader = _load("motor-frame")
+    unavailable = {"shaft_kw": 14.914, "frame_kw": 18.6425}
+    (work / "design.json").write_text(json.dumps(unavailable), encoding="utf-8")
+    rejected = grader.grade(work)
+    assert rejected.hard_constraints_met is False
+    assert rejected.score == pytest.approx(0.3)
+
+    standard = {"shaft_kw": 14.914, "frame_kw": 22.0}
+    (work / "design.json").write_text(json.dumps(standard), encoding="utf-8")
+    accepted = grader.grade(work)
+    assert accepted.hard_constraints_met is True
+    assert accepted.score == 1.0
+
+
+@pytest.mark.parametrize("diameter_mm", [1e-200, 1e200])
+def test_extreme_shaft_diameter_scores_a_failure(diameter_mm: float, tmp_path: Path) -> None:
+    work = _workspace("keyseat-torque", tmp_path)
+    reference = json.loads((SUITE / "keyseat-torque" / "reference" / "design.json").read_text(encoding="utf-8"))
+    draft = {
+        "torque_nm": reference["torque_nm"],
+        "diameter_mm": diameter_mm,
+        "shear_mpa": reference["shear_mpa"],
+    }
+    (work / "design.json").write_text(json.dumps(draft), encoding="utf-8")
+    result = _load("keyseat-torque").grade(work)
+    assert math.isfinite(result.score)
+    assert result.score == 0.0
+    assert result.hard_constraints_met is False
+
+
 def test_nonfinite_numbers_score_zero(tmp_path: Path) -> None:
     assert minimize(10.0, float("nan")) == 0.0
     assert minimize(10.0, float("inf")) == 0.0
