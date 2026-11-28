@@ -93,7 +93,11 @@ def is_draft_placeholder(suffix: str, data: bytes) -> bool:
 
 
 def _is_text_placeholder(data: bytes) -> bool:
-    text = data.decode("utf-8").strip().lstrip("#").strip()
+    try:
+        text = data.decode("utf-8")
+    except UnicodeError:
+        return False
+    text = text.strip().lstrip("#").strip()
     return text.lower() == _DRAFT_TEXT.lower()
 
 

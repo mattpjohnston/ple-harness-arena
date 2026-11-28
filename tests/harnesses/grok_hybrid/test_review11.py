@@ -13,7 +13,7 @@ from typing import Any
 from ple_arena.harnesses.grok_hybrid import HARNESS
 from ple_arena.harnesses.grok_hybrid.catalogue import CatalogueTool, prune_catalogue, search_hits
 from ple_arena.harnesses.grok_hybrid.checkpoint import BaselineCheckpoint
-from ple_arena.harnesses.grok_hybrid.cross_check import deliverable_paths, run_cross_check
+from ple_arena.harnesses.grok_hybrid.cross_check import cross_check_applies, deliverable_paths, run_cross_check
 from ple_arena.harnesses.grok_hybrid.gate import _pin_search
 from ple_arena.harnesses.grok_hybrid.heartbeat import (
     ABANDON_SEC,
@@ -516,6 +516,44 @@ def test_public_names_stay_unique_and_browse_pages_are_not_pinned() -> None:
     assert pinned == {"mcp_apps__sheets_read"}
     _pin_search(search_hits([sheet, dash], "weather"), pinned)
     assert pinned == {"mcp_apps__sheets_read"}
+
+
+def test_cross_check_does_not_overwrite_office_binaries(tmp_path: Path) -> None:
+    instruction = "[cross-check]\nDeliverable: /app/book.xlsx\nDeliverable: /app/memo.docx\n"
+    assert cross_check_applies(instruction) is False
+    xlsx = b"PK\x03\x04xlsx-bytes"
+    docx = b"PK\x03\x04docx-bytes"
+    (tmp_path / "book.xlsx").write_bytes(xlsx)
+    (tmp_path / "memo.docx").write_bytes(docx)
+    task = TaskMessage(instruction=instruction, workdir="/app")
+    reply = ModelReply(content="# Calculation\n\nCross-check draft.\n", input_tokens=1, output_tokens=1)
+    asyncio.run(HARNESS.run(task, LocalBridge(tmp_path, task), _Model([reply] * 24), FakeClock()))
+    assert (tmp_path / "book.xlsx").read_bytes() == xlsx
+    assert (tmp_path / "memo.docx").read_bytes() == docx
+
+
+def test_zero_budget_writes_nothing_and_a_failed_draft_is_an_outcome(tmp_path: Path) -> None:
+    task = TaskMessage(instruction="Write: /app/note.md\n", workdir="/app")
+    stopped = asyncio.run(HARNESS.run(task, LocalBridge(tmp_path, task), _Model([]), FakeClock(budget_sec=0)))
+    assert isinstance(stopped, Outcome)
+    assert not any(tmp_path.rglob("*"))
+
+    class _RejectWrite(LocalBridge):
+        async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
+            del path, content, append
+            return False
+
+    tight = TaskMessage(instruction="Write: /app/note.md\n", workdir="/app")
+    failed = asyncio.run(HARNESS.run(tight, _RejectWrite(tmp_path, tight), _Model([]), FakeClock()))
+    assert failed.error is not None
+    assert not (tmp_path / ".diagnostics").exists()
+
+
+def test_truncated_ifc_does_not_crash_the_baseline_commit() -> None:
+    raw = b"ISO-10303-21;\n" + (b"A" * PROTOCOL_READ_LIMIT) + b"\xc3"
+    checkpoint = BaselineCheckpoint(("column.ifc",), 5400)
+    checkpoint.commit("column.ifc", raw)
+    assert checkpoint.sealed()
 
 
 def _docx_text(path: Path) -> str:

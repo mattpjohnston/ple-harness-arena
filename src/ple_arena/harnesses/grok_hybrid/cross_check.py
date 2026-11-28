@@ -38,7 +38,7 @@ _EXEC_CAP_SEC = 30
 _SCRIPT_BYTES = 100_000
 
 _OPT_IN = re.compile(r"(?im)^\s*\[cross-check\]\s*$")
-_RENDER_SUFFIXES = frozenset({".md", ".txt", ".csv", ".json", ".yaml", ".yml", ".docx", ".xlsx"})
+_RENDER_SUFFIXES = frozenset({".md", ".txt", ".csv", ".json", ".yaml", ".yml"})
 _DELIVERABLE_LINE = re.compile(r"(?i)^\s*(?:deliverables?|write|output|save)\s*[:=]\s*(.+?)\s*$")
 _PATH = re.compile(
     r"(?<![\w./-])((?:/[\w.-]+)+|(?:[\w.-]+/)*[\w.-]+\.(?:md|txt|csv|json|yaml|yml|docx|xlsx|pdf|ifc|pptx))\b"
