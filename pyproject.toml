@@ -8,7 +8,15 @@ license = "Apache-2.0"
 dependencies = []
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.8", "ty>=0.0.1a1"]
+dev = [
+    "openpyxl>=3.1.5",
+    "pytest>=8",
+    "python-docx>=1.2.0",
+    "python-pptx>=1.0.2",
+    "ruff>=0.8",
+    "ty>=0.0.1a1",
+    "xlsxwriter>=3.3.4",
+]
 ledger_verified = ["sympy>=1.12"]
 
 [build-system]

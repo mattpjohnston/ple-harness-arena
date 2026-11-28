@@ -13,6 +13,11 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
+import xlsxwriter
+from docx import Document
+from openpyxl import Workbook
+from pptx import Presentation
+from pptx.util import Inches
 
 from ple_arena.harnesses.ledger_verified import HARNESS
 from ple_arena.harnesses.ledger_verified.harness import (
@@ -1869,6 +1874,282 @@ def test_every_cell_is_visible(tmp_path: Path) -> None:
     assert "objective is not positive: -1" in detail or "equation residual failed: 1 - 2" in detail
 
 
+def _gate(path: str, *, code: bool = False) -> str:
+    lines = [f"deliverable: {path}", "unit: stress MPa", "residual: required"]
+    if code:
+        lines.append("code: phiMn 0 1")
+    return "\n".join(lines) + "\n"
+
+
+def _blob_reply(path: str, blob: bytes) -> ModelReply:
+    return _binary_reply(path, base64.b64encode(blob).decode("ascii"))
+
+
+def _docx_paragraphs(equation: str) -> bytes:
+    document = Document()
+    document.add_paragraph("stress=250 MPa")
+    document.add_paragraph(equation)
+    document.add_paragraph("objective: 0.40")
+    buf = io.BytesIO()
+    document.save(buf)
+    blob = buf.getvalue()
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        assert package.read("word/document.xml").lstrip().startswith(b"<?xml")
+        assert "docProps/thumbnail.jpeg" in package.namelist()
+    return blob
+
+
+def _openpyxl_paragraphs(equation: str) -> bytes:
+    book = Workbook()
+    sheet = book.active
+    assert sheet is not None
+    sheet["A1"] = "stress=250 MPa"
+    sheet["A2"] = equation
+    sheet["A3"] = "objective: 0.40"
+    buf = io.BytesIO()
+    book.save(buf)
+    return buf.getvalue()
+
+
+def _xlsx_paragraphs(equation: str) -> bytes:
+    buf = io.BytesIO()
+    book = xlsxwriter.Workbook(buf, {"in_memory": True})
+    sheet = book.add_worksheet()
+    for index, line in enumerate(("stress=250 MPa", equation, "objective: 0.40")):
+        sheet.write(index, 0, line)
+    book.close()
+    blob = buf.getvalue()
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        assert package.read("xl/sharedStrings.xml").startswith(b"<?xml")
+        assert package.read("xl/worksheets/sheet1.xml").startswith(b"<?xml")
+    return blob
+
+
+def _pptx_paragraphs(equation: str) -> bytes:
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    frame = slide.shapes.add_textbox(Inches(0.5), Inches(0.5), Inches(8), Inches(3)).text_frame
+    frame.text = "stress=250 MPa"
+    frame.add_paragraph().text = equation
+    frame.add_paragraph().text = "objective: 0.40"
+    buf = io.BytesIO()
+    deck.save(buf)
+    blob = buf.getvalue()
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        part = next(
+            name for name in package.namelist() if name.startswith("ppt/slides/slide") and name.endswith(".xml")
+        )
+        assert package.read(part).lstrip().startswith(b"<?xml")
+    return blob
+
+
+def _html_paragraphs(equation: str) -> bytes:
+    return (
+        f"<!DOCTYPE html><html><body><p>stress=250 MPa</p><p>{equation}</p><p>objective: 0.40</p></body></html>"
+    ).encode()
+
+
+def _office_pair(tmp_path: Path, name: str, path: str, bad: bytes, good: bytes) -> None:
+    work = tmp_path / name
+    work.mkdir()
+    outcome, _bridge, model = _run(work, _gate(path), [_blob_reply(path, bad)] * MODEL_TURN_CAP + [_spare()])
+    assert outcome.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+    sealed_dir = tmp_path / f"{name}-legit"
+    sealed_dir.mkdir()
+    sealed, _bridge, model = _run(sealed_dir, _gate(path), [_blob_reply(path, good), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+
+
+def test_a_real_office_paragraph_is_not_glued(tmp_path: Path) -> None:
+    bad = "equation: 1 - 2"
+    good = "equation: 100/400 - 1/4"
+    _office_pair(tmp_path, "docx", "/app/out/n.docx", _docx_paragraphs(bad), _docx_paragraphs(good))
+    _office_pair(tmp_path, "xlsx", "/app/out/n.xlsx", _openpyxl_paragraphs(bad), _openpyxl_paragraphs(good))
+    _office_pair(tmp_path, "shared", "/app/out/n.xlsx", _xlsx_paragraphs(bad), _xlsx_paragraphs(good))
+    _office_pair(tmp_path, "pptx", "/app/out/n.pptx", _pptx_paragraphs(bad), _pptx_paragraphs(good))
+    _office_pair(tmp_path, "html", "/app/out/n.html", _html_paragraphs(bad), _html_paragraphs(good))
+
+
+def test_a_label_colon_does_not_make_the_input_a_deliverable(tmp_path: Path) -> None:
+    instruction = "Input: /app/spec.md\nOutput: /app/out/report.md\nunit: stress MPa\nresidual: required\n"
+    spec = ToolCall(
+        "s",
+        "write_file",
+        json.dumps({"path": "/app/spec.md", "content": "equation: 1 - 2\nobjective: 0.10\n"}),
+    )
+    outcome, _bridge, _model = _run(
+        tmp_path,
+        instruction,
+        [_reply(proof(objective="0.90"), "/app/out/report.md", finish=True, extra=(spec,))],
+    )
+    assert outcome.error is None
+    assert "Best objective: 0.9" in outcome.final_message
+    assert "/app/spec.md" not in outcome.final_message
+    work = tmp_path / "objective"
+    work.mkdir()
+    labeled = ToolCall("s", "write_file", json.dumps({"path": "/app/spec.md", "content": "objective: 0.10\n"}))
+    outcome, _bridge, _model = _run(
+        work,
+        instruction,
+        [_reply(proof(objective="0.90"), "/app/out/report.md", finish=True, extra=(labeled,))],
+    )
+    assert outcome.error is None
+    assert "Best objective: 0.9" in outcome.final_message
+    assert "/app/spec.md" not in outcome.final_message
+
+
+def test_an_absolute_wheel_link_is_refused(tmp_path: Path) -> None:
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    (wheels / "proof.whl").write_bytes(b"WHEEL-BYTES")
+    for link in ("/tmp/.wheels", "/tmp/.wheels/proof.whl"):
+        victim = {"data": b"keep-me"}
+        files: dict[str, bytes] = {}
+        task = TaskMessage(instruction="deliverable: /app/out/design.md\n")
+        outcome = asyncio.run(
+            LedgerVerifiedHarness(wheel_source=wheels).run(
+                task,
+                _AbsoluteBridge({link}, victim, files),
+                ScriptedModel([_reply("objective: 0.40\n", finish=True)]),
+                FakeClock(),
+            )
+        )
+        assert outcome.error is None
+        assert victim["data"] == b"keep-me"
+        assert files["/app/out/design.md"] == b"objective: 0.40\n"
+
+
+def test_a_wrapped_cell_is_visible(tmp_path: Path) -> None:
+    def body(equation: str, *, declared: bool) -> str:
+        row = (
+            "<w:tr>"
+            f"<w:ins><w:tc><w:p><w:r><w:t>{equation}</w:t></w:r></w:p></w:tc></w:ins>"
+            "<w:sdt><w:sdtContent><w:tc><w:p><w:r><w:t>objective: 0.40</w:t></w:r></w:p></w:tc></w:sdtContent></w:sdt>"
+            "<w:customXml><w:tc><w:p><w:r><w:t>stress=250 MPa</w:t></w:r></w:p></w:tc></w:customXml>"
+            "</w:tr>"
+        )
+        if not declared:
+            return row
+        return (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f"<w:body><w:tbl>{row}</w:tbl></w:body></w:document>"
+        )
+
+    path = "/app/out/n.docx"
+    for name, declared in (("fragment", False), ("declared", True)):
+        work = tmp_path / name
+        work.mkdir()
+        blob = _ooxml("docx", body("equation: 1 - 2", declared=declared))
+        outcome, _bridge, model = _run(work, _gate(path), [_blob_reply(path, blob)] * MODEL_TURN_CAP + [_spare()])
+        assert outcome.error == "gate failed; refused done"
+        assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+        legit = tmp_path / f"{name}-legit"
+        legit.mkdir()
+        blob = _ooxml("docx", body("equation: 100/400 - 1/4", declared=declared))
+        sealed, _bridge, model = _run(legit, _gate(path), [_blob_reply(path, blob), _spare()])
+        assert len(model.calls) == 1
+        assert sealed.error is None
+
+
+def _docx_table(value: str, *, poison: bool) -> bytes:
+    document = Document()
+    table = document.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "phiMn"
+    table.cell(0, 1).text = "note"
+    table.cell(1, 0).text = value
+    table.cell(1, 1).text = "ok"
+    document.add_paragraph("stress=250 MPa")
+    document.add_paragraph("equation: 100/400 - 1/4")
+    document.add_paragraph("objective: 0.40")
+    if poison:
+        document.add_paragraph("left\rright")
+        document.add_paragraph("z" * 200_000)
+    buf = io.BytesIO()
+    document.save(buf)
+    blob = buf.getvalue()
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        assert "docProps/thumbnail.jpeg" in package.namelist()
+    return blob
+
+
+def test_a_real_docx_table_ignores_the_thumbnail(tmp_path: Path) -> None:
+    path = "/app/out/n.docx"
+    outcome, _bridge, model = _run(
+        tmp_path,
+        _gate(path, code=True),
+        [_blob_reply(path, _docx_table("1.5", poison=True))] * MODEL_TURN_CAP + [_spare()],
+    )
+    assert outcome.error == "gate failed; refused done"
+    detail = model.calls[1][1]["content"]
+    assert "phiMn=1.5 outside [0, 1]" in detail
+    assert "column phiMn missing" not in detail
+    work = tmp_path / "legit"
+    work.mkdir()
+    sealed, _bridge, model = _run(
+        work, _gate(path, code=True), [_blob_reply(path, _docx_table("0.90", poison=False)), _spare()]
+    )
+    assert len(model.calls) == 1
+    assert sealed.error is None
+
+
+def _xlsx_code(value: float) -> bytes:
+    buf = io.BytesIO()
+    book = xlsxwriter.Workbook(buf, {"in_memory": True})
+    sheet = book.add_worksheet()
+    sheet.write(0, 0, "phiMn")
+    sheet.write(0, 1, "note")
+    sheet.write(1, 0, value)
+    sheet.write(1, 1, "ok")
+    sheet.write(2, 0, "stress=250 MPa")
+    sheet.write(3, 0, "equation: 100/400 - 1/4")
+    sheet.write(4, 0, "objective: 0.40")
+    book.close()
+    blob = buf.getvalue()
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        shared = package.read("xl/sharedStrings.xml")
+        assert shared.startswith(b"<?xml")
+        assert b"phiMn" in shared
+        assert b't="s"' in package.read("xl/worksheets/sheet1.xml")
+    return blob
+
+
+def test_a_shared_string_header_is_the_column(tmp_path: Path) -> None:
+    path = "/app/out/n.xlsx"
+    outcome, _bridge, model = _run(
+        tmp_path,
+        _gate(path, code=True),
+        [_blob_reply(path, _xlsx_code(1.5))] * MODEL_TURN_CAP + [_spare()],
+    )
+    assert outcome.error == "gate failed; refused done"
+    detail = model.calls[1][1]["content"]
+    assert "phiMn=1.5 outside [0, 1]" in detail
+    assert "column phiMn missing" not in detail
+    work = tmp_path / "legit"
+    work.mkdir()
+    sealed, _bridge, model = _run(work, _gate(path, code=True), [_blob_reply(path, _xlsx_code(0.90)), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+
+
+def test_html_text_between_cells_stays_visible(tmp_path: Path) -> None:
+    path = "/app/out/n.html"
+    bad = "<tr><td>phiMn</td> equation: 1 - 2 <td>note</td></tr>\nstress=250 MPa\nobjective: 0.40\n"
+    outcome, _bridge, model = _run(
+        tmp_path, _gate(path), [_reply(bad, path, finish=True)] * MODEL_TURN_CAP + [_spare()]
+    )
+    assert outcome.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+    work = tmp_path / "legit"
+    work.mkdir()
+    good = "<tr><td>phiMn</td> equation: 100/400 - 1/4 <td>note</td></tr>\nstress=250 MPa\nobjective: 0.40\n"
+    sealed, _bridge, model = _run(work, _gate(path), [_reply(good, path, finish=True), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+
+
 class _StorageBridge:
     def __init__(self, storage: Path) -> None:
         self.storage = str(storage)
@@ -2140,3 +2421,48 @@ def _pdf_indirect(payload: bytes) -> bytes:
     if len(body) < 64:
         body += b" " * (64 - len(body))
     return body
+
+
+class _AbsoluteBridge:
+    def __init__(self, links: set[str], victim: dict[str, bytes], files: dict[str, bytes]) -> None:
+        self.links = links
+        self.victim = victim
+        self.files = files
+        self.logs: list[str] = []
+
+    async def exec(self, command: str, timeout_sec: int | None = None) -> ExecResult:
+        del timeout_sec
+        match = re.search(r"test -L (\S+)", command)
+        if match is None:
+            return ExecResult(0, "")
+        probed = match.group(1).strip("'\"")
+        linked = probed in self.links or any(probed.startswith(f"{link}/") for link in self.links)
+        return ExecResult(0 if linked else 1, "")
+
+    async def read_file(self, path: str) -> bytes | None:
+        return self.files.get(path)
+
+    async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
+        del append
+        if any(path == link or path.startswith(f"{link}/") for link in self.links):
+            self.victim["data"] = content
+            return True
+        self.files[path] = content
+        return True
+
+    async def http(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+        timeout_sec: int | None = None,
+    ) -> HttpResult:
+        del method, url, headers, body, timeout_sec
+        return HttpResult(ok=False, error="no")
+
+    async def log(self, text: str) -> None:
+        self.logs.append(text)
+
+    async def usage(self, model: str | None, input_tokens: int, output_tokens: int, cache_read_tokens: int = 0) -> None:
+        del model, input_tokens, output_tokens, cache_read_tokens

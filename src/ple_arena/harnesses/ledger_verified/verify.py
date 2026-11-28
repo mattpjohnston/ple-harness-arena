@@ -284,7 +284,13 @@ def deliverable_text(path: str, data: bytes) -> str:
         members = _zip_members(data)
         if members is None:
             return ""
-        return "\n".join(_markup_text(item.decode("utf-8", errors="replace"), xml=True) for item in members.values())
+        strings = _shared_strings(members) if suffix == ".xlsx" else ()
+        parts = [
+            _markup_text(item.decode("utf-8", errors="replace"), xml=True, strings=strings)
+            for name, item in members.items()
+            if _xml_member(name, item)
+        ]
+        return "\n".join(part for part in parts if part)
     if suffix == ".pdf":
         return _pdf_visible(_pdf_text(data))
     try:
@@ -304,6 +310,7 @@ class _HtmlCells(HTMLParser):
         self.row: list[str] | None = None
         self.row_text: list[str] = []
         self.cell: list[str] | None = None
+        self.buf: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         del attrs
@@ -319,25 +326,32 @@ class _HtmlCells(HTMLParser):
             self._close_cell()
         elif name in _ROW_TAGS:
             self._close_row()
+        elif name in _BREAK_TAGS and self.cell is None and self.row is None:
+            self._flush_buf()
 
     def handle_data(self, data: str) -> None:
         if self.cell is not None:
             self.cell.append(data)
         elif self.row is not None:
             self.row_text.append(data)
-        elif data.strip():
-            self.loose.append(data)
+        else:
+            self.buf.append(data)
 
     def close(self) -> None:
         super().close()
         self._close_row()
+        self._flush_buf()
 
     def _open(self, name: str, *, empty: bool) -> None:
         if name in _BREAK_TAGS:
             if self.cell is not None:
                 self.cell.append("\n")
+            elif self.row is None:
+                self._flush_buf()
             return
         if name in _ROW_TAGS:
+            if self.cell is None:
+                self._flush_buf()
             self._close_row()
             if not empty:
                 self.row = []
@@ -353,6 +367,12 @@ class _HtmlCells(HTMLParser):
         else:
             self.cell = []
 
+    def _flush_buf(self) -> None:
+        text = "".join(self.buf).strip()
+        self.buf = []
+        if text:
+            self.loose.append(text)
+
     def _close_cell(self) -> None:
         if self.cell is None or self.row is None:
             return
@@ -364,20 +384,26 @@ class _HtmlCells(HTMLParser):
         if self.row is not None:
             if self.row:
                 self.rows.append(self.row)
-            elif any(chunk.strip() for chunk in self.row_text):
-                self.loose.append("".join(self.row_text))
+            text = "".join(self.row_text).strip()
+            if text:
+                self.loose.append(text)
         self.row = None
         self.row_text = []
 
 
-def _markup_text(text: str, *, xml: bool) -> str:
+_XML_DECL = re.compile(r"<\?xml[^?]*\?>", re.IGNORECASE)
+_BLOCK_TAGS = frozenset({"p", "li"})
+_CSV_LIMIT = 131072
+
+
+def _markup_text(text: str, *, xml: bool, strings: tuple[str, ...] = ()) -> str:
     if xml:
         try:
-            root = ElementTree.fromstring(_xml_fragment(text))
+            root = _parse_xml(text)
         except ElementTree.ParseError:
             rows, loose = _html_rows(text)
         else:
-            rows, loose = _xml_rows(root)
+            rows, loose = _xml_rows(root, strings)
     else:
         rows, loose = _html_rows(text)
     return _join_cells(rows, loose)
@@ -387,7 +413,15 @@ def _html_rows(text: str) -> tuple[list[list[str]], str]:
     parser = _HtmlCells()
     parser.feed(text)
     parser.close()
-    return parser.rows, "".join(parser.loose)
+    return parser.rows, "\n".join(parser.loose)
+
+
+def _parse_xml(text: str) -> ElementTree.Element:
+    stripped = _XML_DECL.sub("", text.lstrip("\ufeff"), count=1).lstrip()
+    try:
+        return ElementTree.fromstring(stripped)
+    except ElementTree.ParseError:
+        return ElementTree.fromstring(_xml_fragment(stripped))
 
 
 def _xml_fragment(text: str) -> str:
@@ -396,33 +430,98 @@ def _xml_fragment(text: str) -> str:
     return f"<root {decls}>{text}</root>"
 
 
-def _xml_rows(root: ElementTree.Element) -> tuple[list[list[str]], str]:
+def _xml_member(name: str, data: bytes) -> bool:
+    lowered = name.lower()
+    if lowered.endswith((".jpeg", ".jpg", ".png", ".gif", ".bin", ".emf", ".wmf", ".tiff", ".bmp", ".webp")):
+        return False
+    return b"\x00" not in data[:4096]
+
+
+def _shared_strings(members: dict[str, bytes]) -> tuple[str, ...]:
+    found: list[str] = []
+    for name, data in members.items():
+        if not name.lower().endswith("sharedstrings.xml") or not _xml_member(name, data):
+            continue
+        try:
+            root = _parse_xml(data.decode("utf-8", errors="replace"))
+        except ElementTree.ParseError:
+            continue
+        for node in root.iter():
+            if _local(node.tag) == "si":
+                found.append(_element_text(node).strip())
+    return tuple(found)
+
+
+def _xml_rows(root: ElementTree.Element, strings: tuple[str, ...]) -> tuple[list[list[str]], str]:
     rows: list[list[str]] = []
     loose: list[str] = []
-    if root.text and root.text.strip():
-        loose.append(root.text)
-    for child in list(root):
-        _xml_walk(child, rows, loose)
+    _xml_walk(root, rows, loose, strings)
     return rows, "\n".join(loose)
 
 
-def _xml_walk(node: ElementTree.Element, rows: list[list[str]], loose: list[str]) -> None:
+def _xml_walk(node: ElementTree.Element, rows: list[list[str]], loose: list[str], strings: tuple[str, ...]) -> None:
     name = _local(node.tag)
     if name in _ROW_TAGS:
-        cells = [_element_text(child) for child in list(node) if _local(child.tag) in _CELL_TAGS]
+        cells = _row_cells(node, strings)
         if cells:
             rows.append(cells)
         elif node.text and node.text.strip():
-            loose.append(node.text)
+            loose.append(node.text.strip())
         if node.tail and node.tail.strip():
-            loose.append(node.tail)
+            loose.append(node.tail.strip())
+        return
+    if name in _BLOCK_TAGS:
+        text = _element_text(node).strip()
+        if text:
+            loose.append(text)
+        if node.tail and node.tail.strip():
+            loose.append(node.tail.strip())
         return
     if node.text and node.text.strip():
-        loose.append(node.text)
+        loose.append(node.text.strip())
     for child in list(node):
-        _xml_walk(child, rows, loose)
+        _xml_walk(child, rows, loose, strings)
     if node.tail and node.tail.strip():
-        loose.append(node.tail)
+        loose.append(node.tail.strip())
+
+
+def _row_cells(node: ElementTree.Element, strings: tuple[str, ...]) -> list[str]:
+    cells: list[str] = []
+
+    def walk(element: ElementTree.Element) -> None:
+        for child in list(element):
+            if _local(child.tag) in _CELL_TAGS:
+                cells.append(_cell_text(child, strings))
+            else:
+                walk(child)
+
+    walk(node)
+    return cells
+
+
+def _cell_text(cell: ElementTree.Element, strings: tuple[str, ...]) -> str:
+    if _attr(cell, "t") == "s" and strings:
+        try:
+            index = int(_value_text(cell))
+        except ValueError:
+            return _element_text(cell)
+        if 0 <= index < len(strings):
+            return strings[index]
+    return _element_text(cell)
+
+
+def _value_text(cell: ElementTree.Element) -> str:
+    for node in cell.iter():
+        if _local(node.tag) == "v" and node.text:
+            return node.text.strip()
+    return ""
+
+
+def _attr(node: ElementTree.Element, name: str) -> str | None:
+    for key, value in node.attrib.items():
+        if _local(key) == name:
+            return value
+    return None
 
 
 def _element_text(node: ElementTree.Element) -> str:
@@ -731,8 +830,6 @@ def _clause_break(instruction: str, pos: int) -> bool:
     if char in ";\n":
         return True
     nxt = instruction[pos + 1] if pos + 1 < len(instruction) else ""
-    if char == ":":
-        return nxt == "" or nxt.isspace()
     if char not in ".!?":
         return False
     if char == "." and instruction[max(0, pos - 4) : pos + 1].lower().endswith(_ABBREV):
@@ -981,11 +1078,17 @@ def _column_values(path: str, rows: list[list[str]], need: CodeNeed) -> Failure 
 
 
 def _table(text: str, column: str) -> list[list[str]] | None:
-    try:
-        parsed = list(csv.reader(io.StringIO(text)))
-    except csv.Error:
-        return None
-    rows = [[cell.strip() for cell in row] for row in parsed]
+    rows: list[list[str]] = []
+    for line in text.splitlines():
+        if len(line) > _CSV_LIMIT:
+            continue
+        try:
+            parsed = next(csv.reader([line]), None)
+        except csv.Error:
+            continue
+        if not parsed:
+            continue
+        rows.append([cell.strip() for cell in parsed])
     for index, cells in enumerate(rows):
         if column not in cells or len(cells) < 2:
             continue

@@ -471,14 +471,28 @@ def _safe_command(command: str) -> str | None:
 
 
 async def _dest_is_symlink(bridge: Bridge, path: str, logical: str | None = None) -> bool:
-    relative = _bridge_relative(path, logical or "/app")
+    raw = path.replace("\\", "/")
+    if not raw.startswith("/"):
+        raw = f"/{raw}"
+    probes = [raw]
+    mapped = _bridge_relative(raw, logical or "/app")
+    if mapped and mapped not in probes:
+        probes.append(mapped)
+    for probe in probes:
+        if await _linked_components(bridge, probe):
+            return True
+    return False
+
+
+async def _linked_components(bridge: Bridge, probe: str) -> bool:
+    absolute = probe.startswith("/")
     cursor = ""
-    for part in relative.split("/"):
+    for part in probe.split("/"):
         if part in ("", "."):
             continue
         if part == "..":
             return True
-        cursor = f"{cursor}/{part}" if cursor else part
+        cursor = f"{cursor}/{part}" if absolute or cursor else part
         if await _bridge_link(bridge, cursor):
             return True
     return False
