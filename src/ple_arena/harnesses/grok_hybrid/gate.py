@@ -26,6 +26,7 @@ from ple_arena.harnesses.grok_hybrid.runtime import (
     task_shell,
     write_chunked,
 )
+from ple_arena.harnesses.grok_hybrid.toolbelt import _forbidden, missing_solver_module, stage_named_packages
 from ple_arena.harnesses.grok_hybrid.verify import Kind, Verification, verify_bytes
 from ple_arena.interface import Bridge, Clock, ModelClient, ModelReply, Outcome, TaskMessage, ToolCall
 
@@ -173,7 +174,9 @@ async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient,
         ordinary = [call for call in reply.tool_calls if call.name != "finish"]
         finishes = [call for call in reply.tool_calls if call.name == "finish"]
         for call in ordinary:
-            text, checks = await _dispatch_tool(bridge, task, checks, trusted, call, input_paths=input_paths)
+            text, checks = await _dispatch_tool(
+                bridge, task, checks, trusted, call, clock=clock, input_paths=input_paths
+            )
             messages.append(_tool_result(call.id, text))
         if not finishes:
             continue
@@ -367,7 +370,7 @@ async def _evaluate_check(bridge: Bridge, spec: CheckSpec, trusted: TrustedLimit
 
 def _deliverable_report(path: str, raw: bytes) -> Report:
     suffix = Path(path).suffix.lower()
-    if len(raw) >= PROTOCOL_READ_LIMIT and _capped_magic(suffix, raw):
+    if len(raw) >= PROTOCOL_READ_LIMIT and (_capped_magic(suffix, raw) or _capped_text(suffix, raw)):
         return Report.from_findings((Finding("open", True, "read_file capped the file"),))
     if suffix == ".xlsx":
         draft = draft_bytes(suffix)
@@ -378,6 +381,34 @@ def _deliverable_report(path: str, raw: bytes) -> Report:
         kind: Kind = "pdf" if suffix == ".pdf" else "ifc"
         return _from_verification(verify_bytes(kind, raw))
     return check_deliverable_bytes(suffix, raw)
+
+
+def _capped_text(suffix: str, raw: bytes) -> bool:
+    if suffix not in {".json", ".csv", ".md", ".txt"}:
+        return False
+    text = _decode_capped(raw).strip()
+    if not text:
+        return False
+    return not _capped_draft(suffix, text)
+
+
+def _capped_draft(suffix: str, text: str) -> bool:
+    if suffix in {".md", ".txt"}:
+        return text.lstrip("#").strip().lower() == "draft pending diagnostic review."
+    if suffix == ".json":
+        return text == '{"status":"draft"}'
+    if suffix == ".csv":
+        return text.replace(" ", "") in {"item,value\npending,0", "item,value\r\npending,0"}
+    return False
+
+
+def _decode_capped(raw: bytes) -> str:
+    end = len(raw)
+    while end > 0 and raw[end - 1] & 0xC0 == 0x80:
+        end -= 1
+    if end > 0 and raw[end - 1] >= 0xC0:
+        end -= 1
+    return raw[:end].decode("utf-8")
 
 
 def _capped_magic(suffix: str, raw: bytes) -> bool:
@@ -486,6 +517,7 @@ async def _dispatch_tool(
     trusted: TrustedLimits,
     call: ToolCall,
     *,
+    clock: Clock,
     input_paths: frozenset[str],
 ) -> tuple[str, tuple[CheckSpec, ...]]:
     kind = _TOOL_KINDS.get(call.name)
@@ -496,7 +528,7 @@ async def _dispatch_tool(
     if call.name == "read_file":
         return await _read_tool(bridge, call), checks
     if call.name == "exec":
-        return await _exec_tool(bridge, task, call), checks
+        return await _exec_tool(bridge, task, clock, call), checks
     return f"unknown tool {call.name}", checks
 
 
@@ -558,11 +590,19 @@ async def _read_tool(bridge: Bridge, call: ToolCall) -> str:
     return text
 
 
-async def _exec_tool(bridge: Bridge, task: TaskMessage, call: ToolCall) -> str:
+async def _exec_tool(bridge: Bridge, task: TaskMessage, clock: Clock, call: ToolCall) -> str:
     command = _object_args(call).get("command")
     if not isinstance(command, str) or not command.strip():
         return "exec needs a command"
     result = await bridge.exec(task_shell(command), timeout_sec=task.limits.exec_timeout_sec)
+    missing = missing_solver_module(result.output)
+    if (
+        result.exit_code != 0
+        and missing
+        and not _forbidden(task.instruction, missing)
+        and await stage_named_packages(bridge, task, clock, (missing,))
+    ):
+        result = await bridge.exec(task_shell(command), timeout_sec=task.limits.exec_timeout_sec)
     body = result.output
     if len(body) > _READ_CAP:
         body = body[:_READ_CAP] + "\ntruncated"

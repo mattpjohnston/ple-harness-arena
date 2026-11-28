@@ -11,8 +11,8 @@ from xml.etree import ElementTree
 
 from .report import Finding, Report
 
-_MAX_MEMBERS = 64
-_MAX_MEMBER_BYTES = 2_000_000
+_MAX_MEMBERS = 512
+_MAX_MEMBER_BYTES = 32_000_000
 _CONTENT_TYPES = "[Content_Types].xml"
 _DOCX_MAIN = "word/document.xml"
 _XLSX_WORKBOOK = "xl/workbook.xml"

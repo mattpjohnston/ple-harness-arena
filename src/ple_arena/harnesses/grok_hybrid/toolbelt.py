@@ -28,17 +28,17 @@ _CUES = (
     (
         "pulp",
         re.compile(
-            r"(?i)(?<!wood )\bpulp\b|\blinear programs?\b|\binteger programs?\b|\bmixed[- ]integer\b|\bilp\b|\bmip\b"
+            r"(?i)(?<!wood )\bpulp\b|\blinear programs?\b|\binteger programs?\b|"
+            r"\b(?:linear|integer)\s+programming\b|\bmixed[- ]integer\b|\bilp\b|\bmip\b|\blp\b"
         ),
     ),
     ("shapely", re.compile(r"(?i)\bshapely\b|\bpolygons?\b|\bmultipolygons?\b|\blinestrings?\b")),
     ("pypdf", re.compile(r"(?i)\bpypdf\b|\.pdf\b")),
     ("openpyxl", re.compile(r"(?i)\bopenpyxl\b|\.xlsx\b")),
 )
-_NEGATION = re.compile(
-    r"(?i)not installed|do not import|don't import|do not use|don't use|must not import|cannot import|without\b"
-)
-_SENTENCE = re.compile(r"[.!?\n]+")
+_NEGATION = re.compile(r"(?i)not installed|do not\b|don't\b|must not import|cannot import|can't import")
+_SENTENCE = re.compile(r"(?<=[.!?])(?:\s+|$)|\n+")
+_MISSING_MODULE = re.compile(r"No module named ['\"]([^'\"]+)['\"]")
 
 _ROOT = Path(__file__).resolve().parent / "toolbelt"
 _PINS = _ROOT / "pins.json"
@@ -140,7 +140,11 @@ def wheels_for(tag: str, packages: tuple[str, ...]) -> list[dict[str, object]]:
 
 
 async def stage_solver_wheels(bridge: Bridge, task: TaskMessage, clock: Clock) -> bool:
-    prepared = await _prepare_stage(bridge, task, clock)
+    return await stage_named_packages(bridge, task, clock, packages_needed(task.instruction))
+
+
+async def stage_named_packages(bridge: Bridge, task: TaskMessage, clock: Clock, packages: tuple[str, ...]) -> bool:
+    prepared = await _prepare_stage(bridge, task, clock, packages)
     if isinstance(prepared, str):
         if prepared:
             await bridge.log(prepared)
@@ -152,8 +156,21 @@ async def stage_solver_wheels(bridge: Bridge, task: TaskMessage, clock: Clock) -
     return True
 
 
-async def _prepare_stage(bridge: Bridge, task: TaskMessage, clock: Clock) -> tuple[list[Path], int] | str:
-    packages = packages_needed(task.instruction)
+def missing_solver_module(output: str) -> str | None:
+    if "ModuleNotFoundError" not in output:
+        return None
+    match = _MISSING_MODULE.search(output)
+    if match is None:
+        return None
+    name = match.group(1).split(".", 1)[0]
+    if name in SOLVER_PACKAGES:
+        return name
+    return None
+
+
+async def _prepare_stage(
+    bridge: Bridge, task: TaskMessage, clock: Clock, packages: tuple[str, ...]
+) -> tuple[list[Path], int] | str:
     timeout_sec = _timeout(clock, task)
     if not packages:
         return ""
@@ -213,7 +230,12 @@ def import_check_command() -> str:
 
 def _forbidden(instruction: str, name: str) -> bool:
     named = re.compile(rf"(?i)\b{re.escape(name)}\b")
-    return any(named.search(sentence) and _NEGATION.search(sentence) for sentence in _SENTENCE.split(instruction))
+    without = re.compile(rf"(?i)without\s+(?:using\s+|importing\s+)?(?:that\s+module|{re.escape(name)})\b")
+    return any(
+        named.search(sentence) and (_NEGATION.search(sentence) or without.search(sentence))
+        for sentence in _SENTENCE.split(instruction)
+        if sentence.strip()
+    )
 
 
 async def _stage(bridge: Bridge, task: TaskMessage, wheels: list[Path], timeout_sec: int) -> bool:

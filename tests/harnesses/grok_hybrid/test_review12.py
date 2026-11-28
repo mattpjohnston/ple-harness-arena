@@ -90,6 +90,7 @@ def test_compound_units_and_slash_expressions() -> None:
 def test_many_sheet_workbook_opens() -> None:
     book = Workbook()
     book.active.title = "S1"
+    book.active["A1"] = 48
     for index in range(2, 62):
         book.create_sheet(f"S{index}")
     buffer = io.BytesIO()
@@ -284,8 +285,8 @@ def test_many_office_parts_and_capped_text_open(tmp_path: Path) -> None:
     truncated = b'{"note":"' + (b"a" * 10_000_000)
     capped = _deliverable_report("notes.json", truncated[:10_000_000])
     assert capped.ok, capped.findings[0].detail
-    markdown = b"# Notes\n" + (b"a" * 9_999_990) + b"\xe2"
-    text = _deliverable_report("notes.md", markdown[:10_000_000])
+    markdown = b"# Notes\n" + (b"a" * (10_000_000 - 9)) + b"\xe2"
+    text = _deliverable_report("notes.md", markdown)
     assert text.ok, text.findings[0].detail
 
 
@@ -324,7 +325,7 @@ def _import_then_finish() -> ScriptedModel:
                     ToolCall(
                         id="e1",
                         name="exec",
-                        arguments=json.dumps({"command": "python3 -c 'import pulp; print(pulp.__file__)'"}),
+                        arguments=json.dumps({"command": "python3 -S -c 'import pulp; print(pulp.__file__)'"}),
                     ),
                     ToolCall(
                         id="w1",

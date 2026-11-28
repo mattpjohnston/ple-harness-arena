@@ -16,7 +16,7 @@ def out_of_time(clock: Clock, margin_sec: float) -> bool:
 
 
 def task_shell(command: str) -> str:
-    return f"PYTHONPATH=.wheels/site${{PYTHONPATH:+:$PYTHONPATH}} {command}"
+    return f'export PYTHONPATH="$PWD/.wheels/site${{PYTHONPATH:+:$PYTHONPATH}}"\n{command}'
 
 
 async def report_usage(bridge: Bridge, reply: ModelReply) -> None:

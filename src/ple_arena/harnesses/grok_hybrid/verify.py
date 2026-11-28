@@ -11,7 +11,7 @@ import json
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import ifcopenshell
 from openpyxl import load_workbook
@@ -61,18 +61,36 @@ def _pdf(data: bytes) -> Verification:
     return Verification("pdf", True, f"{pages} pages")
 
 
+_DRAFT_CELL = "draft pending diagnostic review."
+
+
 def _xlsx(data: bytes) -> Verification:
     try:
         workbook = load_workbook(io.BytesIO(data), data_only=False, read_only=True)
     except Exception as exc:
         return Verification("xlsx", False, f"openpyxl could not open the file: {exc}")
     try:
-        names = list(workbook.sheetnames)
+        if not workbook.sheetnames:
+            return Verification("xlsx", False, "workbook has no sheets")
+        if not _xlsx_has_content(workbook):
+            return Verification("xlsx", False, "workbook is a placeholder")
     finally:
         workbook.close()
-    if not names:
-        return Verification("xlsx", False, "workbook has no sheets")
-    return Verification("xlsx", True, ",".join(names))
+    return Verification("xlsx", True, "workbook has values")
+
+
+def _xlsx_has_content(workbook: Any) -> bool:
+    for sheet in workbook.worksheets:
+        for row in sheet.iter_rows():
+            for cell in row:
+                value = cell.value
+                if value is None:
+                    continue
+                if isinstance(value, str) and value.startswith("="):
+                    return True
+                if str(value).strip().lower() != _DRAFT_CELL:
+                    return True
+    return False
 
 
 def _ifc(data: bytes) -> Verification:
