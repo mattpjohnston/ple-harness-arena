@@ -47,6 +47,9 @@ source = { editable = "." }
 constraint-ledger = [
     { name = "sympy" },
 ]
+ledger-voi = [
+    { name = "sympy" },
+]
 dev = [
     { name = "pytest" },
     { name = "ruff" },
@@ -57,6 +60,7 @@ dev = [
 
 [package.metadata.requires-dev]
 constraint-ledger = [{ name = "sympy" }]
+ledger-voi = [{ name = "sympy" }]
 dev = [
     { name = "pytest", specifier = ">=8" },
     { name = "ruff", specifier = ">=0.8" },
