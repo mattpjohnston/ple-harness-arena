@@ -2686,6 +2686,181 @@ def test_a_chartsheet_title_is_scored(tmp_path: Path) -> None:
     assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
 
 
+def _content_slide() -> bytes:
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[1])
+    slide.shapes.title.text = "stress=250 MPa"
+    for shape in slide.placeholders:
+        if shape.placeholder_format.idx == 1:
+            shape.text_frame.text = "equation: 100/400 - 1/4"
+            shape.text_frame.add_paragraph().text = "objective: 0.40"
+    buf = io.BytesIO()
+    deck.save(buf)
+    return buf.getvalue()
+
+
+def _master_of(blob: bytes) -> str:
+    layout = _layout_of(blob)
+    rels_name = layout.replace("ppt/slideLayouts/", "ppt/slideLayouts/_rels/") + ".rels"
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        rels = package.read(rels_name).decode()
+    target = rels.split('Target="', 1)[1].split('"', 1)[0]
+    return "ppt/" + target.removeprefix("../")
+
+
+def _insert_hf(blob: bytes, part: str, closing: str, **flags: str) -> bytes:
+    attrs = " ".join(f'{name}="{value}"' for name, value in flags.items())
+    element = f"<p:hf {attrs}/>"
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        xml = package.read(part).decode()
+    if "<p:hf" in xml:
+        start = xml.find("<p:hf")
+        end = xml.find("/>", start) + 2
+        xml = xml[:start] + element + xml[end:]
+    else:
+        xml = xml.replace(closing, element + closing, 1)
+    return _zip_add(blob, part, xml.encode())
+
+
+def _bare_slide() -> bytes:
+    deck = Presentation()
+    frame = (
+        deck.slides.add_slide(deck.slide_layouts[6])
+        .shapes.add_textbox(Inches(0.5), Inches(0.5), Inches(8), Inches(2))
+        .text_frame
+    )
+    frame.text = "stress=250 MPa"
+    frame.add_paragraph().text = "objective: 0.40"
+    buf = io.BytesIO()
+    deck.save(buf)
+    return buf.getvalue()
+
+
+def _footer_equation(blob: bytes, equation: str) -> bytes:
+    old = '<p:ph type="ftr" sz="quarter" idx="11"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p>'
+    new = old + f"<a:r><a:t>{equation}</a:t></a:r>"
+    return _plant_layout_text(blob, old, new)
+
+
+def _shared_chart() -> bytes:
+    book = Workbook()
+    sheet = book.active
+    assert sheet is not None
+    for index, line in enumerate(("stress=250 MPa", "equation: 100/400 - 1/4", "objective: 0.40"), start=1):
+        sheet.cell(index, 1, line)
+    sheet["B1"] = 1
+    chart = BarChart()
+    chart.title = "equation: 1 - 2"
+    chart.add_data(Reference(sheet, min_col=2, min_row=1, max_row=1))
+    sheet.add_chart(chart, "E2")
+    other = BarChart()
+    other.title = "equation: 9 - 8"
+    other.add_data(Reference(sheet, min_col=2, min_row=1, max_row=1))
+    book.create_chartsheet().add_chart(other)
+    buf = io.BytesIO()
+    book.save(buf)
+    rels = "xl/drawings/_rels/drawing2.xml.rels"
+    with zipfile.ZipFile(io.BytesIO(buf.getvalue())) as package:
+        xml = package.read(rels).decode()
+    return _zip_add(buf.getvalue(), rels, xml.replace("/xl/charts/chart2.xml", "/xl/charts/chart1.xml").encode())
+
+
+def test_an_explicit_object_placeholder_suppresses_the_layout_body(tmp_path: Path) -> None:
+    path = "/app/out/n.pptx"
+    layout = _layout_of(_content_slide())
+    blob = _content_slide()
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        layout_xml = package.read(layout).decode()
+        slide_xml = package.read("ppt/slides/slide1.xml").decode()
+    layout_xml = layout_xml.replace("Click to edit Master text styles", "equation: 1 - 2", 1)
+    slide_xml = slide_xml.replace('<p:ph idx="1"/>', '<p:ph type="obj" idx="1"/>', 1)
+    shown = _zip_add(_zip_add(blob, layout, layout_xml.encode()), "ppt/slides/slide1.xml", slide_xml.encode())
+    sealed, _bridge, model = _run(tmp_path, _gate(path), [_blob_reply(path, shown), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+
+
+def test_a_padded_placeholder_index_matches(tmp_path: Path) -> None:
+    path = "/app/out/n.pptx"
+    blob = _title_slide()
+    layout = _layout_of(blob)
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        layout_xml = package.read(layout).decode()
+        slide_xml = package.read("ppt/slides/slide1.xml").decode()
+    layout_xml = layout_xml.replace("Click to edit Master title style", "equation: 1 - 2", 1)
+    slide_xml = slide_xml.replace('type="ctrTitle"', 'type="ctrTitle" idx="00"', 1)
+    shown = _zip_add(_zip_add(blob, layout, layout_xml.encode()), "ppt/slides/slide1.xml", slide_xml.encode())
+    sealed, _bridge, model = _run(tmp_path, _gate(path), [_blob_reply(path, shown), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+
+
+def test_header_footer_flags_inherit(tmp_path: Path) -> None:
+    path = "/app/out/n.pptx"
+    bare = _bare_slide()
+    dated = _plant_layout_text(bare, "1/27/13", "equation: 100/400 - 1/4")
+    master = _insert_hf(
+        dated,
+        _master_of(dated),
+        "</p:sldMaster>",
+        sldNum="1",
+        hdr="1",
+        ftr="1",
+        dt="1",
+    )
+    sealed, _bridge, model = _run(tmp_path, _gate(path), [_blob_reply(path, master), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    work = tmp_path / "master-off"
+    work.mkdir()
+    hidden = _insert_hf(
+        _plant_layout_text(_pptx_paragraphs("equation: 100/400 - 1/4"), "1/27/13", "equation: 1 - 2"),
+        _master_of(_pptx_paragraphs("equation: 100/400 - 1/4")),
+        "</p:sldMaster>",
+        sldNum="0",
+        hdr="0",
+        ftr="0",
+        dt="0",
+    )
+    sealed, _bridge, model = _run(work, _gate(path), [_blob_reply(path, hidden), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    work = tmp_path / "sldnum-only"
+    work.mkdir()
+    partial = _insert_hf(dated, _layout_of(dated), "</p:sldLayout>", sldNum="1")
+    sealed, _bridge, model = _run(work, _gate(path), [_blob_reply(path, partial), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    work = tmp_path / "date-off"
+    work.mkdir()
+    date_off = _insert_hf(dated, _layout_of(dated), "</p:sldLayout>", dt="0")
+    missing, _bridge, model = _run(work, _gate(path), [_blob_reply(path, date_off)] * MODEL_TURN_CAP + [_spare()])
+    assert missing.error == "gate failed; refused done"
+    assert "equation missing" in model.calls[1][1]["content"]
+    work = tmp_path / "footer-inherits"
+    work.mkdir()
+    foot = _insert_hf(
+        _footer_equation(bare, "equation: 100/400 - 1/4"),
+        _layout_of(bare),
+        "</p:sldLayout>",
+        dt="0",
+    )
+    sealed, _bridge, model = _run(work, _gate(path), [_blob_reply(path, foot), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+
+
+def test_a_shared_chart_is_scored_once(tmp_path: Path) -> None:
+    path = "/app/out/n.xlsx"
+    refused, _bridge, model = _run(
+        tmp_path, _gate(path), [_blob_reply(path, _shared_chart())] * MODEL_TURN_CAP + [_spare()]
+    )
+    assert refused.error == "gate failed; refused done"
+    detail = model.calls[1][1]["content"]
+    assert detail.count("equation residual failed: 1 - 2") == 1
+    assert "9 - 8" not in detail
+
+
 def test_a_quoted_newline_keeps_the_code_value(tmp_path: Path) -> None:
     path = "/app/out/n.csv"
     bad = '"phiMn","note"\n"1.5","see\nlater"\nstress=250 MPa\nequation: 100/400 - 1/4\nobjective: 0.40\n'
