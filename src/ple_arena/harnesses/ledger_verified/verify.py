@@ -541,6 +541,9 @@ def _chart_text(indexed: dict[str, bytes], suffix: str) -> str:
         seen.add(part)
         for kind, target in _links(indexed, part):
             if kind == "chart" and _CHART_PART.fullmatch(target):
+                if target in seen:
+                    continue
+                seen.add(target)
                 lines.extend(_chart_titles(indexed.get(target)))
             elif kind == "drawing":
                 stack.append(target)
@@ -604,14 +607,18 @@ def _deck_static(indexed: dict[str, bytes]) -> str:
             continue
         layout = _one_link(indexed, name, "slidelayout")
         layout_data = indexed.get(layout) if layout else None
-        visible = _hf_visible(layout_data, data)
-        if layout and layout_data is not None and _xml_member(layout, layout_data):
-            chunks.append(_static_shapes(layout_data, _ph_keys(data), visible, placeholders=True))
-            master = _one_link(indexed, layout, "slidemaster")
-        else:
-            master = None
+        layout_ok = bool(layout and layout_data is not None and _xml_member(layout, layout_data))
+        master = _one_link(indexed, layout, "slidemaster") if layout_ok and layout else None
         master_data = indexed.get(master) if master else None
-        if master and master_data is not None and _xml_member(master, master_data):
+        master_ok = bool(master and master_data is not None and _xml_member(master, master_data))
+        visible = _hf_visible(
+            master_data if master_ok else None,
+            layout_data if layout_ok else None,
+            data,
+        )
+        if layout_ok and layout_data is not None:
+            chunks.append(_static_shapes(layout_data, _ph_keys(data), visible, placeholders=True))
+        if master_ok and master_data is not None:
             chunks.append(_static_shapes(master_data, set(), visible, placeholders=False))
     return "\n".join(chunk for chunk in chunks if chunk)
 
@@ -639,9 +646,9 @@ def _static_shapes(
     return "\n".join(lines)
 
 
-def _hf_visible(layout: bytes | None, slide: bytes) -> dict[str, bool]:
-    visible = dict.fromkeys(_HF_KINDS, False)
-    for data in (layout, slide):
+def _hf_visible(master: bytes | None, layout: bytes | None, slide: bytes) -> dict[str, bool]:
+    visible = dict.fromkeys(_HF_KINDS, True)
+    for data in (master, layout, slide):
         if data is None:
             continue
         root = _try_xml(data)
@@ -674,9 +681,21 @@ def _shape_ph(shape: ElementTree.Element) -> tuple[str, str] | None:
 
 def _ph_identity(node: ElementTree.Element) -> tuple[str, str]:
     raw = (_attr(node, "type") or "").lower()
-    kind = "title" if raw in _TITLE_TYPES else raw
-    idx = _attr(node, "idx")
-    return (kind, idx if idx else "0")
+    if raw in _TITLE_TYPES:
+        kind = "title"
+    elif raw:
+        kind = raw
+    else:
+        kind = "obj"
+    return (kind, _canonical_idx(_attr(node, "idx")))
+
+
+def _canonical_idx(idx: str | None) -> str:
+    if not idx:
+        return "0"
+    if idx.isdigit():
+        return str(int(idx))
+    return idx
 
 
 def _one_link(indexed: dict[str, bytes], part: str, kind: str) -> str | None:
