@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Protocol, cast
+from typing import Protocol
 
 from ple_arena.interface import ExecResult, HttpResult, Limits
 from ple_arena.serve.protocol import (
@@ -158,21 +158,19 @@ class ProtocolBridge:
         flight = _Flight()
         self._inflight[ident] = flight
         flight.ack.add_done_callback(lambda _done: self._release(ident))
-        sent = False
         try:
             if self.cancelled:
                 self._fulfill(flight, {"ok": False, "error": CANCELLED})
                 return await asyncio.shield(flight.harness)
-            await self._send(frame)
-            sent = True
-            return await asyncio.shield(flight.harness)
-        except asyncio.CancelledError:
-            if not sent:
-                self._fulfill(flight, {"ok": False, "error": CANCELLED})
-            raise
+            delivered, caller_cancelled = await self._send(frame)
         except Exception:
             self._fulfill(flight, {"ok": False, "error": "send failed"})
             raise
+        if delivered and not caller_cancelled:
+            return await asyncio.shield(flight.harness)
+        if not delivered:
+            self._fulfill(flight, {"ok": False, "error": CANCELLED})
+        raise asyncio.CancelledError
 
     def _fulfill(self, flight: _Flight, fields: dict[str, object]) -> None:
         if not flight.harness.done():
@@ -184,93 +182,44 @@ class ProtocolBridge:
         self._inflight.pop(ident, None)
         self._slots.release()
 
-    async def _send(self, frame: str, *, survive_cancel: bool = False) -> None:
-        task = asyncio.current_task()
-        if survive_cancel:
-            _park_cancellation(task)
-        async with self._send_lock:
-            if not survive_cancel and task is not None and task.cancelling():
-                raise asyncio.CancelledError
+    async def _send(self, frame: str, *, survive_cancel: bool = False) -> tuple[bool, bool]:
+        caller = asyncio.current_task()
+        if not survive_cancel and _pending_must_cancel(caller):
+            return False, True
+        skip = asyncio.Event()
+
+        async def flush() -> bool:
+            async with self._send_lock:
+                if not survive_cancel and (skip.is_set() or _pending_must_cancel(caller)):
+                    return False
+                write = asyncio.ensure_future(self._socket.send(frame))
+                while not write.done():
+                    try:
+                        await asyncio.shield(write)
+                    except asyncio.CancelledError:
+                        continue
+                await write
+                return True
+
+        job = asyncio.create_task(flush())
+        caller_cancelled = False
+        while not job.done():
             try:
-                await self._socket.send(frame)
+                await asyncio.shield(job)
             except asyncio.CancelledError:
-                await self._finish_cancelled_frame(frame)
-                raise
-
-    async def _finish_cancelled_frame(self, frame: str) -> None:
-        # drain() runs after transport.write. A prefix may already be in the
-        # kernel. Drop only the unsent tail and finish that one frame so the
-        # socket stays open for every other request.
-        transport = getattr(self._socket, "transport", None)
-        if transport is None:
-            return
-        pending = _drop_pending_writes(transport)
-        if pending <= 0 or _text_frame_len(frame) - pending <= 0:
-            return
-        task = asyncio.current_task()
-        parked = _park_cancellation(task)
+                caller_cancelled = True
+                if not survive_cancel:
+                    skip.set()
+                    job.cancel()
         try:
-            write = getattr(transport, "write", None)
-            if write is None:
-                return
-            write(b"x" * pending)
-            drain = getattr(self._socket, "drain", None)
-            if drain is not None:
-                await drain()
-        finally:
-            _restore_cancellation(task, parked)
+            delivered = job.result()
+        except asyncio.CancelledError:
+            delivered = False
+        return delivered, caller_cancelled
 
 
-def _park_cancellation(task: asyncio.Task[object] | None) -> int:
-    if task is None:
-        return 0
-    parked = 0
-    while task.cancelling():
-        task.uncancel()
-        parked += 1
-    return parked
-
-
-def _restore_cancellation(task: asyncio.Task[object] | None, parked: int) -> None:
-    if task is None:
-        return
-    for _ in range(parked):
-        task.cancel()
-
-
-def _text_frame_len(frame: str) -> int:
-    length = len(frame.encode())
-    if length < 126:
-        header = 2
-    elif length < 65536:
-        header = 4
-    else:
-        header = 10
-    return header + length
-
-
-def _drop_pending_writes(transport: object) -> int:
-    size = getattr(transport, "get_write_buffer_size", None)
-    pending = size() if callable(size) else 0
-    if not isinstance(pending, int):
-        pending = 0
-    buffer = getattr(transport, "_buffer", None)
-    clear = getattr(buffer, "clear", None)
-    if clear is not None:
-        clear()
-    loop = getattr(transport, "_loop", None)
-    remove = getattr(loop, "_remove_writer", None)
-    fd = getattr(transport, "_sock_fd", None)
-    if remove is not None and isinstance(fd, int):
-        remove(fd)
-    paused = cast(Any, transport)
-    if getattr(paused, "_protocol_paused", False):
-        paused._protocol_paused = False
-        protocol = getattr(paused, "_protocol", None)
-        resume = getattr(protocol, "resume_writing", None)
-        if resume is not None:
-            resume()
-    return pending
+def _pending_must_cancel(task: asyncio.Task[object] | None) -> bool:
+    return bool(getattr(task, "_must_cancel", False))
 
 
 def _exec_result(fields: dict[str, object]) -> ExecResult:
