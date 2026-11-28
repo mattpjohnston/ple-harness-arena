@@ -1,7 +1,7 @@
 {
   "run_id": "2026-11-28T0832Z-ledger_verified-scripted",
   "harness": "ledger_verified",
-  "commit": "4a5000acd60899cda8d2a79e7a58dc0e882ec5d6",
+  "commit": "5ae85f3c277661f4ea99218f6dbc3fd56c4d4840",
   "model": "scripted",
   "tasks": [
     {
