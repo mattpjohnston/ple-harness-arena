@@ -133,17 +133,24 @@ def _wheel_files(source: Path, dest: str) -> tuple[tuple[str, bytes], ...]:
 
 async def destination_confined(bridge: Bridge, path: str, *, workdir: str | None = None) -> bool:
     absolute, relative = _probe_paths(path, workdir)
+    work = workdir or ""
     command = (
         "reject() { echo no; exit 0; }; "
-        f"p={shlex.quote(absolute)}; r={shlex.quote(relative)}; "
-        'if test -L "$p" || test -L "$r"; then reject; fi; '
-        'root=$(readlink -f .); dir="$r"; '
-        'while [ "$dir" != "." ] && [ "$dir" != "/" ]; do '
+        f"p={shlex.quote(absolute)}; r={shlex.quote(relative)}; w={shlex.quote(work)}; "
+        'walk() { dir="$1"; '
+        'while [ -n "$dir" ] && [ "$dir" != "." ] && [ "$dir" != "/" ]; do '
         'if test -L "$dir"; then reject; fi; '
         'next=$(dirname -- "$dir"); '
         'if [ "$next" = "$dir" ]; then break; fi; '
-        "dir=$next; done; "
-        'probe="$r"; '
+        "dir=$next; done; }; "
+        'walk "$p"; walk "$r"; '
+        'if [ -n "$w" ]; then case "$p" in "$w"|"$w"/*) '
+        'parent=$(dirname -- "$p"); '
+        'if [ -e "$parent" ] || [ -L "$parent" ]; then '
+        'preal=$(readlink -f -- "$parent"); '
+        'case "$preal" in "$w"|"$w"/*) ;; *) reject ;; esac; '
+        "fi ;; esac; fi; "
+        'root=$(readlink -f .); probe="$r"; '
         'while [ ! -e "$probe" ] && [ "$probe" != "." ] && [ "$probe" != "/" ]; do '
         'probe=$(dirname -- "$probe"); done; '
         'real=$(readlink -f -- "$probe"); '

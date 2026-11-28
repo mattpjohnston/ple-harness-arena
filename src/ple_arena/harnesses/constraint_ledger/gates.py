@@ -16,10 +16,9 @@ from sympy.parsing.sympy_parser import parse_expr
 from ple_arena.harnesses.constraint_ledger.ledger import Ledger
 
 _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
-_ATOM = rf"(?:{_NUMBER}|[A-Za-z_][A-Za-z0-9_]*)"
-_OP = r"(?://|\*\*|[%+\-*/])"
-_EQUATION = re.compile(rf"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*({_ATOM}(?:\s*{_OP}\s*{_ATOM})*)")
-_ZERO_DIV = re.compile(r"(?://|%)\s*[+-]?0+(?:\.0+)?(?!\d)")
+_LHS = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=")
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_NUM_TOKEN = re.compile(_NUMBER)
 _PDF = ".pdf"
 _XLSX = ".xlsx"
 _DOCX = ".docx"
@@ -151,9 +150,9 @@ def sympy(
     ledger: Ledger,
     instruction: str,
 ) -> GateVerdict:
-    equations, residual = _equations(instruction)
-    if residual:
-        return GateVerdict("sympy", False, "residual")
+    equations, fault = _equations(instruction)
+    if fault:
+        return GateVerdict("sympy", False, fault)
     if not equations:
         return GateVerdict("sympy", True, "none")
     tolerance = _tolerance(ledger)
@@ -271,33 +270,140 @@ def _has_token(text: str, token: str) -> bool:
     return re.search(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", text) is not None
 
 
-def _equations(instruction: str) -> tuple[tuple[tuple[str, float], ...], bool]:
+def _equations(instruction: str) -> tuple[tuple[tuple[str, float], ...], str | None]:
+    parts: list[tuple[str, str]] = []
+    for match in _LHS.finditer(instruction):
+        rhs, fault = _read_rhs(instruction, match.end())
+        if fault:
+            return (), fault
+        if rhs is None:
+            continue
+        parts.append((match.group(1), rhs))
+    return _solve(parts)
+
+
+def _solve(parts: list[tuple[str, str]]) -> tuple[tuple[tuple[str, float], ...], str | None]:
+    known: dict[str, float] = {}
     found: list[tuple[str, float]] = []
     seen: set[str] = set()
-    for match in _EQUATION.finditer(instruction):
-        lhs = match.group(1)
-        rhs = match.group(2).strip().rstrip(";,")
-        if _ZERO_DIV.search(rhs):
-            return (), True
-        try:
-            value = _number(rhs)
-        except ZeroDivisionError:
-            return (), True
-        if value is None or lhs in seen:
-            continue
-        seen.add(lhs)
-        found.append((lhs, value))
-    return tuple(found), False
+    pending = parts
+    moved = True
+    while moved and pending:
+        moved = False
+        rest: list[tuple[str, str]] = []
+        for lhs, rhs in pending:
+            kind, value = _classify(rhs, known)
+            if kind in {"residual", "malformed"}:
+                return (), kind
+            if kind == "value" and value is not None:
+                moved = True
+                if lhs not in seen:
+                    seen.add(lhs)
+                    known[lhs] = value
+                    found.append((lhs, value))
+                continue
+            rest.append((lhs, rhs))
+        pending = rest
+    return tuple(found), None
 
 
-def _number(rhs: str) -> float | None:
-    names = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", rhs)
-    local = {name: Symbol(name) for name in names}
+def _classify(rhs: str, known: dict[str, float]) -> tuple[str, float | None]:
+    local: dict[str, Symbol | float] = {}
+    for name in set(_IDENT.findall(rhs)):
+        local[name] = known[name] if name in known else Symbol(name)
     try:
         value = parse_expr(rhs, local_dict=local)
-        return float(value)
+    except ZeroDivisionError:
+        return "residual", None
     except (TokenError, SyntaxError, TypeError, ValueError):
-        return None
+        return "malformed", None
+    if value.free_symbols:
+        return "symbol", None
+    if value.is_finite is not True:
+        return "residual", None
+    try:
+        return "value", float(value)
+    except (TypeError, ValueError):
+        return "malformed", None
+
+
+def _read_rhs(text: str, start: int) -> tuple[str | None, str | None]:
+    index = start
+    expect_atom = True
+    depth = 0
+    last = start
+    while index < len(text):
+        index = _gap(text, index)
+        if index >= len(text) or text[index] in ",;\n":
+            break
+        status, index, expect_atom, depth = _rhs_step(text, index, expect_atom, depth)
+        if status == "bad":
+            if depth == 0 and last != start:
+                return None, "malformed"
+            return None, None
+        if status == "stop":
+            break
+        last = index
+    if depth != 0:
+        return None, None
+    if expect_atom:
+        if last != start:
+            return None, "malformed"
+        return None, None
+    rhs = text[start:last].strip()
+    return (rhs or None), None
+
+
+def _rhs_step(text: str, index: int, expect_atom: bool, depth: int) -> tuple[str, int, bool, int]:
+    char = text[index]
+    if char == "." and not expect_atom:
+        nxt = text[index + 1] if index + 1 < len(text) else ""
+        status = "bad" if nxt.isdigit() else "stop"
+        return status, index, expect_atom, depth
+    if char in "()":
+        return _paren(char, index, expect_atom, depth)
+    if not expect_atom:
+        oplen = _oplen(text, index)
+        if oplen:
+            return "ok", index + oplen, True, depth
+        return "stop", index, expect_atom, depth
+    return _atom(text, index, depth)
+
+
+def _paren(char: str, index: int, expect_atom: bool, depth: int) -> tuple[str, int, bool, int]:
+    if char == ")":
+        if expect_atom:
+            return "bad", index, expect_atom, depth
+        if depth == 0:
+            return "stop", index, expect_atom, depth
+        return "ok", index + 1, False, depth - 1
+    if expect_atom:
+        return "ok", index + 1, True, depth + 1
+    return "stop", index, expect_atom, depth
+
+
+def _atom(text: str, index: int, depth: int) -> tuple[str, int, bool, int]:
+    number = _NUM_TOKEN.match(text, index)
+    if number:
+        return "ok", number.end(), False, depth
+    ident = _IDENT.match(text, index)
+    if ident:
+        return "ok", ident.end(), False, depth
+    return "bad", index, True, depth
+
+
+def _oplen(text: str, index: int) -> int:
+    if text.startswith(("//", "**"), index):
+        return 2
+    if text[index] in "+-*/%":
+        return 1
+    return 0
+
+
+def _gap(text: str, index: int) -> int:
+    while index < len(text) and text[index] in " \t":
+        index += 1
+    return index
 
 
 def _tolerance(ledger: Ledger) -> float:

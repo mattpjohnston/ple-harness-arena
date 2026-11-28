@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import shlex
 import zipfile
 import zlib
 from pathlib import Path
@@ -11,7 +12,7 @@ from ple_arena.harnesses.constraint_ledger.gates import evaluate
 from ple_arena.harnesses.constraint_ledger.harness import MAX_TURNS
 from ple_arena.harnesses.constraint_ledger.ledger import parse_deliverables, parse_ledger
 from ple_arena.harnesses.constraint_ledger.tools import openai_tool, prune_tools
-from ple_arena.interface import HttpResult, Limits, McpServer, ModelReply, TaskMessage, ToolCall
+from ple_arena.interface import ExecResult, HttpResult, Limits, McpServer, ModelReply, TaskMessage, ToolCall
 from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
 
 _PAIR = """
@@ -440,6 +441,91 @@ def test_equation_stops_before_trailing_words_and_zero_division_is_a_failure() -
         assert any(item.name == "sympy" and not item.passed and item.detail == "residual" for item in report.verdicts)
 
 
+def test_parenthesised_equations_keep_the_whole_right_hand_side() -> None:
+    assert MAX_TURNS == 32
+    nested = "L = 5\nF = 100 * (L / 2)\n"
+    good = evaluate(
+        {"/app/report.pdf": pdf_bytes("L = 5\nF = 250\n")},
+        ("/app/report.pdf",),
+        parse_ledger(nested, Limits()),
+        nested,
+    )
+    assert any(item.name == "sympy" and item.passed for item in good.verdicts)
+    product = "x = 10 * (2 + 3)\n"
+    right = evaluate(
+        {"/app/report.pdf": pdf_bytes("x = 50\n")},
+        ("/app/report.pdf",),
+        parse_ledger(product, Limits()),
+        product,
+    )
+    wrong = evaluate(
+        {"/app/report.pdf": pdf_bytes("x = 10\n")},
+        ("/app/report.pdf",),
+        parse_ledger(product, Limits()),
+        product,
+    )
+    assert any(item.name == "sympy" and item.passed for item in right.verdicts)
+    assert any(item.name == "sympy" and not item.passed for item in wrong.verdicts)
+    for bad in ("v = 1.2.3.\n", "c = 0.5 *.\n"):
+        report = evaluate(
+            {"/app/report.pdf": pdf_bytes("v = 1.2\nc = 0.5\n")},
+            ("/app/report.pdf",),
+            parse_ledger(bad, Limits()),
+            bad,
+        )
+        assert any(item.name == "sympy" and not item.passed and item.detail == "malformed" for item in report.verdicts)
+
+
+def test_zero_divisor_is_only_a_divisor_that_is_zero() -> None:
+    for instruction, body in (
+        ("x = 1 // 0.5\n", "x = 2\n"),
+        ("x = 1 % 0.5\n", "x = 0\n"),
+        ("x = 1 // 0.05\n", "x = 19\n"),
+    ):
+        report = evaluate(
+            {"/app/report.pdf": pdf_bytes(body)},
+            ("/app/report.pdf",),
+            parse_ledger(instruction, Limits()),
+            instruction,
+        )
+        assert any(item.name == "sympy" and item.passed for item in report.verdicts)
+    for instruction in ("x = 1//0\n", "x = 1%0\n", "x = 1/0\n"):
+        report = evaluate(
+            {"/app/report.pdf": pdf_bytes("x = 0\n")},
+            ("/app/report.pdf",),
+            parse_ledger(instruction, Limits()),
+            instruction,
+        )
+        assert any(item.name == "sympy" and not item.passed and item.detail == "residual" for item in report.verdicts)
+
+
+def test_wheel_dir_symlink_is_refused_on_a_filesystem_bridge(tmp_path: Path) -> None:
+    source = tmp_path / "wheels"
+    source.mkdir()
+    payload = b"constraint-ledger-demo-wheel"
+    (source / "demo.whl").write_bytes(payload)
+    task = task_for("Write /app/note.md.")
+    plain = tmp_path / "plain"
+    plain_bridge = _FilesystemBridge(plain, task)
+    asyncio.run(
+        ConstraintLedgerHarness(wheel_source=source).run(
+            task, plain_bridge, scripted(ModelReply(content="ok")), FakeClock()
+        )
+    )
+    assert (plain / "tmp" / ".wheels" / "demo.whl").read_bytes() == payload
+    root = tmp_path / "linked"
+    outside = root / "outside"
+    outside.mkdir(parents=True)
+    linked = _FilesystemBridge(root, task)
+    wheels = root / "tmp" / ".wheels"
+    wheels.symlink_to(outside)
+    asyncio.run(
+        ConstraintLedgerHarness(wheel_source=source).run(task, linked, scripted(ModelReply(content="ok")), FakeClock())
+    )
+    assert not (outside / "demo.whl").exists()
+    assert any(line.startswith("wheel stage failed /tmp/.wheels/demo.whl") for line in linked.logs)
+
+
 def test_one_line_write_parses_and_empty_finish_is_an_error(tmp_path: Path) -> None:
     assert parse_deliverables("Compute sigma = 1000/2. Write /app/report.pdf.", "/app") == ("/app/report.pdf",)
     assert parse_deliverables("Please write /app/report.pdf.", "/app") == ("/app/report.pdf",)
@@ -489,6 +575,51 @@ def _assert_gate(tmp_path: Path, name: str, data: bytes, instruction: str, gate:
     outcome = asyncio.run(HARNESS.run(task, bridge, scripted(ModelReply(None, (finish_call(),))), FakeClock()))
     assert outcome.error == "G=0; refused done"
     assert any(f"{gate}=fail" in line and "g=0" in line for line in bridge.logs)
+
+
+class _FilesystemBridge(LocalBridge):
+    def __init__(self, root: Path, task: TaskMessage) -> None:
+        app = root / "app"
+        app.mkdir(parents=True, exist_ok=True)
+        (root / "tmp").mkdir(parents=True, exist_ok=True)
+        super().__init__(app, task)
+        self.root = root
+        self.host_tmp = root / "tmp"
+
+    def _mapped(self, path: str) -> Path:
+        if path.startswith("/"):
+            return self.root / path.lstrip("/")
+        return self.workdir / path
+
+    async def exec(self, command: str, timeout_sec: int | None = None) -> ExecResult:
+        del timeout_sec
+        inner = (
+            f"cd {shlex.quote(str(self.workdir))} && mount --bind {shlex.quote(str(self.host_tmp))} /tmp && {command}"
+        )
+        proc = await asyncio.create_subprocess_exec(
+            "unshare",
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "bash",
+            "-c",
+            inner,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        out, _ = await proc.communicate()
+        return ExecResult(exit_code=proc.returncode or 0, output=out.decode("utf-8", errors="replace"))
+
+    async def read_file(self, path: str) -> bytes | None:
+        target = self._mapped(path)
+        return target.read_bytes() if target.is_file() else None
+
+    async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
+        target = self._mapped(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("ab" if append else "wb") as handle:
+            handle.write(content)
+        return True
 
 
 class _FollowSymlink(LocalBridge):
