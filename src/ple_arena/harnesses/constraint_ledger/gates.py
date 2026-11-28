@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from tokenize import NAME, NUMBER, OP, TokenError
 from typing import NamedTuple, cast
 
-from sympy import Add, Basic, Expr, Float, Function, Integer, Mul, Pow, Rational, Symbol
+from sympy import Add, Basic, Expr, Float, Function, Integer, Mul, Number, Pow, Rational, Symbol
 from sympy.core.function import FunctionClass, UndefinedFunction
 from sympy.core.parameters import evaluate as evaluate_mode
 from sympy.parsing.sympy_parser import (
@@ -64,7 +64,7 @@ _KEYWORDS = {"True", "False", "None"}
 _MAGNITUDE_CAP = 10_000
 _GROWTH_CAP = 1_000
 _EVAL_BUDGET_S = 0.5
-# Names absent from this table evaluate in constant time and take no argument cap.
+# The cap below applies only to a direct literal argument. A call is not sized here.
 _GROWTH_NAMES = (
     "bell",
     "bernoulli",
@@ -609,41 +609,65 @@ def _over_cap(expr: Expr) -> bool:
             if arg.free_symbols:
                 continue
             magnitude = _abs_number(arg)
-            if magnitude is None or magnitude > limit:
+            if magnitude is not None and magnitude > limit:
                 return True
     return False
 
 
 def _power_too_big(power: Pow) -> bool:
     exponent = _abs_number(power.exp)
-    if exponent is not None and exponent <= _MAGNITUDE_CAP:
+    if exponent is None or exponent <= _MAGNITUDE_CAP:
         return False
     base = _abs_number(power.base)
-    return base is None or base > 1
+    return base is not None and base > 1
 
 
 def _abs_number(expr: Basic) -> float | None:
-    if not isinstance(expr, Expr) or expr.free_symbols:
+    value = _literal_value(expr)
+    if value is None or math.isnan(value):
+        return None
+    return abs(value)
+
+
+def _literal_value(expr: Basic) -> float | None:
+    if not isinstance(expr, Expr) or expr.free_symbols or expr.has(Function):
         return None
     try:
-        if isinstance(expr, Pow):
-            if _power_too_big(expr):
-                return None
-            base = _abs_number(expr.base)
-            exponent = _abs_number(expr.exp)
-            number = None if base is None or exponent is None else abs(float(base**exponent))
-        elif _contains_growth(expr):
-            return None
-        else:
-            forced = _force(expr)
-            number = abs(float(forced)) if isinstance(forced, Expr) else None
+        return _literal_node(expr)
     except Exception:
         return None
-    return number
 
 
-def _contains_growth(expr: Expr) -> bool:
-    return any(getattr(call.func, "__name__", "") in _GROWTH for call in expr.atoms(Function))
+def _literal_node(expr: Expr) -> float | None:
+    if isinstance(expr, Number):
+        return float(expr)
+    if isinstance(expr, Pow):
+        return _literal_power(expr)
+    if isinstance(expr, Add):
+        return _literal_fold(expr.args, 0.0, lambda total, part: total + part)
+    if isinstance(expr, Mul):
+        return _literal_fold(expr.args, 1.0, lambda total, part: total * part)
+    return None
+
+
+def _literal_power(expr: Pow) -> float | None:
+    base = _literal_value(expr.base)
+    exponent = _literal_value(expr.exp)
+    if base is None or exponent is None:
+        return None
+    if abs(exponent) > _MAGNITUDE_CAP and abs(base) > 1:
+        return None
+    return float(base**exponent)
+
+
+def _literal_fold(args: tuple[Basic, ...], start: float, combine: Callable[[float, float], float]) -> float | None:
+    total = start
+    for arg in args:
+        part = _literal_value(arg)
+        if part is None:
+            return None
+        total = combine(total, part)
+    return total
 
 
 def _floor_div(
