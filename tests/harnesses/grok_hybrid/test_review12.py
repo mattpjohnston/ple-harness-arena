@@ -19,7 +19,7 @@ from ple_arena.harnesses.grok_hybrid.office import docx_bytes, render_deliverabl
 from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import check_deliverable_bytes
 from ple_arena.harnesses.grok_hybrid.ple_diag.units import check_units_data
 from ple_arena.harnesses.grok_hybrid.runtime import task_shell
-from ple_arena.harnesses.grok_hybrid.toolbelt import packages_needed, stage_solver_wheels
+from ple_arena.harnesses.grok_hybrid.toolbelt import packages_needed, stage_named_packages, stage_solver_wheels
 from ple_arena.interface import ExecResult, ModelReply, TaskMessage, ToolCall
 from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
 
@@ -314,6 +314,68 @@ def test_empty_or_draft_xlsx_does_not_pass(tmp_path: Path) -> None:
     body = io.BytesIO()
     real.save(body)
     assert _deliverable_report("book.xlsx", body.getvalue()).ok
+
+
+def test_unrelated_do_not_does_not_block_the_package() -> None:
+    assert packages_needed("Use pulp to solve the dispatch and do not exceed 50 MW.") == ("pulp",)
+    assert packages_needed("Use openpyxl to build /app/out.xlsx and do not hardcode totals.") == ("openpyxl",)
+    assert packages_needed("Read /app/spec.pdf with pypdf; don't skip the appendix.") == ("pypdf",)
+    assert packages_needed("Use shapely to compute polygon overlap; do not include buffer zones.") == ("shapely",)
+    assert packages_needed("Don't forget to write /app/out.xlsx with openpyxl.") == ("openpyxl",)
+    assert packages_needed("Do not round intermediate values when solving the LP with pulp.") == ("pulp",)
+    assert packages_needed("You must not use pulp.") == ()
+
+
+def test_second_wheel_keeps_execute_only_cbc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    with zipfile.ZipFile(cache / "pulp-3.3.2-py3-none-any.whl", "w") as archive:
+        archive.writestr("pulp/__init__.py", "VERSION = '3.3.2'\n")
+        archive.writestr("pulp/solverdir/cbc/linux/i64/cbc", b"#!/bin/sh\nexit 0\n")
+    with zipfile.ZipFile(cache / "pypdf-7.1.1-py3-none-any.whl", "w") as archive:
+        archive.writestr("pypdf/__init__.py", "pages = 1\n")
+    monkeypatch.setattr(toolbelt_module, "_ROOT", cache)
+    task = TaskMessage(instruction="Use pulp and pypdf.", workdir="/app")
+    bridge = LocalBridge(tmp_path, task)
+    clock = FakeClock()
+    assert asyncio.run(stage_named_packages(bridge, task, clock, ("pulp",)))
+    cbc = tmp_path / ".wheels" / "site" / "pulp" / "solverdir" / "cbc" / "linux" / "i64" / "cbc"
+    cbc.chmod(0o101)
+    assert asyncio.run(stage_named_packages(bridge, task, clock, ("pypdf",)))
+    assert (tmp_path / ".wheels" / "site" / "pypdf" / "__init__.py").is_file()
+    assert cbc.stat().st_mode & 0o111
+    assert asyncio.run(stage_named_packages(bridge, task, clock, ("pulp",)))
+    assert cbc.stat().st_mode & 0o111
+
+
+def test_non_utf8_capped_text_fails_the_check() -> None:
+    prefix = b"temp,val\n25\xb0C,1\n"
+    raw = prefix + b"0" * (10_000_000 - len(prefix))
+    report = _deliverable_report("temps.csv", raw)
+    assert not report.ok
+    assert "utf-8" in report.findings[0].detail
+
+
+def test_corrupt_worksheet_xml_fails_the_check() -> None:
+    book = Workbook()
+    sheet = book.active
+    assert sheet is not None
+    sheet["A1"] = 48
+    buffer = io.BytesIO()
+    book.save(buffer)
+    packed = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(buffer.getvalue())) as source, zipfile.ZipFile(packed, "w") as target:
+        for info in source.infolist():
+            payload = source.read(info.filename)
+            if info.filename == "xl/worksheets/sheet1.xml":
+                payload = payload.replace(
+                    b'<sheetData><row r="1"><c r="A1" t="n"><v>48</v></c></row></sheetData>',
+                    b'<sheetData><row r="2"><c r="A2"><broken</sheetData>',
+                )
+            target.writestr(info, payload)
+    report = _deliverable_report("book.xlsx", packed.getvalue())
+    assert not report.ok
+    assert "openpyxl" in report.findings[0].detail
 
 
 def _import_then_finish() -> ScriptedModel:
