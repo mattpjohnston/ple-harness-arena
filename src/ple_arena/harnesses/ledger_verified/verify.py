@@ -288,7 +288,7 @@ def deliverable_text(path: str, data: bytes) -> str:
         parts = [
             _markup_text(item.decode("utf-8", errors="replace"), xml=True, strings=strings)
             for name, item in members.items()
-            if _xml_member(name, item)
+            if _visible_part(suffix, name) and _xml_member(name, item)
         ]
         return "\n".join(part for part in parts if part)
     if suffix == ".pdf":
@@ -428,6 +428,27 @@ def _xml_fragment(text: str) -> str:
     prefixes = sorted(set(_PREFIX.findall(text)))
     decls = " ".join(f'xmlns:{name}="urn:{name}"' for name in prefixes)
     return f"<root {decls}>{text}</root>"
+
+
+_SHEET_PART = re.compile(r"xl/worksheets/sheet\d+\.xml\Z")
+_SLIDE_PART = re.compile(r"ppt/slides/slide\d+\.xml\Z")
+_HEADER_PART = re.compile(r"word/header\d+\.xml\Z")
+_FOOTER_PART = re.compile(r"word/footer\d+\.xml\Z")
+
+
+def _visible_part(suffix: str, name: str) -> bool:
+    lowered = name.replace("\\", "/").lstrip("/").lower()
+    if suffix == ".docx":
+        return (
+            lowered == "word/document.xml"
+            or _HEADER_PART.fullmatch(lowered) is not None
+            or _FOOTER_PART.fullmatch(lowered) is not None
+        )
+    if suffix == ".xlsx":
+        return _SHEET_PART.fullmatch(lowered) is not None
+    if suffix == ".pptx":
+        return _SLIDE_PART.fullmatch(lowered) is not None
+    return False
 
 
 def _xml_member(name: str, data: bytes) -> bool:
@@ -1078,17 +1099,7 @@ def _column_values(path: str, rows: list[list[str]], need: CodeNeed) -> Failure 
 
 
 def _table(text: str, column: str) -> list[list[str]] | None:
-    rows: list[list[str]] = []
-    for line in text.splitlines():
-        if len(line) > _CSV_LIMIT:
-            continue
-        try:
-            parsed = next(csv.reader([line]), None)
-        except csv.Error:
-            continue
-        if not parsed:
-            continue
-        rows.append([cell.strip() for cell in parsed])
+    rows = _csv_rows(text)
     for index, cells in enumerate(rows):
         if column not in cells or len(cells) < 2:
             continue
@@ -1102,6 +1113,29 @@ def _table(text: str, column: str) -> list[list[str]] | None:
             found.append(nxt)
         return found
     return None
+
+
+def _csv_rows(text: str) -> list[list[str]]:
+    rows: list[list[str]] = []
+    pending = ""
+    for line in text.splitlines():
+        if len(line) > _CSV_LIMIT:
+            pending = ""
+            continue
+        pending = f"{pending}\n{line}" if pending else line
+        if len(pending) > _CSV_LIMIT or pending.count('"') % 2 == 1:
+            if len(pending) > _CSV_LIMIT:
+                pending = ""
+            continue
+        try:
+            parsed = next(csv.reader(io.StringIO(pending)), None)
+        except csv.Error:
+            pending = ""
+            continue
+        pending = ""
+        if parsed:
+            rows.append([cell.strip() for cell in parsed])
+    return rows
 
 
 def _objective(texts: list[tuple[str, str]]) -> tuple[tuple[Failure, ...], float | None]:

@@ -120,21 +120,29 @@ def _cost(logs: list[str]) -> dict[str, str]:
 
 def _ooxml(kind: str, body: str) -> bytes:
     spec = {
-        "xlsx": ("xl/workbook.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"),
+        "xlsx": (
+            "xl/workbook.xml",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+            "xl/worksheets/sheet1.xml",
+        ),
         "docx": (
             "word/document.xml",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+            "word/document.xml",
         ),
         "pptx": (
             "ppt/presentation.xml",
             "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+            "ppt/slides/slide1.xml",
         ),
     }
-    part, ctype = spec[kind]
+    part, ctype, visible = spec[kind]
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as package:
         package.writestr("[Content_Types].xml", f'<Types><Override PartName="/{part}" ContentType="{ctype}"/></Types>')
-        package.writestr(part, body)
+        package.writestr(part, body if part == visible else "<workbook/>")
+        if part != visible:
+            package.writestr(visible, body)
     return buf.getvalue()
 
 
@@ -2146,6 +2154,123 @@ def test_html_text_between_cells_stays_visible(tmp_path: Path) -> None:
     work.mkdir()
     good = "<tr><td>phiMn</td> equation: 100/400 - 1/4 <td>note</td></tr>\nstress=250 MPa\nobjective: 0.40\n"
     sealed, _bridge, model = _run(work, _gate(path), [_reply(good, path, finish=True), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+
+
+def _zip_add(blob: bytes, name: str, content: bytes) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(blob)) as source, zipfile.ZipFile(buf, "w") as dest:
+        for info in source.infolist():
+            if info.filename != name:
+                dest.writestr(info, source.read(info))
+        dest.writestr(name, content)
+    return buf.getvalue()
+
+
+def _append_shared(blob: bytes, text: str) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        shared = package.read("xl/sharedStrings.xml").decode()
+    extra = f"<si><t>{text}</t></si></sst>"
+    return _zip_add(blob, "xl/sharedStrings.xml", shared.replace("</sst>", extra).encode())
+
+
+def _xlsx_lines(*lines: str) -> bytes:
+    buf = io.BytesIO()
+    book = xlsxwriter.Workbook(buf, {"in_memory": True})
+    sheet = book.add_worksheet()
+    for index, line in enumerate(lines):
+        sheet.write(index, 0, line)
+    book.close()
+    return buf.getvalue()
+
+
+def _docx_lines(*lines: str, title: str | None = None) -> bytes:
+    document = Document()
+    if title is not None:
+        document.core_properties.title = title
+    for line in lines:
+        document.add_paragraph(line)
+    buf = io.BytesIO()
+    document.save(buf)
+    return buf.getvalue()
+
+
+def test_hidden_package_text_is_not_rendered(tmp_path: Path) -> None:
+    sheet = "/app/out/n.xlsx"
+    unused = _append_shared(_xlsx_lines("stress=250 MPa", "objective: 0.40"), "equation: 100/400 - 1/4")
+    outcome, _bridge, model = _run(tmp_path, _gate(sheet), [_blob_reply(sheet, unused)] * MODEL_TURN_CAP + [_spare()])
+    assert outcome.error == "gate failed; refused done"
+    assert "equation missing" in model.calls[1][1]["content"]
+    hidden_bad = _append_shared(
+        _xlsx_lines("stress=250 MPa", "equation: 100/400 - 1/4", "objective: 0.40"),
+        "equation: 1 - 2",
+    )
+    work = tmp_path / "sheet-legit"
+    work.mkdir()
+    sealed, _bridge, model = _run(work, _gate(sheet), [_blob_reply(sheet, hidden_bad), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    body_bad = _append_shared(
+        _xlsx_lines("stress=250 MPa", "equation: 1 - 2", "objective: 0.40"),
+        "equation: 100/400 - 1/4",
+    )
+    work = tmp_path / "sheet-body"
+    work.mkdir()
+    refused, _bridge, model = _run(work, _gate(sheet), [_blob_reply(sheet, body_bad)] * MODEL_TURN_CAP + [_spare()])
+    assert refused.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+
+    document = "/app/out/n.docx"
+    titled = _docx_lines("stress=250 MPa", "equation: 100/400 - 1/4", "objective: 0.40", title="objective: 0.99")
+    work = tmp_path / "title"
+    work.mkdir()
+    sealed, _bridge, _model = _run(work, _gate(document), [_blob_reply(document, titled), _spare()])
+    assert sealed.error is None
+    assert "Best objective: 0.4" in sealed.final_message
+    assert "0.99" not in sealed.final_message
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg"><text>equation: 1 - 2</text></svg>'
+    pictured = _zip_add(titled, "word/media/note.svg", svg)
+    work = tmp_path / "svg"
+    work.mkdir()
+    sealed, _bridge, _model = _run(work, _gate(document), [_blob_reply(document, pictured), _spare()])
+    assert sealed.error is None
+    bare = _docx_lines("stress=250 MPa", "objective: 0.40")
+    decoy = _zip_add(
+        bare,
+        "word/media/note.svg",
+        b'<svg xmlns="http://www.w3.org/2000/svg"><text>equation: 100/400 - 1/4</text></svg>',
+    )
+    work = tmp_path / "svg-only"
+    work.mkdir()
+    outcome, _bridge, model = _run(work, _gate(document), [_blob_reply(document, decoy)] * MODEL_TURN_CAP + [_spare()])
+    assert outcome.error == "gate failed; refused done"
+    assert "equation missing" in model.calls[1][1]["content"]
+
+    deck = _pptx_paragraphs("equation: 100/400 - 1/4")
+    slide_svg = _zip_add(deck, "ppt/media/note.svg", svg)
+    slides = "/app/out/n.pptx"
+    work = tmp_path / "slide"
+    work.mkdir()
+    sealed, _bridge, model = _run(work, _gate(slides), [_blob_reply(slides, slide_svg), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+
+
+def test_a_quoted_newline_keeps_the_code_value(tmp_path: Path) -> None:
+    path = "/app/out/n.csv"
+    bad = '"phiMn","note"\n"1.5","see\nlater"\nstress=250 MPa\nequation: 100/400 - 1/4\nobjective: 0.40\n'
+    outcome, _bridge, model = _run(
+        tmp_path, _gate(path, code=True), [_reply(bad, path, finish=True)] * MODEL_TURN_CAP + [_spare()]
+    )
+    assert outcome.error == "gate failed; refused done"
+    detail = model.calls[1][1]["content"]
+    assert "phiMn=1.5 outside [0, 1]" in detail
+    assert "missing a value" not in detail
+    work = tmp_path / "legit"
+    work.mkdir()
+    good = '"phiMn","note"\n"0.90","see\nlater"\nstress=250 MPa\nequation: 100/400 - 1/4\nobjective: 0.40\n'
+    sealed, _bridge, model = _run(work, _gate(path, code=True), [_reply(good, path, finish=True), _spare()])
     assert len(model.calls) == 1
     assert sealed.error is None
 
