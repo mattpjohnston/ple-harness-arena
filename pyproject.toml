@@ -9,6 +9,7 @@ dependencies = []
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.8", "ty>=0.0.1a1"]
+ledger_verified = ["sympy>=1.12"]
 
 [build-system]
 requires = ["hatchling"]
