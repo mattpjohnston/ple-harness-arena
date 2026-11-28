@@ -631,11 +631,17 @@ def _port_accepts(port: int) -> bool:
 
 
 def test_cancel_during_drain_drops_the_frame_and_stays_within_eight() -> None:
-    asyncio.run(_cancel_during_drain())
+    asyncio.run(_drain_sizes())
 
 
-async def _cancel_during_drain() -> None:
-    payload = b"x" * 8_000_000
+async def _drain_sizes() -> None:
+    for size in (4_000_000, 8_000_000, 10_000_000):
+        peak, saw_write = await _cancel_during_drain(b"x" * size)
+        assert saw_write == 0, (size, peak, saw_write)
+        assert peak <= MAX_IN_FLIGHT, (size, peak, saw_write)
+
+
+async def _cancel_during_drain(payload: bytes) -> tuple[int, int]:
     go_big = asyncio.Event()
     big_box: list[asyncio.Task[bool]] = []
     received: list[dict[str, object]] = []
@@ -662,7 +668,7 @@ async def _cancel_during_drain() -> None:
         compression=None,
     )
     try:
-        await _pause_and_cancel_the_write(socket, go_big, big_box, received)
+        return await _pause_and_cancel_the_write(socket, go_big, big_box, received)
     finally:
         _abort_client(socket)
         await _close(server)
@@ -673,7 +679,7 @@ async def _pause_and_cancel_the_write(
     go_big: asyncio.Event,
     big_box: list[asyncio.Task[bool]],
     received: list[dict[str, object]],
-) -> None:
+) -> tuple[int, int]:
     await socket.send(json.dumps(_task()))
     for _ in range(4):
         received.append(_object(await _recv_text(socket, 2)))
@@ -695,9 +701,8 @@ async def _pause_and_cancel_the_write(
     resume()
     await _collect_until_closed(socket, received)
     requests = [frame for frame in received if frame.get("type") in {"exec", "write_file", "read_file", "http"}]
-    assert all(frame.get("type") != "write_file" for frame in requests)
-    assert len(requests) <= MAX_IN_FLIGHT
-    assert len(requests) == 4
+    saw_write = sum(1 for frame in requests if frame.get("type") == "write_file")
+    return len(requests), saw_write
 
 
 async def _recv_text(socket: ClientConnection, limit: float) -> str:
@@ -719,11 +724,15 @@ def _pause_resume(socket: ClientConnection) -> tuple[Callable[[], None], Callabl
 async def _collect_until_closed(socket: ClientConnection, received: list[dict[str, object]]) -> None:
     while True:
         try:
-            received.append(_object(await _recv_text(socket, 0.5)))
+            raw = await _recv_text(socket, 0.5)
         except TimeoutError:
             return
         except ConnectionClosed:
             return
+        try:
+            received.append(_object(raw))
+        except (json.JSONDecodeError, AssertionError):
+            continue
 
 
 def _abort_client(socket: ClientConnection) -> None:
@@ -732,6 +741,130 @@ def _abort_client(socket: ClientConnection) -> None:
     if abort is not None:
         with contextlib.suppress(Exception):
             abort()
+
+
+def test_cancelled_write_keeps_the_session_and_other_holds() -> None:
+    asyncio.run(_cancelled_write_keeps_the_session())
+
+
+async def _cancelled_write_keeps_the_session() -> None:
+    payload = b"y" * 8_000_000
+    go = asyncio.Event()
+    big_box: list[asyncio.Task[bool]] = []
+
+    async def body(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        del task, model, clock
+        holds = [asyncio.create_task(bridge.exec(f"echo hold {index}", timeout_sec=30)) for index in range(2)]
+        await go.wait()
+        big = asyncio.create_task(bridge.write_file("/app/big.bin", payload, append=False))
+        big_box.append(big)
+        with contextlib.suppress(asyncio.CancelledError):
+            await big
+        finished = await asyncio.wait_for(asyncio.gather(*holds), 3)
+        alive = all(item.exit_code == 0 for item in finished)
+        return Outcome(final_message="alive" if alive else "holds failed")
+
+    server, port = await _serve(_Harness(body))
+    socket = await websockets.connect(
+        f"ws://127.0.0.1:{port}",
+        max_size=None,
+        ping_interval=None,
+        compression=None,
+    )
+    try:
+        await socket.send(json.dumps(_task()))
+        hold_ids: list[str] = []
+        for _ in range(2):
+            frame = _object(await _recv_text(socket, 2))
+            assert frame.get("type") == "exec"
+            hold_ids.append(_text(frame.get("id")))
+        pause, resume = _pause_resume(socket)
+        pause()
+        go.set()
+        for _ in range(200):
+            if big_box:
+                break
+            await asyncio.sleep(0)
+        if not big_box:
+            raise AssertionError("write never started")
+        await asyncio.sleep(0.2)
+        if big_box[0].done():
+            raise AssertionError("write finished before the buffer blocked")
+        big_box[0].cancel()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        resume()
+        terminal, saw_write = await _answer_holds_until_done(socket, hold_ids)
+        assert saw_write == 0
+        assert terminal.get("type") == "done"
+        assert terminal.get("final_message") == "alive"
+    finally:
+        _abort_client(socket)
+        await _close(server)
+
+
+async def _answer_holds_until_done(socket: ClientConnection, hold_ids: list[str]) -> tuple[dict[str, object], int]:
+    replied = False
+    saw_write = 0
+    while True:
+        try:
+            raw = await _recv_text(socket, 3)
+        except TimeoutError:
+            raise AssertionError("session ended without done") from None
+        except ConnectionClosed as exc:
+            raise AssertionError(f"socket closed before done: {exc}") from exc
+        if not replied:
+            for ident in hold_ids:
+                await socket.send(
+                    json.dumps(_result(ident, exit_code=0, output="ok", truncated=False, timed_out=False))
+                )
+            replied = True
+        try:
+            frame = _object(raw)
+        except (json.JSONDecodeError, AssertionError):
+            continue
+        if frame.get("type") == "write_file":
+            saw_write += 1
+        if frame.get("type") in {"done", "error"}:
+            return frame, saw_write
+
+
+def test_cancelled_turn_keeps_the_summary_and_the_usage() -> None:
+    asyncio.run(_cancelled_turn_keeps_the_summary())
+
+
+async def _cancelled_turn_keeps_the_summary() -> None:
+    async def body(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        del task, model, clock
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            await bridge.log("saved summary")
+            await bridge.usage("claude-opus-5-5", 11, 22)
+        return Outcome(final_message="should not win")
+
+    async def reply(frame: dict[str, object]) -> dict[str, object] | None:
+        del frame
+        return None
+
+    server, port = await _serve(_Harness(body))
+    try:
+        async with Evaluator(port, reply) as evaluator:
+            await evaluator.send(_task())
+            await asyncio.sleep(0.05)
+            started = time.monotonic()
+            await evaluator.send({"type": "cancel", "reason": "timeout"})
+            terminal = await evaluator.finished(12)
+        elapsed = time.monotonic() - started
+        assert terminal.get("type") == "done", terminal
+        assert terminal.get("final_message") == "saved summary", terminal
+        assert [frame.get("text") for frame in evaluator.of_type("log")] == ["saved summary"]
+        usage = evaluator.of_type("usage")
+        assert [frame.get("input_tokens") for frame in usage] == [11]
+        assert [frame.get("output_tokens") for frame in usage] == [22]
+        assert elapsed < EVALUATOR_CANCEL_WINDOW_SEC, elapsed
+    finally:
+        await _close(server)
 
 
 def test_clean_close_unblocks_the_session() -> None:
