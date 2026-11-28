@@ -66,11 +66,16 @@ class _Rpc:
     payload: dict[str, Any] | None
 
 
+_SCHEMA_CAP = 4096
+
+
 def offered_names(mcp_names: list[str], last_used: dict[str, int], turn: int) -> list[str]:
     names = list(CORE_TOOLS)
+    refresh = turn > 0 and turn % (UNUSED_TOOL_TURNS + 2) == 0
     for name in mcp_names:
         used = last_used.get(name)
-        if turn < UNUSED_TOOL_TURNS or (used is not None and used >= turn - UNUSED_TOOL_TURNS):
+        recent = used is not None and used >= turn - UNUSED_TOOL_TURNS
+        if turn < UNUSED_TOOL_TURNS or recent or refresh:
             names.append(name)
     return names
 
@@ -87,8 +92,22 @@ def openai_tools(names: list[str], mcp: dict[str, McpTool]) -> list[dict[str, An
             description, parameters = _CORE_SCHEMAS[name]
             tools.append(_function_tool(name, description, parameters))
         elif name in mcp:
-            tools.append(_function_tool(name, mcp[name].description, mcp[name].parameters))
+            tools.append(_function_tool(name, _fit_text(mcp[name].description), _fit_schema(mcp[name].parameters)))
     return tools
+
+
+def _fit_text(text: str) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= _SCHEMA_CAP:
+        return text
+    return raw[:_SCHEMA_CAP].decode("utf-8", errors="ignore")
+
+
+def _fit_schema(parameters: dict[str, Any]) -> dict[str, Any]:
+    raw = json.dumps(parameters, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if len(raw) <= _SCHEMA_CAP:
+        return parameters
+    return {"type": "object"}
 
 
 def parse_mcp_body(body: bytes) -> dict[str, Any] | None:

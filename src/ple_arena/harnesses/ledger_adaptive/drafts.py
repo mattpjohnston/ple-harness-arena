@@ -8,8 +8,8 @@ from ple_arena.interface import Bridge
 
 _SUFFIXES = "xlsx|pptx|docx|yaml|html|json|ifc|csv|pdf|xml|txt|yml|py|md"
 _PATH_RE = re.compile(rf"(?i)(?<![\w.-])((?:/[\w.-]+)+\.(?:{_SUFFIXES})|(?:[\w.-]+/)*[\w.-]+\.(?:{_SUFFIXES}))")
-_WRITE_VERB = re.compile(r"(?i)\b(?:write|deliver|save|produce|output|create|emit)\b")
-_READ_VERB = re.compile(r"(?i)\b(?:read|input|given|provided|source)\b")
+_WRITE_VERB = re.compile(r"(?i)\b(?:write|deliver|save|produce|output|create|emit|deliverable)\b")
+_READ_VERB = re.compile(r"(?i)\b(?:read|input|given|provided|source|using|via)\b")
 _IFC = (
     b"ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
     b"#1=IFCORGANIZATION($,'ledger_adaptive',$,$,$);\nENDSEC;\nEND-ISO-10303-21;\n"
@@ -68,7 +68,9 @@ def _deliverable_path(raw: str, root: str) -> str | None:
     if not parts or any(part in {".", ".."} for part in parts):
         return None
     if not path.startswith("/"):
-        return f"/{path}"
+        path = f"/{path}"
+    if not path.startswith(f"{root}/"):
+        return None
     return path
 
 

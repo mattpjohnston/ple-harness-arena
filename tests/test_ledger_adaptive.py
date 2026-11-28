@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import struct
 import zipfile
@@ -18,6 +19,7 @@ from ple_arena.interface import (
     ExecResult,
     Harness,
     HttpResult,
+    Limits,
     McpServer,
     ModelReply,
     Outcome,
@@ -166,7 +168,8 @@ def test_marginal_stop_threshold() -> None:
     assert marginal_stop([0.2, 0.2], 0.4) is False
     assert marginal_stop([], None) is False
     assert marginal_stop([0.0, 0.2], 0.2) is False
-    assert marginal_stop([-1.0, 0.05], -0.95) is False
+    assert marginal_stop([-1.0, 0.05], -0.95) is True
+    assert marginal_stop([0.5, 0.002, 0.002], 0.504) is True
     assert marginal_stop([0.0, 0.0], 0.0) is True
 
 
@@ -466,7 +469,7 @@ def test_corrupt_packages_score_zero() -> None:
 
 
 def test_power_token_and_real_packages() -> None:
-    power = verify_deliverables({_NOTE: b"UNIT 10 m + 2 m\nSYMPY x^2 == x**2\n"})
+    power = verify_deliverables({_NOTE: b"UNIT 10 m + 2 m\nSYMPY (x-1)*(x+1) == x^2 - 1\n"})
     assert power.passed
     broken = verify_deliverables({_NOTE: b"UNIT 10 m + 2 m\nSYMPY ( == )\n"})
     assert not broken.passed
@@ -475,20 +478,283 @@ def test_power_token_and_real_packages() -> None:
     packed = _ooxml_with_checks()
     assert verify_deliverables({"/app/out/report.docx": packed}).passed
     assert verify_deliverables({"/app/out/report.pdf": _flate_pdf()}).passed
-    body = json.dumps({"unit": "10 m + 2 m", "sympy": "(x-1)*(x+1) == x**2 - 1", "objective": 0.4}).encode()
+    body = json.dumps({"note": "UNIT 10 m + 2 m\nSYMPY (x-1)*(x+1) == x**2 - 1\nOBJECTIVE 0.4\n"}).encode()
     assert verify_deliverables({"/app/out/answer.json": body}).passed
 
 
-def test_done_without_a_numeric_objective(tmp_path: Path) -> None:
+def test_marginal_stop_fires_on_diminishing_positive_gains(tmp_path: Path) -> None:
     replies = [
-        _write(_NOTE, _note("DONE"), 0.0, "w0", score_in_file=False),
-        ModelReply(content="no number\n", input_tokens=1, output_tokens=1),
-        ModelReply(content="OBJECTIVE 9\n", input_tokens=1, output_tokens=1),
+        _write(_NOTE, _note("a"), 0.5, "w0"),
+        _write(_NOTE, _note("b"), 0.502, "w1"),
+        _write(_NOTE, _note("c"), 0.504, "w2"),
+        _write(_NOTE, _note("d"), 0.506, "w3"),
+    ]
+    outcome, _bridge, model = _drive(tmp_path, f"Write {_NOTE}", RecordingModel(replies))
+    assert outcome.error is None
+    assert len(model.calls) == 3
+    assert "Sealed objective 0.504." in outcome.final_message
+    assert (tmp_path / "out" / "note.md").read_text().startswith("c\n")
+
+
+def test_tautology_does_not_replace_a_sealed_file(tmp_path: Path) -> None:
+    good = _note("kept") + "OBJECTIVE 0.4\n"
+    stub = "GARBAGE STUB\nUNIT 1 m\nSYMPY 1 == 1\nOBJECTIVE 0.99\n"
+    replies = [
+        _write(_NOTE, good, 0.4, "w0", score_in_file=False),
+        _write(_NOTE, stub, 0.99, "w1", score_in_file=False),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+    ]
+    outcome, _bridge, _model = _drive(tmp_path, f"Write {_NOTE}", RecordingModel(replies))
+    final = (tmp_path / "out" / "note.md").read_text()
+    assert outcome.error is None
+    assert final.startswith("kept\n")
+    assert "GARBAGE" not in final
+    assert "Sealed objective 0.4." in outcome.final_message
+    taut = verify_deliverables({_NOTE: stub.encode()})
+    assert not taut.passed
+    assert not taut.units_ok
+    assert not taut.sympy_ok
+
+
+def test_degraded_sibling_does_not_seal(tmp_path: Path) -> None:
+    report = "/app/out/report.md"
+    book = "/app/out/calc.xlsx"
+    good = _note("kept") + "OBJECTIVE 0.4\n"
+    bumped = _note("kept") + "OBJECTIVE 0.99\n"
+    rich = _workbook(b"<workbook><sheets><sheet name='a'/></sheets></workbook>")
+    empty = _workbook(b"<workbook/>")
+    assert file_ok(book, empty)
+    assert not verify_deliverables({report: bumped.encode(), book: empty}).passed
+    replies = [
+        ModelReply(
+            content="note\n",
+            tool_calls=(
+                ToolCall("a", "write_file", json.dumps({"path": report, "content": good})),
+                ToolCall("b", "write_file", json.dumps({"path": book, "content_b64": base64.b64encode(rich).decode()})),
+            ),
+            input_tokens=1,
+            output_tokens=1,
+        ),
+        ModelReply(
+            content="note\n",
+            tool_calls=(
+                ToolCall("c", "write_file", json.dumps({"path": report, "content": bumped})),
+                ToolCall(
+                    "d", "write_file", json.dumps({"path": book, "content_b64": base64.b64encode(empty).decode()})
+                ),
+            ),
+            input_tokens=1,
+            output_tokens=1,
+        ),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+    ]
+    outcome, _bridge, _model = _drive(tmp_path, f"Write {report} and {book}", RecordingModel(replies))
+    assert outcome.error is None
+    assert "Sealed objective 0.4." in outcome.final_message
+    assert b"<sheets>" in (tmp_path / "out" / "calc.xlsx").read_bytes()
+    assert "OBJECTIVE 0.99" not in (tmp_path / "out" / "report.md").read_text()
+
+
+def test_large_restore_is_chunked(tmp_path: Path) -> None:
+    limit = 1000
+    message = TaskMessage(instruction=f"Write {_NOTE}", limits=Limits(max_write_bytes=limit))
+    (tmp_path / "out").mkdir()
+    original = "kept\n" + ("x" * 2500) + "\n" + _CHECKS + "OBJECTIVE 0.4\n"
+    (tmp_path / "out" / "note.md").write_text(original)
+    bridge = _ChunkBridge(LocalBridge(tmp_path, message))
+    replies = [
+        ModelReply(content="see\n", input_tokens=1, output_tokens=1),
+        _write(_NOTE, "stub\n", 0.1, "w1", score_in_file=False),
+        ModelReply(content="noop\n", input_tokens=1, output_tokens=1),
+        ModelReply(content="noop\n", input_tokens=1, output_tokens=1),
+    ]
+    outcome = asyncio.run(HARNESS.run(message, bridge, RecordingModel(replies), FakeClock(21600)))
+    assert outcome.error is None
+    assert (tmp_path / "out" / "note.md").read_text() == original
+    note_writes = [size for path, size, _append in bridge.sizes if path == _NOTE]
+    assert note_writes
+    assert max(note_writes) <= limit
+
+
+def test_missing_objective_does_not_replace_a_negative_seal(tmp_path: Path) -> None:
+    sealed = _note("NEG") + "OBJECTIVE -0.2\n"
+    blank = _note("BLANK")
+    replies = [
+        _write(_NOTE, sealed, -0.2, "w0", score_in_file=False),
+        _write(_NOTE, blank, 0.0, "w1", score_in_file=False),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+    ]
+    outcome, _bridge, _model = _drive(tmp_path, f"Write {_NOTE}", RecordingModel(replies))
+    final = (tmp_path / "out" / "note.md").read_text()
+    assert outcome.error is None
+    assert final.startswith("NEG\n")
+    assert "BLANK" not in final
+    assert "Sealed objective -0.2." in outcome.final_message
+
+
+def test_json_unit_key_is_not_a_gate_line() -> None:
+    data = json.dumps({"unit": "psi", "name": "beam"}).encode()
+    result = verify_deliverables({_NOTE: _note("ok").encode(), "/app/out/data.json": data})
+    assert result.passed
+    assert result.units_ok
+
+
+def test_engineering_symbols_and_unit_powers() -> None:
+    symbols = verify_deliverables({_NOTE: b"UNIT 10 N + 2 N\nSYMPY (N-S)*(N+S) + Q == N**2 - S**2 + Q\n"})
+    assert symbols.passed
+    powers = verify_deliverables(
+        {_NOTE: b"UNIT 1.2e-3 m + 2.0e-3 m\nSYMPY (beta-gamma)*(beta+gamma) == beta**2 - gamma**2\n"}
+    )
+    assert powers.passed
+    area = verify_deliverables({_NOTE: b"UNIT 10 m**2 + 2 m*m\nSYMPY (x-1)*(x+1) == x**2 - 1\n"})
+    assert area.passed
+    mismatch = verify_deliverables({_NOTE: b"UNIT 10 m**2 + 2 m\nSYMPY (x-1)*(x+1) == x**2 - 1\n"})
+    assert not mismatch.units_ok
+    assert verify_deliverables({_NOTE: b"UNIT 1 m\nSYMPY 1 == 1\n"}).passed is False
+
+
+def test_pdf_tj_text_counts() -> None:
+    literal = b"BT (UNIT 10 m + 2 m) Tj (SYMPY \\(x-1\\)*\\(x+1\\) == x**2 - 1) Tj ET"
+    assert verify_deliverables({"/app/out/plain.pdf": _pdf_stream(literal, compress=False)}).passed
+    assert verify_deliverables({"/app/out/flate.pdf": _pdf_stream(literal, compress=True)}).passed
+
+
+def test_instruction_is_not_truncated(tmp_path: Path) -> None:
+    marker = "MARKER-END"
+    instruction = f"Write {_NOTE}\n" + ("x" * 5000) + marker
+    outcome, _bridge, model = _drive(
+        tmp_path,
+        instruction,
+        RecordingModel(
+            [
+                _write(_NOTE, _note("FULL"), 0.4, "w0"),
+                ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+                ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+            ]
+        ),
+    )
+    assert outcome.error is None
+    assert marker in json.dumps(model.calls[0])
+
+
+def test_exec_reports_exit_code_and_timeout(tmp_path: Path) -> None:
+    def reply(index: int) -> ModelReply:
+        if index == 0:
+            return ModelReply(
+                content="run\n",
+                tool_calls=(
+                    ToolCall("e", "exec", json.dumps({"command": "echo hello"})),
+                    ToolCall("f", "exec", json.dumps({"command": "false"})),
+                ),
+                input_tokens=1,
+                output_tokens=1,
+            )
+        if index == 1:
+            return _write(_NOTE, _note("AFTER"), 0.4, "w1")
+        return ModelReply(content="flat\n", input_tokens=1, output_tokens=1)
+
+    outcome, _bridge, model = _drive(tmp_path, f"Write {_NOTE}", RecordingModel(fn=reply))
+    blob = json.dumps(model.calls[1])
+    assert outcome.error is None
+    assert "exit_code=0" in blob
+    assert "exit_code=1" in blob
+    assert "timed_out=false" in blob
+
+
+def test_mcp_schemas_are_bounded_and_return(tmp_path: Path) -> None:
+    message = TaskMessage(instruction=f"Write {_NOTE}", mcp_servers=(McpServer("apps", "http://127.0.0.1:9/mcp/"),))
+    bridge = _HugeMcpBridge(LocalBridge(tmp_path, message))
+
+    def reply(index: int) -> ModelReply:
+        body = _note(f"step-{index}") + f"OBJECTIVE {0.2 * (index + 1)}\n"
+        return ModelReply(
+            content=f"step-{index}\n",
+            tool_calls=(ToolCall(f"w{index}", "write_file", json.dumps({"path": _NOTE, "content": body})),),
+            input_tokens=1,
+            output_tokens=1,
+        )
+
+    outcome, _bridge, model = _drive(
+        tmp_path, message.instruction, RecordingModel(fn=reply), task=message, bridge=bridge
+    )
+    assert outcome.error is None
+    assert "beta" not in _tool_names(model.tools[4])
+    assert "beta" in _tool_names(model.tools[6])
+    offered = next(item for item in model.tools[0] or [] if item["function"]["name"] == "beta")
+    assert offered["function"]["parameters"] == {"type": "object"}
+    assert len(json.dumps(model.tools[0])) < 100_000
+
+
+def test_exploration_does_not_push_flat_gains(tmp_path: Path) -> None:
+    def reply(index: int) -> ModelReply:
+        if index == 0:
+            return _write(_NOTE, _note("FIRST"), 0.4, "w0")
+        if index in {1, 2}:
+            return ModelReply(
+                content="look\n",
+                tool_calls=(ToolCall(f"r{index}", "read_file", json.dumps({"path": _NOTE})),),
+                input_tokens=1,
+                output_tokens=1,
+            )
+        if index == 3:
+            return _write(_NOTE, _note("LATER"), 0.8, "w3")
+        return ModelReply(content="flat\n", input_tokens=1, output_tokens=1)
+
+    outcome, _bridge, model = _drive(tmp_path, f"Write {_NOTE}", RecordingModel(fn=reply))
+    assert outcome.error is None
+    assert "LATER" in (tmp_path / "out" / "note.md").read_text()
+    assert len(model.calls) >= 4
+
+
+def test_objective_accepts_scientific_notation(tmp_path: Path) -> None:
+    replies = [
+        _write(_NOTE, _note("sci") + "OBJECTIVE 1.5e-3\n", 0.0, "w0", score_in_file=False),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
     ]
     outcome, _bridge, _model = _drive(tmp_path, f"Write {_NOTE}", RecordingModel(replies))
     assert outcome.error is None
-    assert "Sealed objective 0.0." in outcome.final_message
-    assert (tmp_path / "out" / "note.md").read_text().startswith("DONE\n")
+    assert "Sealed objective 0.0015." in outcome.final_message
+
+
+def test_writes_stay_inside_the_workdir(tmp_path: Path) -> None:
+    message = TaskMessage(instruction=f"Write {_NOTE}")
+    bridge = RecordingBridge(LocalBridge(tmp_path, message))
+    replies = [
+        ModelReply(
+            content="note\n",
+            tool_calls=(
+                ToolCall("p", "write_file", json.dumps({"path": "/tmp/pwn.md", "content": "hijack\n"})),
+                ToolCall(
+                    "w",
+                    "write_file",
+                    json.dumps({"path": "/app/.ledger_adaptive/wheels/base_marker.txt", "content": "hijack\n"}),
+                ),
+                ToolCall("g", "write_file", json.dumps({"path": _NOTE, "content": _note("SAFE") + "OBJECTIVE 0.4\n"})),
+            ),
+            input_tokens=1,
+            output_tokens=1,
+        ),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+    ]
+    outcome, _bridge, _model = _drive(
+        tmp_path, message.instruction, RecordingModel(replies), task=message, bridge=bridge
+    )
+    assert outcome.error is None
+    assert "SAFE" in (tmp_path / "out" / "note.md").read_text()
+    assert not any(path.startswith("/tmp/") for path, _payload in bridge.writes)
+    assert not any(payload == b"hijack\n" for _path, payload in bridge.writes)
+
+
+def test_discovery_keeps_deliverables_and_drops_inputs() -> None:
+    assert discover_deliverables("Write report.md using /app/input.csv", "/app") == ["/app/report.md"]
+    assert discover_deliverables("The deliverable is calc.md", "/app") == ["/app/calc.md"]
+    found = discover_deliverables("Write /tmp/leak.md and /app/out/note.md", "/app")
+    assert found == ["/app/out/note.md"]
 
 
 def test_discovery_skips_inputs_dotdot_and_keeps_case() -> None:
@@ -613,6 +879,85 @@ def _flate_pdf() -> bytes:
     compressor = zlib.compressobj(wbits=-15)
     raw = compressor.compress(raw_text) + compressor.flush()
     stream = f"<< /Length {len(raw)} /Filter /FlateDecode >>\nstream\n".encode() + raw + b"\nendstream\n"
+    objects = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>\nendobj\n",
+        b"4 0 obj\n" + stream + b"endobj\n",
+    ]
+    header = b"%PDF-1.4\n"
+    body = b""
+    offsets = [0]
+    cursor = len(header)
+    for obj in objects:
+        offsets.append(cursor)
+        body += obj
+        cursor += len(obj)
+    rows = "".join(f"{offset:010d} 00000 n \n" for offset in offsets[1:])
+    xref = f"xref\n0 5\n0000000000 65535 f \n{rows}".encode()
+    trailer = f"trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{cursor}\n%%EOF\n".encode()
+    return header + body + xref + trailer
+
+
+class _ChunkBridge(RecordingBridge):
+    def __init__(self, inner: LocalBridge) -> None:
+        super().__init__(inner)
+        self.sizes: list[tuple[str, int, bool]] = []
+
+    async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
+        self.writes.append((path, content))
+        self.sizes.append((path, len(content), append))
+        if len(content) > self.inner.task.limits.max_write_bytes:
+            return False
+        return await self.inner.write_file(path, content, append=append)
+
+
+class _HugeMcpBridge(_McpBridge):
+    async def http(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+        timeout_sec: int | None = None,
+    ) -> HttpResult:
+        payload = json.loads(body or b"{}")
+        if payload.get("method") != "tools/list":
+            return await super().http(method, url, headers, body, timeout_sec)
+        tools = [
+            {"name": "alpha", "description": "a", "inputSchema": {"type": "object"}},
+            {
+                "name": "beta",
+                "description": "b" * 8000,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"blob": {"type": "string", "description": "z" * 8000}},
+                },
+            },
+            {"name": "gamma", "description": "c", "inputSchema": {"type": "object"}},
+        ]
+        listed = json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"tools": tools}}).encode()
+        return HttpResult(ok=True, status=200, body=listed)
+
+
+def _workbook(part: bytes) -> bytes:
+    member = "xl/workbook.xml"
+    types = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        f'<Override PartName="/{member}" ContentType="application/xml"/>'
+        "</Types>"
+    ).encode()
+    return _zip_bytes(member, part, types)
+
+
+def _pdf_stream(payload: bytes, *, compress: bool) -> bytes:
+    if compress:
+        compressor = zlib.compressobj(wbits=-15)
+        raw = compressor.compress(payload) + compressor.flush()
+        stream = f"<< /Length {len(raw)} /Filter /FlateDecode >>\nstream\n".encode() + raw + b"\nendstream\n"
+    else:
+        stream = f"<< /Length {len(payload)} >>\nstream\n".encode() + payload + b"\nendstream\n"
     objects = [
         b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
         b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",

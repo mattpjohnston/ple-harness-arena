@@ -92,8 +92,17 @@ class _Loop:
             await self.bridge.usage(reply.model, reply.input_tokens, reply.output_tokens, reply.cache_read_tokens)
             input_tokens += reply.input_tokens
             output_tokens += reply.output_tokens
-            history.extend(await run_tool_calls(reply, self.bridge, self.mcp, last_used, turns))
-            seal, failed = await _settle(self.bridge, self.paths, seal, gains)
+            history.extend(
+                await run_tool_calls(reply, self.bridge, self.mcp, last_used, turns, workdir=self.task.workdir)
+            )
+            seal, failed = await _settle(
+                self.bridge,
+                self.paths,
+                seal,
+                gains,
+                explored=bool(reply.tool_calls),
+                limit=self.task.limits.max_write_bytes,
+            )
             turns += 1
             if failed:
                 blown = "rollback failed"
@@ -111,6 +120,9 @@ async def _settle(
     paths: list[str],
     seal: Seal | None,
     gains: list[float],
+    *,
+    explored: bool,
+    limit: int,
 ) -> tuple[Seal | None, bool]:
     try:
         current = {path: await bridge.read_file(path) or b"" for path in paths}
@@ -119,31 +131,46 @@ async def _settle(
     except Exception:
         if seal is None:
             return None, False
-        gains.append(0.0)
-        return seal, not await _restore(bridge, seal)
-    objective = 0.0 if scored is None else scored
-    if gate.passed and (seal is None or objective > seal.objective):
+        return seal, not await _restore(bridge, seal, limit)
+    if gate.passed and scored is not None and (seal is None or scored > seal.objective):
         previous = 0.0 if seal is None else seal.objective
-        gains.append(objective - previous)
+        gains.append(scored - previous)
         saved = {path: bytes(payload) for path, payload in current.items()}
-        return Seal(objective, saved), False
+        return Seal(scored, saved), False
     if seal is None:
         return None, False
-    gains.append(0.0)
-    return seal, not await _restore(bridge, seal)
+    same = all(current.get(path) == payload for path, payload in seal.files.items())
+    if same:
+        if not explored:
+            gains.append(0.0)
+        return seal, False
+    return seal, not await _restore(bridge, seal, limit)
 
 
-async def _restore(bridge: Bridge, seal: Seal) -> bool:
+async def _restore(bridge: Bridge, seal: Seal, limit: int) -> bool:
     ok = True
     for path, payload in seal.files.items():
-        try:
-            wrote = await bridge.write_file(path, payload)
-        except Exception:
-            ok = False
-            continue
-        if not wrote:
+        if not await _put_limited(bridge, path, payload, limit):
             ok = False
     return ok
+
+
+async def _put_limited(bridge: Bridge, path: str, payload: bytes, limit: int) -> bool:
+    if limit <= 0:
+        return False
+    try:
+        if len(payload) <= limit:
+            return bool(await bridge.write_file(path, payload))
+        if not await bridge.write_file(path, payload[:limit]):
+            return False
+        offset = limit
+        while offset < len(payload):
+            if not await bridge.write_file(path, payload[offset : offset + limit], append=True):
+                return False
+            offset += limit
+    except Exception:
+        return False
+    return True
 
 
 async def _restore_unparsed(bridge: Bridge, paths: list[str]) -> bool:
@@ -169,7 +196,7 @@ async def _restore_unparsed(bridge: Bridge, paths: list[str]) -> bool:
 def _messages(instruction: str, card: str, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         {"role": "system", "content": _SYSTEM},
-        {"role": "user", "content": instruction[:4000] + "\n\n" + card},
+        {"role": "user", "content": instruction + "\n\n" + card},
         *history,
     ]
 

@@ -17,6 +17,7 @@ class _Ctx:
     mcp: dict[str, McpTool]
     last_used: dict[str, int]
     turn: int
+    workdir: str
     nested: bool = False
 
 
@@ -26,6 +27,8 @@ async def run_tool_calls(
     mcp: dict[str, McpTool],
     last_used: dict[str, int],
     turn: int,
+    *,
+    workdir: str,
 ) -> list[dict[str, Any]]:
     assistant: dict[str, Any] = {"role": "assistant", "content": reply.content or ""}
     if reply.tool_calls:
@@ -36,7 +39,7 @@ async def run_tool_calls(
     messages = [assistant]
     for call in reply.tool_calls:
         last_used[call.name] = turn
-        ctx = _Ctx(bridge, mcp, last_used, turn)
+        ctx = _Ctx(bridge, mcp, last_used, turn, workdir)
         text = await _from_json(call.name, call.arguments, ctx)
         messages.append({"role": "tool", "tool_call_id": call.id, "content": text[:TOOL_RESULT_CHAR_CAP]})
     return messages
@@ -62,7 +65,7 @@ async def _invoke(name: str, args: dict[str, Any], ctx: _Ctx) -> str:
     elif name == "read_file":
         text = await _read(args, ctx.bridge)
     elif name == "write_file":
-        text = await _write(args, ctx.bridge)
+        text = await _write(args, ctx.bridge, ctx.workdir)
     elif name not in ctx.mcp:
         text = f"unknown tool {name}"
     else:
@@ -99,7 +102,7 @@ async def _batch_call(call: Any, ctx: _Ctx, seen_reads: set[str]) -> str:
     if name == "read_file" and isinstance(path, str):
         seen_reads.add(path)
     ctx.last_used[name] = ctx.turn
-    nested = _Ctx(ctx.bridge, ctx.mcp, ctx.last_used, ctx.turn, nested=True)
+    nested = _Ctx(ctx.bridge, ctx.mcp, ctx.last_used, ctx.turn, ctx.workdir, nested=True)
     return await _invoke(name, parsed, nested)
 
 
@@ -124,7 +127,8 @@ async def _exec(args: dict[str, Any], bridge: Bridge) -> str:
         result = await bridge.exec(command)
     except Exception:
         return "exec: failed"
-    return result.output
+    timed_out = "true" if result.timed_out else "false"
+    return f"exit_code={result.exit_code}\ntimed_out={timed_out}\n{result.output}"
 
 
 async def _read(args: dict[str, Any], bridge: Bridge) -> str:
@@ -140,8 +144,8 @@ async def _read(args: dict[str, Any], bridge: Bridge) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-async def _write(args: dict[str, Any], bridge: Bridge) -> str:
-    path = _safe_path(args.get("path"))
+async def _write(args: dict[str, Any], bridge: Bridge, workdir: str) -> str:
+    path = _confined(args.get("path"), workdir)
     if path is None:
         return "write_file: missing path"
     payload = _file_bytes(args)
@@ -152,6 +156,22 @@ async def _write(args: dict[str, Any], bridge: Bridge) -> str:
     except Exception:
         return "write_file: rejected"
     return "write_file: ok" if ok else "write_file: rejected"
+
+
+def _confined(path: Any, workdir: str) -> str | None:
+    safe = _safe_path(path)
+    if safe is None:
+        return None
+    root = workdir.replace("\\", "/").rstrip("/")
+    parts = [part for part in safe.replace("\\", "/").split("/") if part]
+    if not root.startswith("/") or ".." in root.split("/") or ".." in parts or "." in parts:
+        return None
+    normalized = "/" + "/".join(parts)
+    if not normalized.startswith(f"{root}/"):
+        return None
+    if "/.ledger_adaptive/" in f"{normalized}/":
+        return None
+    return safe
 
 
 def _safe_path(path: Any) -> str | None:

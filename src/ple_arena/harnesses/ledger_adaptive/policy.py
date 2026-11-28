@@ -11,7 +11,7 @@ RELATIVE_GAIN = 0.05
 TOOL_RESULT_CHAR_CAP = 2000
 BATCH_LIMIT = 8
 
-_OBJECTIVE = re.compile(r"(?m)^OBJECTIVE\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*$")
+_OBJECTIVE = re.compile(r"(?m)^OBJECTIVE\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*$")
 
 
 @dataclass(frozen=True)
@@ -46,7 +46,7 @@ class CostRecord:
 
 
 def marginal_stop(gains: list[float], best: float | None) -> bool:
-    if best is None or len(gains) < GAIN_WINDOW or gains[-1] > 0:
+    if best is None or len(gains) < GAIN_WINDOW:
         return False
     window = gains[-GAIN_WINDOW:]
     expected = sum(window) / len(window)

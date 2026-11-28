@@ -21,7 +21,8 @@ from sympy.parsing.sympy_parser import (
 _UNIT_LINE = re.compile(r"(?m)^UNIT\s+(.+)$")
 _SYMPY_LINE = re.compile(r"(?m)^SYMPY\s+(.+)$")
 _SYMPY_CHARS = re.compile(r"^[0-9A-Za-z_+\-*/^().,\s]+$")
-_NUMBER = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)")
+_NUMBER = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+_PDF_LITERAL = re.compile(r"\((?:\\.|[^)\\])*\)")
 _TRANSFORMATIONS = (*standard_transformations, implicit_multiplication_application, convert_xor)
 _PDF_MIN = 128
 _STREAM = re.compile(rb"stream\r?\n(.*?)endstream", re.DOTALL)
@@ -118,7 +119,7 @@ def _suffix_ok(suffix: str, data: bytes) -> bool:
 
 def verify_deliverables(files: dict[str, bytes]) -> GateResult:
     try:
-        files_ok = all(file_ok(path, data) for path, data in files.items())
+        files_ok = all(file_ok(path, data) and _substantive(path, data) for path, data in files.items())
         text = deliverable_text(files)
         units_ok = _units_ok(text)
         sympy_ok = _sympy_ok(text)
@@ -221,15 +222,6 @@ def _json_text(data: bytes) -> str:
 def _json_fields(value: object) -> str:
     lines: list[str] = []
     if isinstance(value, dict):
-        unit = value.get("unit")
-        if isinstance(unit, str):
-            lines.append(f"UNIT {unit}")
-        identity = value.get("sympy")
-        if isinstance(identity, str):
-            lines.append(f"SYMPY {identity}")
-        objective = value.get("objective")
-        if isinstance(objective, (int, float)) and not isinstance(objective, bool):
-            lines.append(f"OBJECTIVE {objective}")
         for child in value.values():
             lines.append(_json_fields(child))
     elif isinstance(value, list):
@@ -251,7 +243,40 @@ def _pdf_text(data: bytes) -> str:
                 continue
             else:
                 break
-    return _plain("\n".join(parts))
+    return _plain(_pdf_literals("\n".join(parts)))
+
+
+def _pdf_literals(text: str) -> str:
+    found = [text]
+    for match in _PDF_LITERAL.finditer(text):
+        found.append(_unescape_pdf(match.group(0)[1:-1]))
+    return "\n".join(found)
+
+
+def _unescape_pdf(raw: str) -> str:
+    out: list[str] = []
+    index = 0
+    while index < len(raw):
+        if raw[index] == "\\" and index + 1 < len(raw):
+            nxt = raw[index + 1]
+            out.append({"n": "\n", "r": "\r", "t": "\t", "(": "(", ")": ")", "\\": "\\"}.get(nxt, nxt))
+            index += 2
+            continue
+        out.append(raw[index])
+        index += 1
+    return "".join(out)
+
+
+def _substantive(path: str, data: bytes) -> bool:
+    member = _OFFICE.get(Path(path).suffix.lower())
+    if member is None:
+        return True
+    try:
+        with zipfile.ZipFile(BytesIO(data)) as zipped:
+            root = ET.fromstring(zipped.read(member))
+    except (zipfile.BadZipFile, zlib.error, ET.ParseError, UnicodeError, ValueError, OSError):
+        return False
+    return len(list(root)) > 0 or bool((root.text or "").strip())
 
 
 def _office_text(data: bytes) -> str:
@@ -268,13 +293,28 @@ def _units_ok(text: str) -> bool:
 
 
 def _unit_line_ok(expr: str) -> bool:
-    if not expr.strip() or len(expr) > 180:
+    if not expr.strip() or len(expr) > 180 or not _combines(expr):
         return False
     try:
         _parse_unit(expr)
     except UnitError:
         return False
     return True
+
+
+def _combines(expr: str) -> bool:
+    try:
+        tokens = _tokenize(expr)
+    except UnitError:
+        return False
+    prev_value = False
+    for tok in tokens:
+        if tok.kind == "op" and tok.text in {"*", "/", "**"}:
+            return True
+        if tok.kind == "op" and tok.text in {"+", "-"} and prev_value:
+            return True
+        prev_value = tok.kind in {"num", "unit"} or tok.text == ")"
+    return False
 
 
 def _sympy_ok(text: str) -> bool:
@@ -290,9 +330,13 @@ def _sympy_line_ok(expr: str) -> bool:
         return False
     if _SYMPY_CHARS.fullmatch(lhs) is None or _SYMPY_CHARS.fullmatch(rhs) is None:
         return False
+    names = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", f"{lhs} {rhs}"))
+    locals_ = {name: sympy.Symbol(name) for name in names}
     try:
-        left = parse_expr(lhs, transformations=_TRANSFORMATIONS)
-        right = parse_expr(rhs, transformations=_TRANSFORMATIONS)
+        left = parse_expr(lhs, local_dict=locals_, transformations=_TRANSFORMATIONS)
+        right = parse_expr(rhs, local_dict=locals_, transformations=_TRANSFORMATIONS)
+        if left == right:
+            return False
         delta = sympy.simplify(left - right)
     except (sympy.SympifyError, TypeError, ValueError, SyntaxError, TokenError, AttributeError):
         return False
@@ -316,6 +360,10 @@ def _tokenize(expr: str) -> list[_Tok]:
     while index < len(expr):
         if expr[index].isspace():
             index += 1
+            continue
+        if expr.startswith("**", index) or expr[index] == "^":
+            tokens.append(_Tok("op", "**"))
+            index += 2 if expr.startswith("**", index) else 1
             continue
         if expr[index] in "+-*/()":
             tokens.append(_Tok("op", expr[index]))
@@ -383,10 +431,40 @@ class _Parser:
             self._pop()
             if nxt.text == "-":
                 sign = -sign
-        atom = self._atom()
+        atom = self._power(self._atom())
         if sign < 0:
             return _Value(-atom.mag, atom.dim)
         return atom
+
+    def _power(self, base: _Value) -> _Value:
+        while True:
+            nxt = self._peek()
+            if nxt is None or nxt.text != "**":
+                return base
+            self._pop()
+            sign = 1
+            nxt = self._peek()
+            if nxt is not None and nxt.kind == "op" and nxt.text in {"+", "-"}:
+                self._pop()
+                if nxt.text == "-":
+                    sign = -1
+            exp = self._pop()
+            if exp.kind != "num" or exp.number != int(exp.number):
+                raise UnitError
+            power = int(exp.number) * sign
+            mass, length, time, current, temp, amount, luminous = base.dim
+            base = _Value(
+                base.mag**power,
+                (
+                    mass * power,
+                    length * power,
+                    time * power,
+                    current * power,
+                    temp * power,
+                    amount * power,
+                    luminous * power,
+                ),
+            )
 
     def _atom(self) -> _Value:
         tok = self._pop()
