@@ -136,14 +136,14 @@ _TOOLS: list[dict[str, Any]] = [
 
 
 async def write_initial_drafts(bridge: Bridge, task: TaskMessage) -> None:
-    plan = parse_plan(task.instruction)
+    plan = parse_plan(task.instruction, task.workdir)
     await _draft(bridge, task, plan.checks)
 
 
 async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
     try:
         await _install(bridge, task)
-        plan = parse_plan(task.instruction)
+        plan = parse_plan(task.instruction, task.workdir)
         checks = plan.checks
         input_paths = frozenset(plan.inputs)
         trusted = await _capture_limits(bridge, checks)
@@ -525,11 +525,11 @@ async def _dispatch_tool(
 ) -> tuple[str, tuple[CheckSpec, ...]]:
     kind = _TOOL_KINDS.get(call.name)
     if kind is not None:
-        return await _run_check_tool(bridge, checks, trusted, call, kind, input_paths=input_paths)
+        return await _run_check_tool(bridge, checks, trusted, call, kind, input_paths=input_paths, workdir=task.workdir)
     if call.name == "write_file":
         return await _write_tool(bridge, task, call), checks
     if call.name == "read_file":
-        return await _read_tool(bridge, call), checks
+        return await _read_tool(bridge, call, task.workdir), checks
     if call.name == "exec":
         return await _exec_tool(bridge, task, clock, call), checks
     return f"unknown tool {call.name}", checks
@@ -543,11 +543,12 @@ async def _run_check_tool(
     kind: CheckKind,
     *,
     input_paths: frozenset[str],
+    workdir: str,
 ) -> tuple[str, tuple[CheckSpec, ...]]:
     path = _object_args(call).get("path")
     if not isinstance(path, str):
         return f"{call.name} needs a path", checks
-    rel = normalize_path(path)
+    rel = normalize_path(path, workdir)
     if not rel:
         return f"{call.name} needs a path inside the workdir", checks
     if (
@@ -556,7 +557,7 @@ async def _run_check_tool(
         and not any(spec.kind == "deliverable" and spec.path == rel for spec in checks)
     ):
         return f"{rel} is a supplied input file, not a requested deliverable", checks
-    checks = with_check(checks, kind, rel)
+    checks = with_check(checks, kind, rel, workdir)
     report = await _evaluate_check(bridge, CheckSpec(kind, rel), trusted)
     return _finding_lines(json.dumps(report.to_json())), checks
 
@@ -567,7 +568,7 @@ async def _write_tool(bridge: Bridge, task: TaskMessage, call: ToolCall) -> str:
     content = args.get("content")
     if not isinstance(path, str) or not isinstance(content, str):
         return "write_file needs path and content"
-    rel = normalize_path(path)
+    rel = normalize_path(path, task.workdir)
     if not rel:
         return "write_file needs a path inside the workdir"
     try:
@@ -577,11 +578,11 @@ async def _write_tool(bridge: Bridge, task: TaskMessage, call: ToolCall) -> str:
     return f"wrote {rel}"
 
 
-async def _read_tool(bridge: Bridge, call: ToolCall) -> str:
+async def _read_tool(bridge: Bridge, call: ToolCall, workdir: str) -> str:
     path = _object_args(call).get("path")
     if not isinstance(path, str):
         return "read_file needs a path"
-    rel = normalize_path(path)
+    rel = normalize_path(path, workdir)
     if not rel:
         return "read_file needs a path inside the workdir"
     data = await bridge.read_file(rel)
@@ -593,11 +594,25 @@ async def _read_tool(bridge: Bridge, call: ToolCall) -> str:
     return text
 
 
+def _command_timeout(clock: Clock, task: TaskMessage) -> int | None:
+    cap = task.limits.exec_timeout_sec
+    left = clock.remaining()
+    if left is None:
+        return cap
+    usable = int(left - _STOP_MARGIN_SEC)
+    if usable < 1:
+        return None
+    return min(cap, usable)
+
+
 async def _exec_tool(bridge: Bridge, task: TaskMessage, clock: Clock, call: ToolCall) -> str:
     command = _object_args(call).get("command")
     if not isinstance(command, str) or not command.strip():
         return "exec needs a command"
-    result = await bridge.exec(task_shell(command), timeout_sec=task.limits.exec_timeout_sec)
+    timeout = _command_timeout(clock, task)
+    if timeout is None:
+        return "Time left is below the stop margin."
+    result = await bridge.exec(task_shell(command), timeout_sec=timeout)
     missing = missing_solver_module(result.output)
     if (
         result.exit_code != 0
@@ -605,7 +620,10 @@ async def _exec_tool(bridge: Bridge, task: TaskMessage, clock: Clock, call: Tool
         and not _forbidden(task.instruction, missing)
         and await stage_named_packages(bridge, task, clock, (missing,))
     ):
-        result = await bridge.exec(task_shell(command), timeout_sec=task.limits.exec_timeout_sec)
+        timeout = _command_timeout(clock, task)
+        if timeout is None:
+            return "Time left is below the stop margin."
+        result = await bridge.exec(task_shell(command), timeout_sec=timeout)
     body = result.output
     if len(body) > _READ_CAP:
         body = body[:_READ_CAP] + "\ntruncated"

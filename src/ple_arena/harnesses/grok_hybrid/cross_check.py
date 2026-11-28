@@ -11,7 +11,7 @@ import shlex
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ple_arena.harnesses.grok_hybrid.cross_units import (
     UnitMismatchError,
@@ -20,7 +20,7 @@ from ple_arena.harnesses.grok_hybrid.cross_units import (
     normalise_units,
     same_dimension,
 )
-from ple_arena.harnesses.grok_hybrid.plan import has_diagnostics
+from ple_arena.harnesses.grok_hybrid.plan import has_diagnostics, mention_role
 from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import text_document
 from ple_arena.harnesses.grok_hybrid.runtime import out_of_time, report_usage, task_shell, write_chunked
 from ple_arena.interface import Bridge, Clock, ModelClient, Outcome, TaskMessage
@@ -157,8 +157,7 @@ def deliverable_paths(instruction: str, workdir: str) -> list[str]:
         if marked:
             found.extend(_PATH.findall(marked.group(1)))
     if not found:
-        for match in _PATH.findall(instruction):
-            found.append(match)
+        found.extend(_write_targets(instruction))
     if not found:
         root = workdir.rstrip("/") or "/app"
         found.append(f"{root}/deliverable.md")
@@ -167,6 +166,23 @@ def deliverable_paths(instruction: str, workdir: str) -> list[str]:
         if path not in unique:
             unique.append(path)
     return unique
+
+
+def _write_targets(instruction: str) -> list[str]:
+    found: list[str] = []
+    role: Literal["input", "output"] | None = None
+    saw_output = False
+    cursor = 0
+    for match in _PATH.finditer(instruction):
+        role, saw_output = mention_role(
+            instruction[cursor : match.start()],
+            saw_output=saw_output,
+            current=role,
+        )
+        cursor = match.end()
+        if role == "output":
+            found.append(match.group(1))
+    return found
 
 
 def parse_proposals(text: str) -> list[Proposal]:

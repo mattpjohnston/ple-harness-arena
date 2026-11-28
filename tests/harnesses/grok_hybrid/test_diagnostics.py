@@ -713,8 +713,10 @@ def test_diagnostic_command_timeout_stays_within_the_remaining_budget(tmp_path: 
 
     usable = int(remaining - 90)
     assert bridge.timeouts
-    assert all(timeout is not None and timeout <= usable for timeout in bridge.timeouts)
-    assert all(timeout < task.limits.exec_timeout_sec for timeout in bridge.timeouts)
+    for timeout in bridge.timeouts:
+        assert timeout is not None
+        assert timeout <= usable
+        assert timeout < task.limits.exec_timeout_sec
     assert "exit 0" in json.dumps(model.calls[1])
     assert (tmp_path / "memo.md").read_text() == memo
     assert outcome.error is None
