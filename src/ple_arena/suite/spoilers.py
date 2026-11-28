@@ -20,7 +20,7 @@ FORBIDDEN_WORDS = (
 # Structured inputs are allowed to contain the numbers a solver must read.
 # Comments, filenames, task.json, and every other file are not.
 _DATA_SUFFIXES = {".pdf", ".csv", ".xlsx", ".ifc", ".sse"}
-_NUMBER = re.compile(r"(?<![\w.])[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?(?!\w)")
+_NUMBER = re.compile(r"(?<![A-Za-z0-9.])[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?(?![A-Za-z0-9])")
 _COMMENT = re.compile(
     r"/\*[\s\S]*?\*/|<!--[\s\S]*?-->|(?<!:)//[^\n]*|(?:^|\s)#(?!\d+=)[^\n]*|^%[^\n]*",
     re.MULTILINE,
@@ -176,7 +176,7 @@ def _number_hit(text: str, answers: Sequence[object]) -> str | None:
                 continue
             if isinstance(answer, float) and not _finite(answer):
                 continue
-            if parsed == float(answer):
+            if math.isclose(parsed, float(answer), rel_tol=1e-9, abs_tol=1e-9):
                 return literal
     return None
 

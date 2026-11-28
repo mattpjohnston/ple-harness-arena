@@ -453,6 +453,66 @@ def _leak_task(tmp_path: Path, name: str) -> Path:
     return task
 
 
+def _answers_task(tmp_path: Path, name: str, answers: dict[str, object]) -> Path:
+    task = tmp_path / name
+    workspace = task / "workspace"
+    workspace.mkdir(parents=True)
+    (task / "reference").mkdir()
+    (task / "reference" / "design.json").write_text(json.dumps(answers) + "\n", encoding="utf-8")
+    (task / "task.json").write_text(
+        json.dumps({"instruction": "Size the part from the log."}) + "\n",
+        encoding="utf-8",
+    )
+    (workspace / "spec.pdf").write_bytes(b"%PDF-1.4\n(Coolant inlet temperature is 20 C.) Tj\n")
+    (workspace / "log.csv").write_text("point,inlet_f\noil,167\n", encoding="utf-8")
+    return task
+
+
+def _plant_leak(task: Path, surface: str, token: str) -> None:
+    if surface == "instruction":
+        payload = json.loads((task / "task.json").read_text(encoding="utf-8"))
+        payload["instruction"] = f"Use {token} from the log."
+        (task / "task.json").write_text(json.dumps(payload) + "\n", encoding="utf-8")
+        return
+    if surface == "task.json":
+        payload = json.loads((task / "task.json").read_text(encoding="utf-8"))
+        payload["note"] = token
+        (task / "task.json").write_text(json.dumps(payload) + "\n", encoding="utf-8")
+        return
+    if surface == "file":
+        (task / "workspace" / "notes.txt").write_text(f"value {token}\n", encoding="utf-8")
+        return
+    if surface == "filename":
+        (task / "workspace" / f"answer_{token}.txt").write_text("blank\n", encoding="utf-8")
+        return
+    (task / "workspace" / "log.csv").write_text(f"point,inlet_f\n# answer_{token}\noil,167\n", encoding="utf-8")
+
+
+def test_rounded_answers_and_underscore_names_leak(tmp_path: Path) -> None:
+    surfaces = ("instruction", "task.json", "file", "filename", "comment")
+    samples = {
+        "room-lux": ("300", "75", "500"),
+        "bolt-shear": ("111.2", "1112", "100"),
+    }
+    for task_id, tokens in samples.items():
+        answers = json.loads((SUITE / task_id / "reference" / "design.json").read_text(encoding="utf-8"))
+        for token in tokens:
+            for surface in surfaces:
+                folder = _answers_task(tmp_path, f"{task_id}-{token}-{surface}", answers)
+                _plant_leak(folder, surface, token)
+                assert task_leaks(folder), f"{task_id} {token} on {surface}"
+    seen = 0
+    for task_id in TASK_IDS:
+        answers = json.loads((SUITE / task_id / "reference" / "design.json").read_text(encoding="utf-8"))
+        for value in answers.values():
+            token = value if isinstance(value, str) else format(value, ".12g")
+            folder = _answers_task(tmp_path, f"ref-{seen}", answers)
+            _plant_leak(folder, "filename", token)
+            assert any(hit.startswith("filename ") for hit in task_leaks(folder)), token
+            seen += 1
+    assert seen == 47
+
+
 def test_leaked_answer_is_caught_in_a_file_name_comment_and_task_json(tmp_path: Path) -> None:
     clean = _leak_task(tmp_path, "clean")
     assert task_leaks(clean) == ()
