@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import io
 import json
+import warnings
 import zipfile
 import zlib
 from pathlib import Path
@@ -564,6 +565,97 @@ def test_unknown_function_stays_symbolic(tmp_path: Path) -> None:
     reply = ModelReply(None, (write_call("/app/report.pdf", pdf_bytes("y = 7\n").decode("ascii")), finish_call()))
     outcome = asyncio.run(HARNESS.run(task, bridge, scripted(reply), FakeClock()))
     assert outcome.error is None
+
+
+def _finish(tmp_path: Path, instruction: str, body: str):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    task = task_for(instruction)
+    bridge = LocalBridge(tmp_path, task)
+    reply = ModelReply(None, (write_call("/app/report.pdf", pdf_bytes(body).decode("ascii")), finish_call()))
+    return asyncio.run(HARNESS.run(task, bridge, scripted(reply), FakeClock()))
+
+
+def test_huge_powers_are_residual_and_a_small_power_seals(tmp_path: Path) -> None:
+    huge = (
+        "x=10.0**400\n",
+        "x=2.0**10000\n",
+        "x=1e308**2\n",
+        "x=10**400/3\n",
+        "x=10**5000\n",
+        "x=2**100000\n",
+        "x=10**400\n",
+        "x=2**1024\n",
+        "y=exp(1000)\n",
+        "x=9**9**9\n",
+    )
+    for instruction in huge:
+        _assert_sympy(instruction, "x = 1\n", passed=False, detail="residual")
+    _assert_sympy("x=(2**3)**4\n", "x = 4096\n", passed=True)
+    _assert_sympy("x=2**3\n", "x = 8\n", passed=True)
+    _assert_sympy("x=2**3\n", "x = 2\n", passed=False)
+    assert _finish(tmp_path / "small", "x=2**3\nWrite /app/report.pdf.", "x = 8\n").error is None
+    assert _finish(tmp_path / "huge", "x=10.0**400\nWrite /app/report.pdf.", "x = 1\n").error is not None
+
+
+def test_distinct_unknown_calls_stay_symbolic(tmp_path: Path) -> None:
+    symbolic = (
+        "y=f(0)-f(1)\n",
+        "dT=T(L)-T(0)\n",
+        "y=f(2)/f(1)\n",
+        "y=P(2)/P(1)\n",
+        "y=(y(2)-y(1))/(2-1)\n",
+        "y=1/(f(2)-f(1))\n",
+    )
+    for instruction in symbolic:
+        _assert_sympy(instruction, "y = 0\n", passed=True, detail="none")
+        _assert_sympy(instruction, "y = 3\n", passed=True, detail="none")
+    _assert_sympy("y=2+3\n", "y = 5\n", passed=True)
+    _assert_sympy("y=2+3\n", "y = 0\n", passed=False)
+    assert _finish(tmp_path, "y=2+3\nWrite /app/report.pdf.", "y = 5\n").error is None
+
+
+def test_known_name_before_paren_multiplies(tmp_path: Path) -> None:
+    _assert_sympy(
+        "k=10; x=5; x0=2; F=k(x-x0)\n",
+        "k = 10\nx = 5\nx0 = 2\nF = 30\n",
+        passed=True,
+    )
+    _assert_sympy(
+        "k=10; x=5; x0=2; F=k(x-x0)\n",
+        "k = 10\nx = 5\nx0 = 2\nF = 1\n",
+        passed=False,
+    )
+    _assert_sympy("b=2; h=3; A=b(h+1)\n", "b = 2\nh = 3\nA = 8\n", passed=True)
+    _assert_sympy("T=300; T_0=T(0)\n", "T = 300\nT_0 = 0\n", passed=True)
+    _assert_sympy("x=2; y=x(3)\n", "x = 2\ny = 6\n", passed=True)
+    _assert_sympy("x=2; y=x(3)\n", "x = 2\ny = 8\n", passed=False)
+    _assert_sympy("y=f(1)+f\n", "y = 3\n", passed=True, detail="none")
+    assert _finish(tmp_path, "x=2; y=x(3)\nWrite /app/report.pdf.", "x = 2\ny = 6\n").error is None
+
+
+def test_real_math_functions_gate_numerically(tmp_path: Path) -> None:
+    numeric = (
+        ("y=ln(1)\n", "y = 0\n", "y = 99\n"),
+        ("y=abs(-5)\n", "y = 5\n", "y = 99\n"),
+        ("y=asin(0)\n", "y = 0\n", "y = 99\n"),
+        ("y=cosh(0)\n", "y = 1\n", "y = 99\n"),
+        ("y=floor(2.7)\n", "y = 2\n", "y = 99\n"),
+        ("y=cbrt(8)\n", "y = 2\n", "y = 99\n"),
+        ("y=sign(-2)\n", "y = -1\n", "y = 99\n"),
+        ("y=gamma(4)\n", "y = 6\n", "y = 99\n"),
+        ("y=erf(0)\n", "y = 0\n", "y = 99\n"),
+        ("y=factorial(4)\n", "y = 24\n", "y = 99\n"),
+    )
+    for instruction, right, wrong in numeric:
+        _assert_sympy(instruction, right, passed=True)
+        _assert_sympy(instruction, wrong, passed=False)
+    _assert_sympy("y=f(0)\n", "y = 99\n", passed=True, detail="none")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _assert_sympy("y=True(1)\n", "y = 1\n", passed=False, detail="malformed")
+    assert not any(issubclass(item.category, SyntaxWarning) for item in caught)
+    assert _finish(tmp_path / "right", "y=ln(1)\nWrite /app/report.pdf.", "y = 0\n").error is None
+    assert _finish(tmp_path / "wrong", "y=ln(1)\nWrite /app/report.pdf.", "y = 99\n").error is not None
 
 
 def test_boolean_rhs_is_refused_without_crashing(tmp_path: Path) -> None:
