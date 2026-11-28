@@ -1,0 +1,712 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import json
+import re
+import time
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import cast
+
+import websockets
+from websockets.asyncio.client import ClientConnection
+from websockets.exceptions import ConnectionClosed
+
+from ple_arena.interface import Bridge, Clock, HttpResult, ModelClient, Outcome, TaskMessage
+from ple_arena.serve.model import StreamingModel
+from ple_arena.serve.protocol import (
+    CANCELLED,
+    DEFAULT_MAX_WRITE_BYTES,
+    MAX_FRAME_BYTES,
+    MAX_IN_FLIGHT,
+    ProtocolError,
+)
+from ple_arena.serve.server import listen
+from ple_arena.testing import ScriptedModel
+
+Reply = Callable[[dict[str, object]], Awaitable[dict[str, object] | None]]
+_PING_WAIT_SEC = 21.5
+
+
+def _task(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "type": "task",
+        "protocol": 1,
+        "session": "sess",
+        "instruction": "do the work",
+        "workdir": "/app",
+        "limits": {
+            "agent_timeout_sec": 21600,
+            "exec_timeout_sec": 600,
+            "max_output_bytes": 100_000,
+            "max_write_bytes": DEFAULT_MAX_WRITE_BYTES,
+        },
+        "mcp_servers": [],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _object(raw: str) -> dict[str, object]:
+    loaded: object = cast(object, json.loads(raw))
+    if not isinstance(loaded, dict):
+        raise AssertionError("frame is not an object")
+    body: dict[str, object] = {}
+    for key, value in loaded.items():
+        if not isinstance(key, str):
+            raise AssertionError("frame key is not a string")
+        body[key] = value
+    return body
+
+
+def _text(value: object) -> str:
+    if not isinstance(value, str):
+        raise AssertionError(value)
+    return value
+
+
+class _Harness:
+    def __init__(self, body: Callable[[TaskMessage, Bridge, ModelClient, Clock], Awaitable[Outcome]]) -> None:
+        self.name = "probe"
+        self._body = body
+
+    async def run(self, task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        return await self._body(task, bridge, model, clock)
+
+
+class Evaluator:
+    def __init__(self, port: int, reply: Reply) -> None:
+        self._port = port
+        self._reply = reply
+        self.frames: list[dict[str, object]] = []
+        self.sizes: list[int] = []
+        self.terminal: dict[str, object] = {}
+        self._socket: ClientConnection | None = None
+        self._reader: asyncio.Task[None] | None = None
+        self._workers: set[asyncio.Task[None]] = set()
+        self._done = asyncio.Event()
+
+    async def __aenter__(self) -> Evaluator:
+        self._socket = await websockets.connect(
+            f"ws://127.0.0.1:{self._port}",
+            max_size=MAX_FRAME_BYTES,
+            ping_interval=None,
+            compression=None,
+        )
+        self._reader = asyncio.create_task(self._read())
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        if self._reader is not None:
+            self._reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._reader
+        for worker in list(self._workers):
+            worker.cancel()
+        socket = self._socket
+        if socket is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(socket.close(), 2)
+
+    async def send(self, payload: dict[str, object] | str) -> None:
+        socket = self._socket
+        if socket is None:
+            raise AssertionError("not connected")
+        text = payload if isinstance(payload, str) else json.dumps(payload)
+        await socket.send(text)
+
+    async def finished(self, limit: float) -> dict[str, object]:
+        await asyncio.wait_for(self._done.wait(), limit)
+        return self.terminal
+
+    def of_type(self, kind: str) -> list[dict[str, object]]:
+        return [frame for frame in self.frames if frame.get("type") == kind]
+
+    async def _read(self) -> None:
+        socket = self._socket
+        if socket is None:
+            return
+        async for raw in socket:
+            if not isinstance(raw, str):
+                continue
+            self.sizes.append(len(raw.encode("utf-8")))
+            frame = _object(raw)
+            self.frames.append(frame)
+            kind = frame.get("type")
+            if kind in {"done", "error"}:
+                self.terminal = frame
+                self._done.set()
+                return
+            if kind in {"log", "usage"}:
+                continue
+            worker = asyncio.create_task(self._answer(frame))
+            self._workers.add(worker)
+            worker.add_done_callback(self._workers.discard)
+
+    async def _answer(self, frame: dict[str, object]) -> None:
+        reply = await self._reply(frame)
+        socket = self._socket
+        if reply is not None and socket is not None and not self._done.is_set():
+            await socket.send(json.dumps(reply))
+
+
+def _result(ident: object, **fields: object) -> dict[str, object]:
+    return {"type": "result", "id": ident, **fields}
+
+
+async def _ok_exec(frame: dict[str, object]) -> dict[str, object]:
+    return _result(frame.get("id"), exit_code=0, output="ok", truncated=False, timed_out=False)
+
+
+async def _serve(harness: _Harness) -> tuple[object, int]:
+    server = await listen("127.0.0.1", 0, harness, ScriptedModel([]))
+    sockets = server.sockets
+    if not sockets:
+        raise AssertionError("server has no socket")
+    return server, sockets[0].getsockname()[1]
+
+
+async def _close(server: object) -> None:
+    closer = getattr(server, "close", None)
+    waiter = getattr(server, "wait_closed", None)
+    if closer is None or waiter is None:
+        raise AssertionError("not a server")
+    closer()
+    await waiter()
+
+
+def test_at_most_eight_requests_are_in_flight() -> None:
+    asyncio.run(_eight())
+
+
+async def _eight() -> None:
+    current = 0
+    high = 0
+    arrived = asyncio.Event()
+    release = asyncio.Event()
+    lock = asyncio.Lock()
+
+    async def body(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        del task, model, clock
+
+        async def one(index: int) -> None:
+            await bridge.exec(f"echo {index}", timeout_sec=30)
+
+        await asyncio.gather(*(one(index) for index in range(MAX_IN_FLIGHT + 4)))
+        return Outcome(final_message="twelve execs")
+
+    async def reply(frame: dict[str, object]) -> dict[str, object]:
+        nonlocal current, high
+        async with lock:
+            current += 1
+            high = max(high, current)
+            if current >= MAX_IN_FLIGHT:
+                arrived.set()
+        await release.wait()
+        async with lock:
+            current -= 1
+        return await _ok_exec(frame)
+
+    server, port = await _serve(_Harness(body))
+    try:
+        async with Evaluator(port, reply) as evaluator:
+            await evaluator.send(_task())
+            await asyncio.wait_for(arrived.wait(), 5)
+            await asyncio.sleep(0.2)
+            assert high == MAX_IN_FLIGHT
+            release.set()
+            terminal = await evaluator.finished(5)
+        assert terminal.get("type") == "done"
+        assert len(evaluator.of_type("exec")) == MAX_IN_FLIGHT + 4
+        assert high == MAX_IN_FLIGHT
+    finally:
+        await _close(server)
+
+
+def test_large_write_is_chunked_and_frames_fit() -> None:
+    asyncio.run(_chunked())
+
+
+async def _chunked() -> None:
+    payload = b"a" * DEFAULT_MAX_WRITE_BYTES + b"bc"
+    seen: list[tuple[bool, bytes]] = []
+
+    async def body(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        del task, model, clock
+        wrote = await bridge.write_file("/app/out/blob.bin", payload, append=False)
+        return Outcome(final_message="wrote" if wrote else "failed")
+
+    async def reply(frame: dict[str, object]) -> dict[str, object]:
+        encoded = _text(frame.get("content_b64"))
+        raw = base64.standard_b64decode(encoded)
+        append = frame.get("append") is True
+        seen.append((append, raw))
+        assert len(raw) <= DEFAULT_MAX_WRITE_BYTES
+        return _result(frame.get("id"), ok=True, size=len(raw))
+
+    server, port = await _serve(_Harness(body))
+    try:
+        async with Evaluator(port, reply) as evaluator:
+            await evaluator.send(_task())
+            terminal = await evaluator.finished(5)
+        assert terminal.get("final_message") == "wrote"
+        assert [flag for flag, _raw in seen] == [False, True]
+        assert b"".join(raw for _flag, raw in seen) == payload
+        assert seen[0][1] == b"a" * DEFAULT_MAX_WRITE_BYTES
+        assert all(size <= MAX_FRAME_BYTES for size in evaluator.sizes)
+    finally:
+        await _close(server)
+
+
+def test_empty_write_is_one_frame() -> None:
+    asyncio.run(_empty_write())
+
+
+async def _empty_write() -> None:
+    seen: list[str] = []
+
+    async def body(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        del task, model, clock
+        wrote = await bridge.write_file("/app/out/empty.txt", b"", append=False)
+        return Outcome(final_message="empty" if wrote else "failed")
+
+    async def reply(frame: dict[str, object]) -> dict[str, object]:
+        seen.append(_text(frame.get("content_b64")))
+        return _result(frame.get("id"), ok=True, size=0)
+
+    server, port = await _serve(_Harness(body))
+    try:
+        async with Evaluator(port, reply) as evaluator:
+            await evaluator.send(_task())
+            terminal = await evaluator.finished(5)
+        assert terminal.get("final_message") == "empty"
+        assert seen == [""]
+    finally:
+        await _close(server)
+
+
+def test_frame_over_sixteen_mib_is_rejected() -> None:
+    asyncio.run(_huge_frame())
+
+
+async def _huge_frame() -> None:
+    async def body(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        del task, bridge, model, clock
+        await asyncio.sleep(30)
+        return Outcome(final_message="late")
+
+    server, port = await _serve(_Harness(body))
+    try:
+        socket = await websockets.connect(
+            f"ws://127.0.0.1:{port}",
+            max_size=None,
+            ping_interval=None,
+            compression=None,
+        )
+        try:
+            await socket.send("x" * (MAX_FRAME_BYTES + 1))
+            try:
+                await asyncio.wait_for(socket.recv(), 2)
+            except ConnectionClosed as exc:
+                close = exc.rcvd
+                assert close is not None
+                assert close.code == 1009
+            else:
+                raise AssertionError("oversized frame was accepted")
+        finally:
+            transport = getattr(socket, "transport", None)
+            abort = getattr(transport, "abort", None)
+            if abort is not None:
+                with contextlib.suppress(Exception):
+                    abort()
+    finally:
+        await _close(server)
+
+
+def test_server_sends_no_pings() -> None:
+    asyncio.run(_pings())
+
+
+async def _pings() -> None:
+    async def body(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        del task, bridge, model, clock
+        await asyncio.sleep(30)
+        return Outcome(final_message="late")
+
+    server, port = await _serve(_Harness(body))
+    try:
+        socket = await websockets.connect(
+            f"ws://127.0.0.1:{port}",
+            ping_interval=None,
+            compression=None,
+        )
+        connections = getattr(server, "connections", None)
+        if not isinstance(connections, set) or not connections:
+            raise AssertionError("expected a live server connection")
+        live = next(iter(connections))
+        assert getattr(live, "ping_interval", "missing") is None
+        await socket.close()
+        opcodes = await _opcodes(port, _PING_WAIT_SEC)
+        assert 0x9 not in opcodes
+    finally:
+        await _close(server)
+
+
+def test_cancel_flush_when_the_harness_returns() -> None:
+    asyncio.run(_cancel(sticky=False))
+
+
+def test_cancel_flush_when_the_harness_sticks() -> None:
+    asyncio.run(_cancel(sticky=True))
+
+
+async def _cancel(*, sticky: bool) -> None:
+    saw = asyncio.Event()
+
+    async def body(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        del task, model
+        result = await bridge.exec("sleep 100", timeout_sec=30)
+        if sticky:
+            await asyncio.sleep(3600)
+            return Outcome(final_message="should not win")
+        return Outcome(final_message=f"{result.exit_code}:{result.timed_out}:{clock.remaining()}:{result.output}")
+
+    async def reply(frame: dict[str, object]) -> dict[str, object] | None:
+        if frame.get("type") == "exec":
+            saw.set()
+            await asyncio.Event().wait()
+        return None
+
+    server, port = await _serve(_Harness(body))
+    try:
+        async with Evaluator(port, reply) as evaluator:
+            await evaluator.send(_task())
+            await asyncio.wait_for(saw.wait(), 5)
+            started = time.monotonic()
+            await evaluator.send({"type": "cancel", "reason": "timeout"})
+            terminal = await evaluator.finished(15)
+        elapsed = time.monotonic() - started
+        assert terminal.get("type") == "done"
+        message = _text(terminal.get("final_message"))
+        if sticky:
+            assert 9.0 <= elapsed <= 11.5, elapsed
+            assert message != "should not win"
+        else:
+            assert elapsed < 2.0, elapsed
+            assert message == f"124:True:0.0:{CANCELLED}"
+    finally:
+        await _close(server)
+
+
+def test_mcp_headers_and_sse_body_round_trip() -> None:
+    asyncio.run(_mcp())
+
+
+async def _mcp() -> None:
+    sse = 'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{}}\n\n'
+
+    async def body(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        del task, model, clock
+        result = await bridge.http(
+            "POST",
+            "http://127.0.0.1:8000/mcp/",
+            headers={
+                "Accept": "application/json, text/event-stream",
+                "Mcp-Session-Id": "sess-1",
+                "MCP-Protocol-Version": "2025-06-18",
+            },
+            body=b'{"jsonrpc":"2.0","method":"tools/list"}',
+            timeout_sec=30,
+        )
+        return Outcome(final_message=_mcp_summary(result))
+
+    async def reply(frame: dict[str, object]) -> dict[str, object]:
+        headers = frame.get("headers")
+        assert isinstance(headers, dict)
+        assert headers.get("Accept") == "application/json, text/event-stream"
+        assert headers.get("Mcp-Session-Id") == "sess-1"
+        assert headers.get("MCP-Protocol-Version") == "2025-06-18"
+        body = base64.standard_b64decode(_text(frame.get("body_b64")))
+        assert body == b'{"jsonrpc":"2.0","method":"tools/list"}'
+        return _result(
+            frame.get("id"),
+            ok=True,
+            status=200,
+            headers={
+                "Mcp-Session-Id": "sess-1",
+                "MCP-Protocol-Version": "2025-06-18",
+                "Content-Type": "text/event-stream",
+            },
+            body_b64=base64.standard_b64encode(sse.encode()).decode("ascii"),
+            truncated=False,
+        )
+
+    server, port = await _serve(_Harness(body))
+    try:
+        async with Evaluator(port, reply) as evaluator:
+            task = _task()
+            task["mcp_servers"] = [
+                {"name": "apps", "url": "http://127.0.0.1:8000/mcp/", "transport": "streamable-http"}
+            ]
+            await evaluator.send(task)
+            terminal = await evaluator.finished(5)
+        assert terminal.get("final_message") == f"200:{sse}"
+    finally:
+        await _close(server)
+
+
+def _mcp_summary(result: HttpResult) -> str:
+    session = result.headers.get("Mcp-Session-Id")
+    version = result.headers.get("MCP-Protocol-Version")
+    if session != "sess-1" or version != "2025-06-18":
+        return "headers lost"
+    return f"{result.status}:{result.body.decode()}"
+
+
+def test_malformed_requests_are_not_sent() -> None:
+    asyncio.run(_malformed_out())
+
+
+async def _malformed_out() -> None:
+    async def body(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        del task, model, clock
+        refused: list[str] = []
+        for label, call in (
+            ("command", bridge.exec("")),
+            ("nul", bridge.exec("echo\x00hi")),
+            ("path", bridge.read_file("")),
+            ("url", bridge.http("GET", "http://127.0.0.1:8000/../secret")),
+        ):
+            try:
+                await call
+            except ProtocolError:
+                refused.append(label)
+        await bridge.usage("claude-opus-5-5", -1, 1, 0)
+        await bridge.usage("claude-opus-5-5", 3, 4, 0)
+        return Outcome(final_message=",".join(refused))
+
+    server, port = await _serve(_Harness(body))
+    try:
+        async with Evaluator(port, _ok_exec) as evaluator:
+            await evaluator.send(_task())
+            terminal = await evaluator.finished(5)
+        assert terminal.get("final_message") == "command,nul,path,url"
+        assert evaluator.of_type("exec") == []
+        assert evaluator.of_type("read_file") == []
+        assert evaluator.of_type("http") == []
+        usage = evaluator.of_type("usage")
+        assert len(usage) == 1
+        assert usage[0].get("input_tokens") == 3
+    finally:
+        await _close(server)
+
+
+def test_a_malformed_result_does_not_end_the_session() -> None:
+    asyncio.run(_malformed_in())
+
+
+async def _malformed_in() -> None:
+    async def body(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        del task, model, clock
+        result = await bridge.exec("echo hi", timeout_sec=5)
+        return Outcome(final_message=result.output)
+
+    async def reply(frame: dict[str, object]) -> dict[str, object] | None:
+        socket_send = reply_send.get("send")
+        if socket_send is None:
+            return None
+        await socket_send("not-json")
+        await socket_send(json.dumps({"type": "nope"}))
+        return await _ok_exec(frame)
+
+    reply_send: dict[str, Callable[[str], Awaitable[None]]] = {}
+
+    server, port = await _serve(_Harness(body))
+    try:
+        async with Evaluator(port, reply) as evaluator:
+            reply_send["send"] = evaluator.send
+            await evaluator.send(_task())
+            terminal = await evaluator.finished(5)
+        assert terminal.get("final_message") == "ok"
+    finally:
+        await _close(server)
+
+
+def test_model_stream_delivers_the_first_token_before_the_response_ends() -> None:
+    asyncio.run(_stream())
+
+
+async def _stream() -> None:
+    first = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    seen: list[bytes] = []
+
+    def on_delta(text: str) -> None:
+        if text:
+            loop.call_soon_threadsafe(first.set)
+
+    async def client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        header = await reader.readuntil(b"\r\n\r\n")
+        length = _content_length(header)
+        seen.append(await reader.readexactly(length))
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+        await _chunk(writer, b'data: {"choices":[{"index":0,"delta":{"content":"hel"}}]}\n\n')
+        await writer.drain()
+        await asyncio.wait_for(first.wait(), 3)
+        tool = (
+            b'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1",'
+            b'"function":{"name":"exec","arguments":"{\\"command\\":\\"ls\\"}"}}]}}]}\n\n'
+        )
+        await _chunk(writer, tool)
+        await _chunk(
+            writer,
+            b'data: {"choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":"stop"}],'
+            b'"usage":{"prompt_tokens":5,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":1}}}\n\n',
+        )
+        await _chunk(writer, b"data: [DONE]\n\n")
+        await _chunk(writer, b"")
+        writer.close()
+
+    server = await asyncio.start_server(client, "127.0.0.1", 0)
+    sockets = server.sockets
+    if not sockets:
+        raise AssertionError("model server has no socket")
+    port = sockets[0].getsockname()[1]
+    model = StreamingModel(f"http://127.0.0.1:{port}/v1", "test-key", "claude-opus-5-5", timeout=5, on_delta=on_delta)
+    try:
+        reply = await model.complete(
+            [{"role": "user", "content": "hi"}], tools=[{"type": "function", "function": {"name": "exec"}}]
+        )
+    finally:
+        server.close()
+        await server.wait_closed()
+    request = json.loads(seen[0])
+    assert request["stream"] is True
+    assert request["model"] == "claude-opus-5-5"
+    assert reply.content == "hello"
+    assert reply.input_tokens == 5
+    assert reply.output_tokens == 2
+    assert reply.cache_read_tokens == 1
+    assert len(reply.tool_calls) == 1
+    assert reply.tool_calls[0].name == "exec"
+    assert reply.tool_calls[0].arguments == '{"command":"ls"}'
+
+
+def _content_length(header: bytes) -> int:
+    for line in header.split(b"\r\n"):
+        if line.lower().startswith(b"content-length:"):
+            return int(line.split(b":", 1)[1].strip())
+    raise AssertionError("no content length")
+
+
+async def _chunk(writer: asyncio.StreamWriter, data: bytes) -> None:
+    writer.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+    await writer.drain()
+
+
+_REQUIRED = (
+    "pulp",
+    "shapely",
+    "pypdf",
+    "pdfplumber",
+    "pymupdf",
+    "openpyxl",
+    "python-docx",
+    "pandas",
+    "scipy",
+    "ortools",
+    "pillow",
+    "ifcopenshell",
+)
+_TWO_GIB = 2 * 1024**3
+
+
+def _norm(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def test_solver_pins_cover_both_abis_under_two_gib() -> None:
+    path = Path(__file__).resolve().parents[1] / "kit_entry" / "pins.json"
+    loaded: object = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    assert isinstance(loaded, dict)
+    assert loaded.get("platform_machine") == "x86_64"
+    wheels = loaded.get("wheels")
+    assert isinstance(wheels, list)
+    total = 0
+    covered: dict[str, set[str]] = {}
+    known: set[str] = set()
+    parsed: list[tuple[str, list[str], list[str]]] = []
+    for item in wheels:
+        assert isinstance(item, dict)
+        dist = item.get("dist")
+        digest = item.get("sha256")
+        size = item.get("size")
+        pythons = item.get("python")
+        filename = item.get("filename")
+        requires = item.get("requires")
+        url = item.get("url")
+        assert isinstance(dist, str)
+        assert dist
+        assert isinstance(digest, str)
+        assert len(digest) == 64
+        assert all(char in "0123456789abcdef" for char in digest)
+        assert isinstance(size, int)
+        assert not isinstance(size, bool)
+        assert size > 0
+        assert isinstance(filename, str)
+        assert filename.endswith(".whl")
+        assert "/" not in filename
+        assert isinstance(url, str)
+        assert url.startswith("https://files.pythonhosted.org/")
+        assert isinstance(pythons, list)
+        assert isinstance(requires, list)
+        tags = [tag for tag in pythons if isinstance(tag, str)]
+        deps = [dep for dep in requires if isinstance(dep, str)]
+        assert len(tags) == len(pythons)
+        assert len(deps) == len(requires)
+        key = _norm(dist)
+        known.add(key)
+        covered.setdefault(key, set()).update(tags)
+        parsed.append((key, tags, deps))
+        total += size
+    assert total < _TWO_GIB
+    for name in _REQUIRED:
+        assert {"cp311", "cp312"} <= covered.get(_norm(name), set())
+    for _key, tags, deps in parsed:
+        for dep in deps:
+            assert _norm(dep) in known
+            assert set(tags) <= covered[_norm(dep)]
+
+
+async def _opcodes(port: int, seconds: float) -> list[int]:
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+    request = (
+        f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n"
+        f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    )
+    writer.write(request.encode("ascii"))
+    await writer.drain()
+    head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 2)
+    if b" 101 " not in head:
+        raise AssertionError(head)
+    found: list[int] = []
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            header = await asyncio.wait_for(reader.readexactly(2), deadline - time.monotonic())
+        except TimeoutError:
+            break
+        opcode = header[0] & 0x0F
+        length = header[1] & 0x7F
+        if length == 126:
+            length = int.from_bytes(await reader.readexactly(2), "big")
+        elif length == 127:
+            length = int.from_bytes(await reader.readexactly(8), "big")
+        if length:
+            await reader.readexactly(length)
+        found.append(opcode)
+    writer.close()
+    return found
