@@ -2861,6 +2861,102 @@ def test_a_shared_chart_is_scored_once(tmp_path: Path) -> None:
     assert "9 - 8" not in detail
 
 
+def _content_pair(layout_ph: str, slide_ph: str) -> bytes:
+    blob = _content_slide()
+    layout = _layout_of(blob)
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        layout_xml = package.read(layout).decode()
+        slide_xml = package.read("ppt/slides/slide1.xml").decode()
+    layout_xml = layout_xml.replace("Click to edit Master text styles", "equation: 1 - 2", 1)
+    layout_xml = layout_xml.replace('<p:ph idx="1"/>', layout_ph, 1)
+    slide_xml = slide_xml.replace('<p:ph idx="1"/>', slide_ph, 1)
+    return _zip_add(_zip_add(blob, layout, layout_xml.encode()), "ppt/slides/slide1.xml", slide_xml.encode())
+
+
+def _two_charts() -> bytes:
+    book = Workbook()
+    sheet = book.active
+    assert sheet is not None
+    for index, line in enumerate(("stress=250 MPa", "equation: 100/400 - 1/4", "objective: 0.40"), start=1):
+        sheet.cell(index, 1, line)
+    sheet["B1"] = 1
+    chart = BarChart()
+    chart.title = "equation: 1 - 2"
+    chart.add_data(Reference(sheet, min_col=2, min_row=1, max_row=1))
+    sheet.add_chart(chart, "E2")
+    other = BarChart()
+    other.title = "equation: 9 - 8"
+    other.add_data(Reference(sheet, min_col=2, min_row=1, max_row=1))
+    book.create_chartsheet().add_chart(other)
+    buf = io.BytesIO()
+    book.save(buf)
+    return buf.getvalue()
+
+
+def test_a_deck_without_header_flags_hides_layout_chrome(tmp_path: Path) -> None:
+    path = "/app/out/n.pptx"
+    dated = _plant_layout_text(_pptx_paragraphs("equation: 100/400 - 1/4"), "1/27/13", "equation: 1 - 2")
+    sealed, _bridge, model = _run(tmp_path, _gate(path), [_blob_reply(path, dated), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    work = tmp_path / "date-only"
+    work.mkdir()
+    only = _plant_layout_text(_bare_slide(), "1/27/13", "equation: 100/400 - 1/4")
+    missing, _bridge, model = _run(work, _gate(path), [_blob_reply(path, only)] * MODEL_TURN_CAP + [_spare()])
+    assert missing.error == "gate failed; refused done"
+    assert "equation missing" in model.calls[1][1]["content"]
+    work = tmp_path / "footer-only"
+    work.mkdir()
+    foot = _footer_equation(_bare_slide(), "equation: 100/400 - 1/4")
+    missing, _bridge, model = _run(work, _gate(path), [_blob_reply(path, foot)] * MODEL_TURN_CAP + [_spare()])
+    assert missing.error == "gate failed; refused done"
+    assert "equation missing" in model.calls[1][1]["content"]
+    work = tmp_path / "number-only"
+    work.mkdir()
+    number = _plant_layout_text(_bare_slide(), "\u2039#\u203a", "equation: 100/400 - 1/4")
+    missing, _bridge, model = _run(work, _gate(path), [_blob_reply(path, number)] * MODEL_TURN_CAP + [_spare()])
+    assert missing.error == "gate failed; refused done"
+    assert "equation missing" in model.calls[1][1]["content"]
+
+
+def test_a_present_slide_header_defaults_omitted_flags(tmp_path: Path) -> None:
+    path = "/app/out/n.pptx"
+    dated = _plant_layout_text(_pptx_paragraphs("equation: 100/400 - 1/4"), "1/27/13", "equation: 1 - 2")
+    laid = _insert_hf(dated, _layout_of(dated), "</p:sldLayout>", dt="0")
+    shown = _set_hf(laid, sldNum="1")
+    refused, _bridge, model = _run(tmp_path, _gate(path), [_blob_reply(path, shown)] * MODEL_TURN_CAP + [_spare()])
+    assert refused.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+
+
+def test_body_and_object_placeholders_are_one_identity(tmp_path: Path) -> None:
+    path = "/app/out/n.pptx"
+    pairs = (
+        ('<p:ph idx="1"/>', '<p:ph type="body" idx="1"/>'),
+        ('<p:ph type="body" idx="1"/>', '<p:ph type="obj" idx="1"/>'),
+        ('<p:ph type="body" idx="01"/>', '<p:ph idx="1"/>'),
+    )
+    for index, (layout_ph, slide_ph) in enumerate(pairs):
+        work = tmp_path / str(index)
+        work.mkdir()
+        sealed, _bridge, model = _run(
+            work, _gate(path), [_blob_reply(path, _content_pair(layout_ph, slide_ph)), _spare()]
+        )
+        assert len(model.calls) == 1
+        assert sealed.error is None
+
+
+def test_two_chart_titles_are_both_scored(tmp_path: Path) -> None:
+    path = "/app/out/n.xlsx"
+    refused, _bridge, model = _run(
+        tmp_path, _gate(path), [_blob_reply(path, _two_charts())] * MODEL_TURN_CAP + [_spare()]
+    )
+    assert refused.error == "gate failed; refused done"
+    detail = model.calls[1][1]["content"]
+    assert detail.count("equation residual failed: 1 - 2") == 1
+    assert detail.count("equation residual failed: 9 - 8") == 1
+
+
 def test_a_quoted_newline_keeps_the_code_value(tmp_path: Path) -> None:
     path = "/app/out/n.csv"
     bad = '"phiMn","note"\n"1.5","see\nlater"\nstress=250 MPa\nequation: 100/400 - 1/4\nobjective: 0.40\n'
