@@ -439,8 +439,12 @@ _SLIDE_PART = re.compile(r"ppt/slides/slide\d+\.xml\Z")
 _HEADER_PART = re.compile(r"word/header\d+\.xml\Z")
 _FOOTER_PART = re.compile(r"word/footer\d+\.xml\Z")
 _CHART_PART = re.compile(r"(?:word|xl|ppt)/charts/chart\d+\.xml\Z")
+_CHARTSHEET_PART = re.compile(r"xl/chartsheets/(?:chart)?sheet\d+\.xml\Z")
 _NOTE_FILES = (("word/footnotes.xml", "footnote"), ("word/endnotes.xml", "endnote"))
 _SHAPE_TAGS = frozenset({"sp", "graphicframe"})
+_TITLE_TYPES = frozenset({"title", "ctrtitle"})
+_HF_KINDS = frozenset({"dt", "ftr", "hdr", "sldnum"})
+_HF_OFF = frozenset({"0", "false", "off"})
 
 
 def _visible_part(suffix: str, name: str) -> bool:
@@ -519,8 +523,15 @@ def _note_ids(indexed: dict[str, bytes], ref: str) -> set[str]:
     return ids
 
 
+def _chart_roots(indexed: dict[str, bytes], suffix: str) -> list[str]:
+    roots = [name for name in indexed if _visible_part(suffix, name)]
+    if suffix == ".xlsx":
+        roots.extend(name for name in indexed if _CHARTSHEET_PART.fullmatch(name))
+    return roots
+
+
 def _chart_text(indexed: dict[str, bytes], suffix: str) -> str:
-    stack = [name for name in indexed if _visible_part(suffix, name)]
+    stack = _chart_roots(indexed, suffix)
     seen: set[str] = set()
     lines: list[str] = []
     while stack:
@@ -546,10 +557,29 @@ def _chart_titles(data: bytes | None) -> list[str]:
     for node in root.iter():
         if _local(node.tag) != "title":
             continue
-        text = _element_text(node).strip()
+        text = _rendered_title(node).strip()
         if text:
             lines.append(text)
     return lines
+
+
+def _rendered_title(node: ElementTree.Element) -> str:
+    parts: list[str] = []
+
+    def walk(element: ElementTree.Element) -> None:
+        local = _local(element.tag)
+        if local == "f":
+            return
+        if local == "p" and parts and not parts[-1].endswith("\n"):
+            parts.append("\n")
+        if local in {"t", "v"} and element.text:
+            parts.append(element.text)
+        for child in list(element):
+            walk(child)
+
+    for child in list(node):
+        walk(child)
+    return "".join(parts)
 
 
 def _notes_text(indexed: dict[str, bytes], strings: tuple[str, ...]) -> str:
@@ -574,18 +604,25 @@ def _deck_static(indexed: dict[str, bytes]) -> str:
             continue
         layout = _one_link(indexed, name, "slidelayout")
         layout_data = indexed.get(layout) if layout else None
+        visible = _hf_visible(layout_data, data)
         if layout and layout_data is not None and _xml_member(layout, layout_data):
-            chunks.append(_static_shapes(layout_data, _ph_keys(data), placeholders=True))
+            chunks.append(_static_shapes(layout_data, _ph_keys(data), visible, placeholders=True))
             master = _one_link(indexed, layout, "slidemaster")
         else:
             master = None
         master_data = indexed.get(master) if master else None
         if master and master_data is not None and _xml_member(master, master_data):
-            chunks.append(_static_shapes(master_data, set(), placeholders=False))
+            chunks.append(_static_shapes(master_data, set(), visible, placeholders=False))
     return "\n".join(chunk for chunk in chunks if chunk)
 
 
-def _static_shapes(data: bytes, hidden: set[tuple[str, str]], *, placeholders: bool) -> str:
+def _static_shapes(
+    data: bytes,
+    hidden: set[tuple[str, str]],
+    visible_hf: dict[str, bool],
+    *,
+    placeholders: bool,
+) -> str:
     root = _try_xml(data)
     if root is None:
         return ""
@@ -594,7 +631,7 @@ def _static_shapes(data: bytes, hidden: set[tuple[str, str]], *, placeholders: b
         if _local(node.tag) not in _SHAPE_TAGS:
             continue
         key = _shape_ph(node)
-        if key is not None and (not placeholders or key in hidden):
+        if key is not None and (not placeholders or key in hidden or not visible_hf.get(key[0], True)):
             continue
         text = _element_text(node).strip()
         if text:
@@ -602,22 +639,44 @@ def _static_shapes(data: bytes, hidden: set[tuple[str, str]], *, placeholders: b
     return "\n".join(lines)
 
 
+def _hf_visible(layout: bytes | None, slide: bytes) -> dict[str, bool]:
+    visible = dict.fromkeys(_HF_KINDS, False)
+    for data in (layout, slide):
+        if data is None:
+            continue
+        root = _try_xml(data)
+        if root is None:
+            continue
+        for node in root.iter():
+            if _local(node.tag) != "hf":
+                continue
+            for kind in _HF_KINDS:
+                raw = _attr(node, kind)
+                if raw is None:
+                    continue
+                visible[kind] = raw.strip().lower() not in _HF_OFF
+    return visible
+
+
 def _ph_keys(data: bytes) -> set[tuple[str, str]]:
     root = _try_xml(data)
     if root is None:
         return set()
-    return {
-        ((_attr(node, "type") or "").lower(), (_attr(node, "idx") or "").lower())
-        for node in root.iter()
-        if _local(node.tag) == "ph"
-    }
+    return {_ph_identity(node) for node in root.iter() if _local(node.tag) == "ph"}
 
 
 def _shape_ph(shape: ElementTree.Element) -> tuple[str, str] | None:
     for node in shape.iter():
         if _local(node.tag) == "ph":
-            return ((_attr(node, "type") or "").lower(), (_attr(node, "idx") or "").lower())
+            return _ph_identity(node)
     return None
+
+
+def _ph_identity(node: ElementTree.Element) -> tuple[str, str]:
+    raw = (_attr(node, "type") or "").lower()
+    kind = "title" if raw in _TITLE_TYPES else raw
+    idx = _attr(node, "idx")
+    return (kind, idx if idx else "0")
 
 
 def _one_link(indexed: dict[str, bytes], part: str, kind: str) -> str | None:
