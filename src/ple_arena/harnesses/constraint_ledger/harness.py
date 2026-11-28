@@ -26,6 +26,7 @@ _STOP_REMAINING_SEC = 30.0
 _ACCEPT = "application/json, text/event-stream"
 _TOOL_TEXT = 8_000
 _BUILTIN = {"write_file", "read_file", "exec", "finish"}
+_MODEL_TRIES = 3
 
 
 class _McpError(Exception):
@@ -64,11 +65,14 @@ class ConstraintLedgerHarness:
             remaining = clock.remaining()
             if remaining is not None and remaining < _STOP_REMAINING_SEC:
                 break
-            reply = await model.complete(messages, tools=catalogue)
+            reply = await _complete(model, messages, catalogue, bridge)
+            if reply is None:
+                break
             await bridge.usage(reply.model, reply.input_tokens, reply.output_tokens, reply.cache_read_tokens)
             messages.append(_assistant(reply))
             finish, results = await _apply(task, bridge, reply.tool_calls, remote)
-            messages.extend(_tool_messages(results))
+            tool_messages = _tool_messages(results)
+            messages.extend(tool_messages)
             files = await _read_required(bridge, required)
             report = evaluate(files, required, ledger, task.instruction)
             gate_line = _gate_line(report)
@@ -89,6 +93,7 @@ class ConstraintLedgerHarness:
                 return Outcome(final_message=_summary(required, memory), error=None)
             if finish:
                 await bridge.log("refused done")
+            _show_turn(messages, tool_messages, _turn_note(report, decision, finish))
         files = await _read_required(bridge, required)
         report = evaluate(files, required, ledger, task.instruction)
         summary = _summary(required, memory)
@@ -124,6 +129,37 @@ def _gate_line(report: GateReport) -> str:
     parts = [f"g={report.g}"]
     parts.extend(f"{item.name}={'pass' if item.passed else 'fail'}" for item in report.verdicts)
     return "gates " + " ".join(parts)
+
+
+def _turn_note(report: GateReport, decision: Decision, refused: bool) -> str:
+    lines = [_gate_line(report)]
+    if decision is Decision.REJECT:
+        lines.append("rollback")
+    if refused:
+        lines.append("refused done")
+    return "\n".join(lines)
+
+
+def _show_turn(messages: list[dict[str, Any]], tool_messages: list[dict[str, str]], note: str) -> None:
+    if tool_messages:
+        for message in tool_messages:
+            message["content"] = f"{message['content']}\n{note}"
+        return
+    messages.append({"role": "user", "content": note})
+
+
+async def _complete(
+    model: ModelClient,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    bridge: Bridge,
+) -> ModelReply | None:
+    for _attempt in range(_MODEL_TRIES):
+        try:
+            return await model.complete(messages, tools=tools)
+        except Exception as exc:
+            await bridge.log(f"model error {type(exc).__name__}")
+    return None
 
 
 def _seal_by(task: TaskMessage) -> float:

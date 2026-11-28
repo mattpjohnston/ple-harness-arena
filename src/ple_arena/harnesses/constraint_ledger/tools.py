@@ -9,7 +9,7 @@ from typing import Any
 
 from ple_arena.interface import Bridge
 
-TOOL_BUDGET = 500_000
+TOOL_BUDGET = 32_768
 _PROTECTED = ("write_file", "read_file", "exec", "finish")
 _WHEELS = "/tmp/.wheels"
 
