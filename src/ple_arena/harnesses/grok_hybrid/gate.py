@@ -386,7 +386,10 @@ def _deliverable_report(path: str, raw: bytes) -> Report:
 def _capped_text(suffix: str, raw: bytes) -> bool:
     if suffix not in {".json", ".csv", ".md", ".txt"}:
         return False
-    text = _decode_capped(raw).strip()
+    try:
+        text = _decode_capped(raw).strip()
+    except UnicodeError:
+        return False
     if not text:
         return False
     return not _capped_draft(suffix, text)

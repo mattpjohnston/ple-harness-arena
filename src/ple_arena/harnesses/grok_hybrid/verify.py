@@ -70,10 +70,13 @@ def _xlsx(data: bytes) -> Verification:
     except Exception as exc:
         return Verification("xlsx", False, f"openpyxl could not open the file: {exc}")
     try:
-        if not workbook.sheetnames:
-            return Verification("xlsx", False, "workbook has no sheets")
-        if not _xlsx_has_content(workbook):
-            return Verification("xlsx", False, "workbook is a placeholder")
+        try:
+            if not workbook.sheetnames:
+                return Verification("xlsx", False, "workbook has no sheets")
+            if not _xlsx_has_content(workbook):
+                return Verification("xlsx", False, "workbook is a placeholder")
+        except Exception as exc:
+            return Verification("xlsx", False, f"openpyxl could not read the file: {exc}")
     finally:
         workbook.close()
     return Verification("xlsx", True, "workbook has values")
