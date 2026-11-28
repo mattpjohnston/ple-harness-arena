@@ -9,16 +9,23 @@ import zipfile
 import zlib
 from dataclasses import dataclass
 from tokenize import TokenError
+from typing import NamedTuple
 
-from sympy import Expr, Symbol
-from sympy.parsing.sympy_parser import parse_expr
+from sympy import Expr, Float, Symbol
+from sympy.parsing.sympy_parser import (
+    convert_xor,
+    implicit_multiplication_application,
+    parse_expr,
+    standard_transformations,
+)
 
 from ple_arena.harnesses.constraint_ledger.ledger import Ledger
 
 _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+_UNUM = re.compile(r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 _LHS = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=")
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_NUM_TOKEN = re.compile(_NUMBER)
+_TRANSFORMS = (*standard_transformations, convert_xor, implicit_multiplication_application)
 _PDF = ".pdf"
 _XLSX = ".xlsx"
 _DOCX = ".docx"
@@ -323,11 +330,14 @@ def _classify(rhs: str, known: dict[str, float]) -> tuple[str, float | None]:
 
 
 def _parsed_expr(rhs: str, known: dict[str, float]) -> Expr | str:
-    local: dict[str, Symbol | float] = {}
+    local: dict[str, Float | Symbol] = {}
     for name in set(_IDENT.findall(rhs)):
-        local[name] = known[name] if name in known else Symbol(name)
+        if name in known:
+            local[name] = Float(known[name])
+        elif not _called(rhs, name):
+            local[name] = Symbol(name)
     try:
-        value = parse_expr(rhs, local_dict=local)
+        value = parse_expr(rhs, local_dict=local, transformations=_TRANSFORMS)
     except ZeroDivisionError:
         return "residual"
     except (TokenError, SyntaxError, TypeError, ValueError):
@@ -337,155 +347,159 @@ def _parsed_expr(rhs: str, known: dict[str, float]) -> Expr | str:
     return value
 
 
+def _called(rhs: str, name: str) -> bool:
+    needle = f"{name}("
+    start = 0
+    while True:
+        at = rhs.find(needle, start)
+        if at < 0:
+            return False
+        if at == 0 or not (rhs[at - 1].isalnum() or rhs[at - 1] == "_"):
+            return True
+        start = at + 1
+
+
+class _Tok(NamedTuple):
+    kind: str
+    text: str
+    gap: bool
+
+
+class _Walk(NamedTuple):
+    index: int
+    count: int
+    depth: int
+    expect: bool
+    saw: bool
+    fault: str | None
+
+
 def _read_rhs(text: str, start: int) -> tuple[str | None, str | None]:
-    return _Rhs(text, start).read()
+    tokens = _lex(text, start)
+    count, fault = _span(tokens)
+    if fault:
+        return None, fault
+    if count == 0:
+        return None, None
+    return "".join(tok.text for tok in tokens[:count]), None
 
 
-class _Rhs:
-    def __init__(self, text: str, start: int) -> None:
-        self.text = text
-        self.n = len(text)
-        self.i = start
-
-    def read(self) -> tuple[str | None, str | None]:
-        if self._boundary(self._peek()):
-            return None, None
-        node = self._expr()
-        if node is None or not self._tail_ok():
-            return None, "malformed"
-        return node, None
-
-    def _expr(self) -> str | None:
-        left = self._term()
-        if left is None:
-            return None
-        while True:
-            index = self._peek()
-            if index >= self.n or self.text[index] not in "+-":
-                return left
-            op = self.text[index]
-            self.i = index + 1
-            right = self._term()
-            if right is None:
-                return None
-            left = f"({left}{op}{right})"
-
-    def _term(self) -> str | None:
-        left = self._power()
-        if left is None:
-            return None
-        while True:
-            op = self._mul()
-            if op is None:
-                if not self._juxtaposed():
-                    return left
-                right = self._power()
-                if right is None:
-                    return None
-                left = f"({left}*{right})"
-                continue
-            right = self._power()
-            if right is None:
-                return None
-            left = f"({left}{op}{right})"
-
-    def _power(self) -> str | None:
-        base = self._unary()
-        if base is None:
-            return None
-        index = self._peek()
-        if index < self.n and self.text[index] == "^":
-            self.i = index + 1
-            exp = self._power()
-            if exp is None:
-                return None
-            return f"({base}**{exp})"
-        if self.text.startswith("**", index):
-            self.i = index + 2
-            exp = self._power()
-            if exp is None:
-                return None
-            return f"({base}**{exp})"
-        return base
-
-    def _unary(self) -> str | None:
-        index = self._peek()
-        if index < self.n and self.text[index] in "+-":
-            op = self.text[index]
-            self.i = index + 1
-            inner = self._unary()
-            if inner is None:
-                return None
-            return f"({op}{inner})"
-        return self._primary()
-
-    def _primary(self) -> str | None:
-        self.i = self._peek()
-        if self.i >= self.n or self.text[self.i] in ",;\n":
-            return None
-        if self.text[self.i] == "(":
-            return self._group()
-        number = _NUM_TOKEN.match(self.text, self.i)
-        if number:
-            self.i = number.end()
-            return number.group(0)
-        ident = _IDENT.match(self.text, self.i)
-        if ident:
-            self.i = ident.end()
-            return ident.group(0)
-        return None
-
-    def _group(self) -> str | None:
-        self.i += 1
-        if self._at(")"):
-            return None
-        inner = self._expr()
-        if inner is None or not self._at(")"):
-            return None
-        self.i += 1
-        return f"({inner})"
-
-    def _at(self, char: str) -> bool:
-        index = self._peek()
-        if index >= self.n or self.text[index] != char:
-            return False
-        self.i = index
-        return True
-
-    def _mul(self) -> str | None:
-        index = self._peek()
-        if self.text.startswith("//", index):
-            self.i = index + 2
-            return "//"
-        if self.text.startswith("**", index) or index >= self.n or self.text[index] not in "*/%":
-            return None
-        self.i = index + 1
-        return self.text[index]
-
-    def _juxtaposed(self) -> bool:
-        index = self._peek()
-        return index < self.n and self.text[index] == "("
-
-    def _tail_ok(self) -> bool:
-        start = self.i
-        index = self._peek()
-        if self._boundary(index):
-            return True
-        return index > start and (self.text[index].isalpha() or self.text[index] == "_")
-
-    def _boundary(self, index: int) -> bool:
-        if index >= self.n or self.text[index] in ",;\n":
-            return True
-        if self.text[index] != ".":
-            return False
-        nxt = self.text[index + 1] if index + 1 < self.n else ""
-        return not nxt.isdigit()
-
-    def _peek(self) -> int:
-        index = self.i
-        while index < self.n and self.text[index] in " \t":
+def _lex(text: str, start: int) -> list[_Tok]:
+    index = start
+    limit = len(text)
+    gap = False
+    tokens: list[_Tok] = []
+    while index < limit and text[index] != "\n":
+        if text[index] in " \t":
+            gap = True
             index += 1
-        return index
+            continue
+        number = _UNUM.match(text, index)
+        if number:
+            tokens.append(_Tok("num", number.group(0), gap))
+            index = number.end()
+        elif text[index].isalpha() or text[index] == "_":
+            name = _IDENT.match(text, index)
+            tokens.append(_Tok("name", name.group(0) if name else text[index], gap))
+            index = name.end() if name else index + 1
+        elif text.startswith(("//", "**"), index):
+            tokens.append(_Tok("op", text[index : index + 2], gap))
+            index += 2
+        elif text[index] in "+-*/%^":
+            tokens.append(_Tok("op", text[index], gap))
+            index += 1
+        elif text[index] == "(":
+            tokens.append(_Tok("lparen", "(", gap))
+            index += 1
+        elif text[index] == ")":
+            tokens.append(_Tok("rparen", ")", gap))
+            index += 1
+        else:
+            tokens.append(_Tok("punct", text[index], gap))
+            index += 1
+        gap = False
+    return tokens
+
+
+def _span(tokens: list[_Tok]) -> tuple[int, str | None]:
+    state = _Walk(0, 0, 0, True, False, None)
+    while state.index < len(tokens) and state.fault is None:
+        nxt = _step(tokens, state)
+        if nxt == state:
+            break
+        state = nxt
+    return _closed(state)
+
+
+def _step(tokens: list[_Tok], state: _Walk) -> _Walk:
+    if state.expect:
+        return _take_operand(tokens, state)
+    return _take_tail(tokens, state)
+
+
+def _take_operand(tokens: list[_Tok], state: _Walk) -> _Walk:
+    kind = _open(tokens, state.index)
+    if kind == "bad":
+        return state._replace(fault="malformed")
+    if kind == "stop":
+        return state._replace(fault="malformed") if state.saw else state
+    if kind == "paren":
+        return state._replace(index=state.index + 1, depth=state.depth + 1, saw=True)
+    if kind == "sign":
+        return state._replace(index=state.index + 1, saw=True)
+    return state._replace(index=state.index + 1, count=state.index + 1, expect=False, saw=True)
+
+
+def _take_tail(tokens: list[_Tok], state: _Walk) -> _Walk:
+    kind = _after_value(tokens, state.index, state.depth)
+    if kind in {"dot", "empty"}:
+        return state._replace(fault="malformed")
+    if kind == "op":
+        return state._replace(index=state.index + 1, expect=True)
+    if kind == "call":
+        return state._replace(index=state.index + 1, depth=state.depth + 1, expect=True)
+    if kind == "close":
+        nxt = state.index + 1
+        return state._replace(index=nxt, count=nxt, depth=state.depth - 1)
+    return state
+
+
+def _closed(state: _Walk) -> tuple[int, str | None]:
+    if state.fault is not None:
+        return 0, state.fault
+    if state.expect and state.saw:
+        return 0, "malformed"
+    if state.expect:
+        return 0, None
+    if state.depth != 0:
+        return 0, "malformed"
+    return state.count, None
+
+
+def _open(tokens: list[_Tok], index: int) -> str:
+    token = tokens[index]
+    if token.kind == "op" and token.text in "+-":
+        return "sign"
+    if token.kind == "lparen":
+        nxt = tokens[index + 1] if index + 1 < len(tokens) else None
+        return "bad" if nxt is not None and nxt.kind == "rparen" else "paren"
+    if token.kind in {"num", "name"}:
+        return "value"
+    return "stop"
+
+
+def _after_value(tokens: list[_Tok], index: int, depth: int) -> str:
+    token = tokens[index]
+    if token.kind == "num" and token.text.startswith(".") and not token.gap:
+        return "dot"
+    if token.kind == "op":
+        return "op"
+    if token.kind == "lparen" and not token.gap:
+        nxt = tokens[index + 1] if index + 1 < len(tokens) else None
+        return "empty" if nxt is not None and nxt.kind == "rparen" else "call"
+    if token.kind == "rparen" and depth > 0:
+        return "close"
+    return "end"
 
 
 def _tolerance(ledger: Ledger) -> float:

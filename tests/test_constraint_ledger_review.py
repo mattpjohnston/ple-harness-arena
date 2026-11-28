@@ -492,6 +492,49 @@ def test_power_implicit_product_and_broken_parens(tmp_path: Path) -> None:
     assert outcome.error is not None
 
 
+def test_known_bindings_evaluate_dependents() -> None:
+    _assert_sympy("b=2; h=3; A=b*h\n", "b = 2\nh = 3\nA = 6\n", passed=True)
+    _assert_sympy("b=2; h=3; A=b*h\n", "b = 2\nh = 3\nA = 1\n", passed=False)
+    _assert_sympy("a=5; b=a\n", "a = 5\nb = 5\n", passed=True)
+    _assert_sympy("x=5; y=-x\n", "x = 5\ny = -5\n", passed=True)
+
+
+def test_unary_minus_is_below_exponent(tmp_path: Path) -> None:
+    for instruction in ("x=-2^2\n", "x=-2**2\n"):
+        _assert_sympy(instruction, "x = -4\n", passed=True)
+        _assert_sympy(instruction, "x = 4\n", passed=False)
+    task = task_for("x=-2^2\nWrite /app/report.pdf.")
+    right_dir = tmp_path / "right"
+    right_dir.mkdir()
+    right = LocalBridge(right_dir, task)
+    good = ModelReply(None, (write_call("/app/report.pdf", pdf_bytes("x = -4\n").decode("ascii")), finish_call()))
+    sealed = asyncio.run(HARNESS.run(right.task, right, scripted(good), FakeClock()))
+    assert sealed.error is None
+    wrong_dir = tmp_path / "wrong"
+    wrong_dir.mkdir()
+    wrong = LocalBridge(wrong_dir, right.task)
+    bad = ModelReply(None, (write_call("/app/report.pdf", pdf_bytes("x = 4\n").decode("ascii")), finish_call()))
+    refused = asyncio.run(HARNESS.run(wrong.task, wrong, scripted(bad), FakeClock()))
+    assert refused.error is not None
+
+
+def test_spaced_units_and_calls_are_not_products() -> None:
+    _assert_sympy("L=5 (m)\n", "L = 5\n", passed=True)
+    _assert_sympy("L=5 (m)\n", "L = 1\n", passed=False)
+    _assert_sympy("m=2; L=5 (m)\n", "m = 2\nL = 5\n", passed=True)
+    _assert_sympy("m=2; L=5 (m)\n", "m = 2\nL = 10\n", passed=False)
+    _assert_sympy("y=cos(0)\n", "y = 1\n", passed=True)
+    _assert_sympy("y=cos(0)\n", "y = 0\n", passed=False)
+
+
+def test_prose_wrappers_and_attached_units_parse() -> None:
+    _assert_sympy("Compute force (F=10*5).\n", "F = 50\n", passed=True)
+    _assert_sympy("L=5m.\n", "L = 5\n", passed=True)
+    _assert_sympy("sigma=250MPa.\n", "sigma = 250\n", passed=True)
+    _assert_sympy("Set x=50:\n", "x = 50\n", passed=True)
+    _assert_sympy("v=10 [m/s].\n", "v = 10\n", passed=True)
+
+
 def test_boolean_rhs_is_refused_without_crashing(tmp_path: Path) -> None:
     for word in ("True", "False", "None"):
         _assert_sympy(f"Ensure valid = {word}. Write /app/report.pdf.\n", "ok\n", passed=False, detail="malformed")
