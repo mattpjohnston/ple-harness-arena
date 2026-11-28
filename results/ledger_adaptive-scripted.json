@@ -1,7 +1,7 @@
 {
   "run_id": "ledger_adaptive-scripted",
   "harness": "ledger_adaptive",
-  "commit": "2e6ac5a94270e49ba95d898f481216186584400b",
+  "commit": "a6b5fce9db7461c77f3338f50113ee4c88c5da4e",
   "model": "scripted",
   "tasks": [
     {
