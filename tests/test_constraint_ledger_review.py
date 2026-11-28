@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import io
 import json
 import zipfile
@@ -533,6 +534,36 @@ def test_prose_wrappers_and_attached_units_parse() -> None:
     _assert_sympy("sigma=250MPa.\n", "sigma = 250\n", passed=True)
     _assert_sympy("Set x=50:\n", "x = 50\n", passed=True)
     _assert_sympy("v=10 [m/s].\n", "v = 10\n", passed=True)
+
+
+def test_parser_namespace_is_closed(tmp_path: Path) -> None:
+    captured = io.StringIO()
+    with contextlib.redirect_stdout(captured):
+        _assert_sympy("y=print(99999)\n", "y = 1\n", passed=True, detail="none")
+        for name in ("Function", "Symbol", "Poly", "LC", "FourierTransform", "E", "N", "S", "I", "Q", "O"):
+            _assert_sympy(f"y={name}(2)\n", "y = 1\n", passed=True, detail="none")
+        task = task_for("y=print(99999)\nz=Function(2)\nw=Symbol(2)\np=Poly(2)\nWrite /app/report.pdf.")
+        bridge = LocalBridge(tmp_path, task)
+        reply = ModelReply(None, (write_call("/app/report.pdf", pdf_bytes("y = 1\n").decode("ascii")), finish_call()))
+        outcome = asyncio.run(HARNESS.run(task, bridge, scripted(reply), FakeClock()))
+    assert captured.getvalue() == ""
+    assert outcome.error is None
+
+
+def test_unknown_function_stays_symbolic(tmp_path: Path) -> None:
+    _assert_sympy("y=f(0)\n", "y = 7\n", passed=True, detail="none")
+    _assert_sympy("y=f(0)\n", "y = 0\n", passed=True, detail="none")
+    _assert_sympy("T_0=T(0)\n", "T_0 = 3\n", passed=True, detail="none")
+    _assert_sympy("T_0=T(0)\n", "T_0 = 0\n", passed=True, detail="none")
+    _assert_sympy("y=u(0)+5\n", "y = 9\n", passed=True, detail="none")
+    _assert_sympy("y=u(0)+5\n", "y = 5\n", passed=True, detail="none")
+    _assert_sympy("y=cos(0)\n", "y = 1\n", passed=True)
+    _assert_sympy("y=cos(0)\n", "y = 0\n", passed=False)
+    task = task_for("y=f(0)\nWrite /app/report.pdf.")
+    bridge = LocalBridge(tmp_path, task)
+    reply = ModelReply(None, (write_call("/app/report.pdf", pdf_bytes("y = 7\n").decode("ascii")), finish_call()))
+    outcome = asyncio.run(HARNESS.run(task, bridge, scripted(reply), FakeClock()))
+    assert outcome.error is None
 
 
 def test_boolean_rhs_is_refused_without_crashing(tmp_path: Path) -> None:

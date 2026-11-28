@@ -3,21 +3,18 @@
 from __future__ import annotations
 
 import io
+import itertools
 import re
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
-from tokenize import TokenError
+from tokenize import NUMBER, OP, TokenError
 from typing import NamedTuple
 
-from sympy import Expr, Float, Symbol
-from sympy.parsing.sympy_parser import (
-    convert_xor,
-    implicit_multiplication_application,
-    parse_expr,
-    standard_transformations,
-)
+from sympy import Abs, Expr, Float, Symbol, cos, exp, log, sin, sqrt, tan
+from sympy.parsing.sympy_parser import convert_xor, parse_expr
 
 from ple_arena.harnesses.constraint_ledger.ledger import Ledger
 
@@ -25,7 +22,15 @@ _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 _UNUM = re.compile(r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 _LHS = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=")
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_TRANSFORMS = (*standard_transformations, convert_xor, implicit_multiplication_application)
+_MATH: dict[str, Callable[..., Expr]] = {
+    "sin": sin,
+    "cos": cos,
+    "tan": tan,
+    "exp": exp,
+    "log": log,
+    "sqrt": sqrt,
+    "Abs": Abs,
+}
 _PDF = ".pdf"
 _XLSX = ".xlsx"
 _DOCX = ".docx"
@@ -330,21 +335,67 @@ def _classify(rhs: str, known: dict[str, float]) -> tuple[str, float | None]:
 
 
 def _parsed_expr(rhs: str, known: dict[str, float]) -> Expr | str:
-    local: dict[str, Float | Symbol] = {}
+    local: dict[str, object] = {}
     for name in set(_IDENT.findall(rhs)):
-        if name in known:
-            local[name] = Float(known[name])
-        elif not _called(rhs, name):
-            local[name] = Symbol(name)
+        local[name] = _binding(name, rhs, known)
     try:
-        value = parse_expr(rhs, local_dict=local, transformations=_TRANSFORMS)
+        value = parse_expr(
+            rhs,
+            local_dict=local,
+            global_dict={"__builtins__": {}},
+            transformations=_TRANSFORMS,
+        )
     except ZeroDivisionError:
         return "residual"
-    except (TokenError, SyntaxError, TypeError, ValueError):
+    except (TokenError, SyntaxError, TypeError, ValueError, NameError, IndexError):
         return "malformed"
+    return _expr(value)
+
+
+def _binding(name: str, rhs: str, known: dict[str, float]) -> object:
+    if name in known:
+        return Float(known[name])
+    if not _called(rhs, name):
+        return Symbol(name)
+    if name in _MATH:
+        return _MATH[name]
+    return _unknown(name)
+
+
+def _unknown(name: str) -> Callable[..., Symbol]:
+    def call(*_args: object) -> Symbol:
+        return Symbol(name)
+
+    return call
+
+
+def _expr(value: object) -> Expr | str:
+    if isinstance(value, bool) or value is None:
+        return "malformed"
+    if isinstance(value, int | float):
+        return Float(value)
     if not isinstance(value, Expr):
         return "malformed"
     return value
+
+
+def _juxtapose(
+    tokens: list[tuple[int, str]],
+    local_dict: dict[str, object],
+    global_dict: dict[str, object],
+) -> list[tuple[int, str]]:
+    del local_dict, global_dict
+    result: list[tuple[int, str]] = []
+    for token, nxt in itertools.pairwise(tokens):
+        result.append(token)
+        if nxt == (OP, "(") and (token[0] == NUMBER or token == (OP, ")")):
+            result.append((OP, "*"))
+    if tokens:
+        result.append(tokens[-1])
+    return result
+
+
+_TRANSFORMS = (convert_xor, _juxtapose)
 
 
 def _called(rhs: str, name: str) -> bool:
