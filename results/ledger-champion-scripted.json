@@ -1,0 +1,19 @@
+{
+  "run_id": "2026-11-28T1600Z-ledger_champion-scripted",
+  "harness": "ledger_champion",
+  "commit": "44a1358e6d89f2f9ba8f27ead8ce1858ab627ae7",
+  "model": "scripted",
+  "tasks": [
+    {
+      "id": "ledger-champion-checkpoint",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.0,
+      "first_valid_deliverable_sec": 0.0,
+      "input_tokens": 320,
+      "output_tokens": 120,
+      "error": null
+    }
+  ],
+  "mean_score": 1.0
+}
