@@ -1,0 +1,19 @@
+{
+  "run_id": "2026-11-28T0634Z-constraint_ledger-scripted",
+  "harness": "constraint_ledger",
+  "commit": "67dacf196e1f20503ec9f07134409585d239467b",
+  "model": "scripted",
+  "tasks": [
+    {
+      "id": "constraint-ledger-checkpoint",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.0,
+      "first_valid_deliverable_sec": 0.0,
+      "input_tokens": 330,
+      "output_tokens": 125,
+      "error": null
+    }
+  ],
+  "mean_score": 1.0
+}
