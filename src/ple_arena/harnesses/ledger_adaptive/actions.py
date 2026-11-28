@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import shlex
 from dataclasses import dataclass
 from typing import Any
 
@@ -63,7 +64,7 @@ async def _invoke(name: str, args: dict[str, Any], ctx: _Ctx) -> str:
     elif name == "exec":
         text = await _exec(args, ctx.bridge)
     elif name == "read_file":
-        text = await _read(args, ctx.bridge)
+        text = await _read(args, ctx.bridge, ctx.workdir)
     elif name == "write_file":
         text = await _write(args, ctx.bridge, ctx.workdir)
     elif name not in ctx.mcp:
@@ -131,9 +132,9 @@ async def _exec(args: dict[str, Any], bridge: Bridge) -> str:
     return f"exit_code={result.exit_code}\ntimed_out={timed_out}\n{result.output}"
 
 
-async def _read(args: dict[str, Any], bridge: Bridge) -> str:
-    path = _safe_path(args.get("path"))
-    if path is None:
+async def _read(args: dict[str, Any], bridge: Bridge, workdir: str) -> str:
+    path = _within(args.get("path"), workdir)
+    if path is None or not await _resolves_inside(bridge, workdir, path):
         return "read_file: missing path"
     try:
         data = await bridge.read_file(path)
@@ -142,6 +143,26 @@ async def _read(args: dict[str, Any], bridge: Bridge) -> str:
     if data is None:
         return f"read_file: missing {path}"
     return data.decode("utf-8", errors="replace")
+
+
+async def _resolves_inside(bridge: Bridge, workdir: str, path: str) -> bool:
+    root = workdir.replace("\\", "/").rstrip("/")
+    if not path.startswith(f"{root}/"):
+        return False
+    relative = path[len(root) + 1 :]
+    code = (
+        "import os,sys\n"
+        "root=os.path.realpath('.')\n"
+        "target=os.path.realpath(sys.argv[1])\n"
+        "inside=target==root or target.startswith(root+os.sep)\n"
+        "print('INSIDE' if inside else 'OUTSIDE')\n"
+    )
+    command = f"python3 -c {shlex.quote(code)} {shlex.quote(relative)}"
+    try:
+        result = await bridge.exec(command)
+    except Exception:
+        return False
+    return result.exit_code == 0 and result.output.strip() == "INSIDE"
 
 
 async def _write(args: dict[str, Any], bridge: Bridge, workdir: str) -> str:
@@ -158,7 +179,7 @@ async def _write(args: dict[str, Any], bridge: Bridge, workdir: str) -> str:
     return "write_file: ok" if ok else "write_file: rejected"
 
 
-def _confined(path: Any, workdir: str) -> str | None:
+def _within(path: Any, workdir: str) -> str | None:
     safe = _safe_path(path)
     if safe is None:
         return None
@@ -169,9 +190,14 @@ def _confined(path: Any, workdir: str) -> str | None:
     normalized = "/" + "/".join(parts)
     if not normalized.startswith(f"{root}/"):
         return None
-    if "/.ledger_adaptive/" in f"{normalized}/":
+    return normalized
+
+
+def _confined(path: Any, workdir: str) -> str | None:
+    normalized = _within(path, workdir)
+    if normalized is None or "/.ledger_adaptive/" in f"{normalized}/":
         return None
-    return safe
+    return normalized
 
 
 def _safe_path(path: Any) -> str | None:

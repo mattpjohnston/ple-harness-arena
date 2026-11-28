@@ -67,16 +67,20 @@ class _Rpc:
 
 
 _SCHEMA_CAP = 4096
+_CATALOGUE_CAP = 64 * 1024
 
 
 def offered_names(mcp_names: list[str], last_used: dict[str, int], turn: int) -> list[str]:
     names = list(CORE_TOOLS)
     refresh = turn > 0 and turn % (UNUSED_TOOL_TURNS + 2) == 0
+    eligible: list[tuple[int, str]] = []
     for name in mcp_names:
         used = last_used.get(name)
         recent = used is not None and used >= turn - UNUSED_TOOL_TURNS
         if turn < UNUSED_TOOL_TURNS or recent or refresh:
-            names.append(name)
+            eligible.append((used if used is not None else -1, name))
+    eligible.sort(key=lambda item: item[0], reverse=True)
+    names.extend(name for _used, name in eligible)
     return names
 
 
@@ -86,14 +90,20 @@ def tool_json_size(tools: list[dict[str, Any]]) -> int:
 
 
 def openai_tools(names: list[str], mcp: dict[str, McpTool]) -> list[dict[str, Any]]:
-    tools: list[dict[str, Any]] = []
+    core: list[dict[str, Any]] = []
+    extras: list[dict[str, Any]] = []
     for name in names:
         if name in _CORE_SCHEMAS:
             description, parameters = _CORE_SCHEMAS[name]
-            tools.append(_function_tool(name, description, parameters))
+            core.append(_function_tool(name, description, parameters))
         elif name in mcp:
-            tools.append(_function_tool(name, _fit_text(mcp[name].description), _fit_schema(mcp[name].parameters)))
-    return tools
+            extras.append(_function_tool(name, _fit_text(mcp[name].description), _fit_schema(mcp[name].parameters)))
+    selected = list(core)
+    for tool in extras:
+        if tool_json_size([*selected, tool]) > _CATALOGUE_CAP:
+            continue
+        selected.append(tool)
+    return selected
 
 
 def _fit_text(text: str) -> str:

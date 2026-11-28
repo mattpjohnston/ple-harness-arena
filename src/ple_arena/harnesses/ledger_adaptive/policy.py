@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 
 HARD_TURN_CAP = 8
-UNUSED_TOOL_TURNS = 4
+UNUSED_TOOL_TURNS = 2
 GAIN_WINDOW = 2
 ABSOLUTE_GAIN_FLOOR = 0.01
 RELATIVE_GAIN = 0.05
@@ -52,6 +52,8 @@ def marginal_stop(gains: list[float], best: float | None) -> bool:
     expected = sum(window) / len(window)
     scale = best if best > 0 else 0.0
     threshold = max(ABSOLUTE_GAIN_FLOOR, RELATIVE_GAIN * scale)
+    if gains[-1] >= threshold:
+        return False
     return expected < threshold
 
 

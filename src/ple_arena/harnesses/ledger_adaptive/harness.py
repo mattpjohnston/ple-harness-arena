@@ -23,7 +23,7 @@ from ple_arena.harnesses.ledger_adaptive.policy import (
     parse_objective,
 )
 from ple_arena.harnesses.ledger_adaptive.staging import stage_artifacts
-from ple_arena.interface import Bridge, Clock, ModelClient, Outcome, TaskMessage
+from ple_arena.interface import Bridge, Clock, ModelClient, ModelReply, Outcome, TaskMessage
 
 _SYSTEM = (
     "Write every deliverable the instruction names. "
@@ -101,6 +101,7 @@ class _Loop:
                 seal,
                 gains,
                 explored=bool(reply.tool_calls),
+                wrote=_wrote(reply),
                 limit=self.task.limits.max_write_bytes,
             )
             turns += 1
@@ -122,6 +123,7 @@ async def _settle(
     gains: list[float],
     *,
     explored: bool,
+    wrote: bool,
     limit: int,
 ) -> tuple[Seal | None, bool]:
     try:
@@ -132,19 +134,49 @@ async def _settle(
         if seal is None:
             return None, False
         return seal, not await _restore(bridge, seal, limit)
-    if gate.passed and scored is not None and (seal is None or scored > seal.objective):
-        previous = 0.0 if seal is None else seal.objective
-        gains.append(scored - previous)
-        saved = {path: bytes(payload) for path, payload in current.items()}
-        return Seal(scored, saved), False
+    promoted = _promote(gate.passed, scored, seal, current, gains)
+    if promoted is not None:
+        return promoted, False
     if seal is None:
         return None, False
     same = all(current.get(path) == payload for path, payload in seal.files.items())
     if same:
-        if not explored:
+        if wrote or not explored:
             gains.append(0.0)
         return seal, False
+    gains.append(0.0)
     return seal, not await _restore(bridge, seal, limit)
+
+
+def _promote(
+    passed: bool,
+    scored: float | None,
+    seal: Seal | None,
+    current: dict[str, bytes],
+    gains: list[float],
+) -> Seal | None:
+    if not passed:
+        return None
+    saved = {path: bytes(payload) for path, payload in current.items()}
+    if scored is None:
+        if seal is not None:
+            return None
+        gains.append(0.0)
+        return Seal(0.0, saved)
+    if seal is not None and scored <= seal.objective:
+        return None
+    previous = 0.0 if seal is None else seal.objective
+    gains.append(scored - previous)
+    return Seal(scored, saved)
+
+
+def _wrote(reply: ModelReply) -> bool:
+    for call in reply.tool_calls:
+        if call.name == "write_file":
+            return True
+        if call.name == "batch" and "write_file" in call.arguments:
+            return True
+    return False
 
 
 async def _restore(bridge: Bridge, seal: Seal, limit: int) -> bool:

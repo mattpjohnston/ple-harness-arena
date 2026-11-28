@@ -22,8 +22,26 @@ _UNIT_LINE = re.compile(r"(?m)^UNIT\s+(.+)$")
 _SYMPY_LINE = re.compile(r"(?m)^SYMPY\s+(.+)$")
 _SYMPY_CHARS = re.compile(r"^[0-9A-Za-z_+\-*/^().,\s]+$")
 _NUMBER = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
-_PDF_LITERAL = re.compile(r"\((?:\\.|[^)\\])*\)")
 _TRANSFORMATIONS = (*standard_transformations, implicit_multiplication_application, convert_xor)
+_SYMPY_FUNCTIONS = {
+    "sin": sympy.sin,
+    "cos": sympy.cos,
+    "tan": sympy.tan,
+    "asin": sympy.asin,
+    "acos": sympy.acos,
+    "atan": sympy.atan,
+    "exp": sympy.exp,
+    "log": sympy.log,
+    "ln": sympy.log,
+    "sqrt": sympy.sqrt,
+    "Abs": sympy.Abs,
+    "sign": sympy.sign,
+    "sinh": sympy.sinh,
+    "cosh": sympy.cosh,
+    "tanh": sympy.tanh,
+    "pi": sympy.pi,
+    "E": sympy.E,
+}
 _PDF_MIN = 128
 _STREAM = re.compile(rb"stream\r?\n(.*?)endstream", re.DOTALL)
 
@@ -248,9 +266,81 @@ def _pdf_text(data: bytes) -> str:
 
 def _pdf_literals(text: str) -> str:
     found = [text]
-    for match in _PDF_LITERAL.finditer(text):
-        found.append(_unescape_pdf(match.group(0)[1:-1]))
+    index = 0
+    while index < len(text):
+        if text[index] == "[":
+            array, nxt = _pdf_tj_array(text, index)
+            if array is not None:
+                found.append(array)
+                index = nxt
+                continue
+        if text[index] == "(":
+            literal, nxt = _pdf_literal(text, index)
+            if literal is not None:
+                found.append(literal)
+                index = nxt
+                continue
+        index += 1
     return "\n".join(found)
+
+
+def _pdf_literal(text: str, index: int) -> tuple[str | None, int]:
+    depth = 0
+    buf: list[str] = []
+    cursor = index
+    while cursor < len(text):
+        char = text[cursor]
+        if char == "\\" and cursor + 1 < len(text):
+            if depth > 0:
+                buf.append(char)
+                buf.append(text[cursor + 1])
+            cursor += 2
+            continue
+        if char == "(":
+            if depth > 0:
+                buf.append(char)
+            depth += 1
+            cursor += 1
+            continue
+        if char == ")":
+            depth -= 1
+            if depth == 0:
+                return _unescape_pdf("".join(buf)), cursor + 1
+            buf.append(char)
+            cursor += 1
+            continue
+        if depth > 0:
+            buf.append(char)
+        cursor += 1
+    return None, index + 1
+
+
+def _pdf_tj_array(text: str, index: int) -> tuple[str | None, int]:
+    cursor = index + 1
+    parts: list[str] = []
+    while cursor < len(text):
+        char = text[cursor]
+        if char.isspace():
+            cursor += 1
+            continue
+        if char == "]":
+            rest = text[cursor + 1 :].lstrip()
+            if rest.startswith("TJ"):
+                return "".join(parts), len(text) - len(rest) + 2
+            return None, index + 1
+        if char == "(":
+            literal, cursor = _pdf_literal(text, cursor)
+            if literal is None:
+                return None, index + 1
+            parts.append(literal)
+            continue
+        if char in "+-" or char.isdigit():
+            cursor += 1
+            while cursor < len(text) and (text[cursor].isdigit() or text[cursor] in ".+-"):
+                cursor += 1
+            continue
+        cursor += 1
+    return None, index + 1
 
 
 def _unescape_pdf(raw: str) -> str:
@@ -330,13 +420,13 @@ def _sympy_line_ok(expr: str) -> bool:
         return False
     if _SYMPY_CHARS.fullmatch(lhs) is None or _SYMPY_CHARS.fullmatch(rhs) is None:
         return False
+    if "".join(lhs.split()) == "".join(rhs.split()):
+        return False
     names = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", f"{lhs} {rhs}"))
-    locals_ = {name: sympy.Symbol(name) for name in names}
+    locals_ = {name: _SYMPY_FUNCTIONS.get(name, sympy.Symbol(name)) for name in names}
     try:
         left = parse_expr(lhs, local_dict=locals_, transformations=_TRANSFORMATIONS)
         right = parse_expr(rhs, local_dict=locals_, transformations=_TRANSFORMATIONS)
-        if left == right:
-            return False
         delta = sympy.simplify(left - right)
     except (sympy.SympifyError, TypeError, ValueError, SyntaxError, TokenError, AttributeError):
         return False

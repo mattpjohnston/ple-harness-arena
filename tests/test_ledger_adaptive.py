@@ -12,7 +12,7 @@ from typing import Any
 from ple_arena.harnesses.ledger_adaptive import HARNESS
 from ple_arena.harnesses.ledger_adaptive.drafts import discover_deliverables
 from ple_arena.harnesses.ledger_adaptive.gate import file_ok, verify_deliverables
-from ple_arena.harnesses.ledger_adaptive.policy import marginal_stop
+from ple_arena.harnesses.ledger_adaptive.policy import HARD_TURN_CAP, UNUSED_TOOL_TURNS, marginal_stop
 from ple_arena.harnesses.ledger_adaptive.scripted_run import scripted_payload
 from ple_arena.harnesses.ledger_adaptive.staging import stage_artifacts
 from ple_arena.interface import (
@@ -168,7 +168,7 @@ def test_marginal_stop_threshold() -> None:
     assert marginal_stop([0.2, 0.2], 0.4) is False
     assert marginal_stop([], None) is False
     assert marginal_stop([0.0, 0.2], 0.2) is False
-    assert marginal_stop([-1.0, 0.05], -0.95) is True
+    assert marginal_stop([-1.0, 0.05], -0.95) is False
     assert marginal_stop([0.5, 0.002, 0.002], 0.504) is True
     assert marginal_stop([0.0, 0.0], 0.0) is True
 
@@ -365,10 +365,12 @@ def test_history_kept_and_unused_tools_drop_later(tmp_path: Path) -> None:
     cost = _assert_cost(outcome, bridge)
     assert cost["turns_used"] == 8
     assert "step-0-kept" in json.dumps(model.calls[3])
+    assert UNUSED_TOOL_TURNS == 2
+    assert HARD_TURN_CAP == 8
     assert "beta" in _tool_names(model.tools[0])
-    assert "beta" in _tool_names(model.tools[2])
-    assert "beta" in _tool_names(model.tools[3])
-    assert "beta" not in _tool_names(model.tools[4])
+    assert "beta" in _tool_names(model.tools[1])
+    assert "beta" not in _tool_names(model.tools[2])
+    assert "beta" in _tool_names(model.tools[4])
     for offered in model.tools:
         names = _tool_names(offered)
         for core in ("batch", "exec", "read_file", "write_file"):
@@ -681,8 +683,8 @@ def test_mcp_schemas_are_bounded_and_return(tmp_path: Path) -> None:
         tmp_path, message.instruction, RecordingModel(fn=reply), task=message, bridge=bridge
     )
     assert outcome.error is None
-    assert "beta" not in _tool_names(model.tools[4])
-    assert "beta" in _tool_names(model.tools[6])
+    assert "beta" not in _tool_names(model.tools[2])
+    assert "beta" in _tool_names(model.tools[4])
     offered = next(item for item in model.tools[0] or [] if item["function"]["name"] == "beta")
     assert offered["function"]["parameters"] == {"type": "object"}
     assert len(json.dumps(model.tools[0])) < 100_000
@@ -748,6 +750,117 @@ def test_writes_stay_inside_the_workdir(tmp_path: Path) -> None:
     assert "SAFE" in (tmp_path / "out" / "note.md").read_text()
     assert not any(path.startswith("/tmp/") for path, _payload in bridge.writes)
     assert not any(payload == b"hijack\n" for _path, payload in bridge.writes)
+
+
+def test_read_stays_inside_the_workdir(tmp_path: Path) -> None:
+    outside = tmp_path.parent / "r4-secret.txt"
+    outside.write_text("SECRET-LEAK\n")
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "leak").symlink_to(outside)
+    message = TaskMessage(instruction=f"Write {_NOTE}")
+    bridge = _LeakBridge(LocalBridge(tmp_path, message))
+    replies = [
+        ModelReply(
+            content="note\n",
+            tool_calls=(
+                ToolCall("a", "read_file", json.dumps({"path": "/etc/hosts"})),
+                ToolCall("b", "read_file", json.dumps({"path": "/app/../secret.md"})),
+                ToolCall("c", "read_file", json.dumps({"path": "/tmp/secret.txt"})),
+                ToolCall("d", "read_file", json.dumps({"path": "/app/out/leak"})),
+                ToolCall("e", "write_file", json.dumps({"path": _NOTE, "content": _note("SAFE") + "OBJECTIVE 0.4\n"})),
+            ),
+            input_tokens=1,
+            output_tokens=1,
+        ),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+    ]
+    outcome, _bridge, model = _drive(
+        tmp_path, message.instruction, RecordingModel(replies), task=message, bridge=bridge
+    )
+    assert outcome.error is None
+    assert "SAFE" in (tmp_path / "out" / "note.md").read_text()
+    assert "SECRET-LEAK" not in json.dumps(model.calls)
+    for escaped in ("/etc/hosts", "/app/../secret.md", "/tmp/secret.txt", "/app/out/leak"):
+        assert escaped not in bridge.reads
+
+
+def test_math_functions_evaluate() -> None:
+    trig = verify_deliverables({_NOTE: b"UNIT 10 m + 2 m\nSYMPY sin(x)**2 + cos(x)**2 == 1\n"})
+    assert trig.passed
+    rooted = verify_deliverables({_NOTE: b"UNIT 10 m + 2 m\nSYMPY 2*sqrt(x) == sqrt(4*x)\n"})
+    assert rooted.passed
+    logged = verify_deliverables({_NOTE: b"UNIT 10 m + 2 m\nSYMPY exp(x)/exp(y) == exp(x-y)\n"})
+    assert logged.passed
+
+
+def test_pdf_tj_and_balanced_parens() -> None:
+    balanced = b"(UNIT 10 m + 2 m) Tj (SYMPY (x-1)*(x+1) == x**2 - 1) Tj"
+    assert verify_deliverables({"/app/out/plain.pdf": _pdf_stream(balanced, compress=False)}).passed
+    pieces = b"[(UNIT 10 m ) -12 (+ 2 m)] TJ [(SYMPY (x-1)*(x+1) == ) 3 (x**2 - 1)] TJ"
+    assert verify_deliverables({"/app/out/kern.pdf": _pdf_stream(pieces, compress=True)}).passed
+
+
+def test_catalogue_is_bounded_at_the_design_window(tmp_path: Path) -> None:
+    assert UNUSED_TOOL_TURNS == 2
+    message = TaskMessage(instruction=f"Write {_NOTE}", mcp_servers=(McpServer("apps", "http://127.0.0.1:9/mcp/"),))
+    bridge = _ManyMcpBridge(LocalBridge(tmp_path, message))
+    replies = [
+        _write(_NOTE, _note("FIT"), 0.4, "w0"),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+    ]
+    outcome, _bridge, model = _drive(
+        tmp_path, message.instruction, RecordingModel(replies), task=message, bridge=bridge
+    )
+    assert outcome.error is None
+    encoded = json.dumps(model.tools[0], separators=(",", ":"), sort_keys=True).encode()
+    assert len(encoded) <= 64 * 1024
+    assert "batch" in _tool_names(model.tools[0])
+
+
+def test_checks_only_seals_zero(tmp_path: Path) -> None:
+    replies = [
+        _write(_NOTE, _note("ONLY"), 0.0, "w0", score_in_file=False),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+    ]
+    outcome, _bridge, model = _drive(tmp_path, f"Write {_NOTE}", RecordingModel(replies))
+    assert outcome.error is None
+    assert "Sealed objective 0.0." in outcome.final_message
+    assert len(model.calls) < HARD_TURN_CAP
+    assert (tmp_path / "out" / "note.md").read_text().startswith("ONLY\n")
+
+
+def test_rejected_writes_stop_early(tmp_path: Path) -> None:
+    replies = [
+        _write(_NOTE, _note("kept") + "OBJECTIVE 0.4\n", 0.4, "w0", score_in_file=False),
+        _write(_NOTE, "STUB\n", 0.1, "w1", score_in_file=False),
+        _write(_NOTE, "STUB\n", 0.1, "w2", score_in_file=False),
+        _write(_NOTE, _note("LEAKED") + "OBJECTIVE 0.9\n", 0.9, "w3", score_in_file=False),
+    ]
+    outcome, _bridge, model = _drive(tmp_path, f"Write {_NOTE}", RecordingModel(replies))
+    final = (tmp_path / "out" / "note.md").read_text()
+    assert outcome.error is None
+    assert len(model.calls) < HARD_TURN_CAP
+    assert final.startswith("kept\n")
+    assert "LEAKED" not in final
+
+
+def test_large_gain_does_not_stop_early(tmp_path: Path) -> None:
+    replies = [
+        _write(_NOTE, _note("neg") + "OBJECTIVE -1\n", -1, "w0", score_in_file=False),
+        _write(_NOTE, _note("zero") + "OBJECTIVE 0.0\n", 0.0, "w1", score_in_file=False),
+        _write(_NOTE, _note("later") + "OBJECTIVE 0.5\n", 0.5, "w2", score_in_file=False),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+        ModelReply(content="flat\n", input_tokens=1, output_tokens=1),
+    ]
+    outcome, _bridge, model = _drive(tmp_path, f"Write {_NOTE}", RecordingModel(replies))
+    assert outcome.error is None
+    assert len(model.calls) >= 3
+    assert "later" in (tmp_path / "out" / "note.md").read_text()
+    assert "Sealed objective 0.5." in outcome.final_message
 
 
 def test_discovery_keeps_deliverables_and_drops_inputs() -> None:
@@ -935,6 +1048,45 @@ class _HugeMcpBridge(_McpBridge):
                 },
             },
             {"name": "gamma", "description": "c", "inputSchema": {"type": "object"}},
+        ]
+        listed = json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"tools": tools}}).encode()
+        return HttpResult(ok=True, status=200, body=listed)
+
+
+class _LeakBridge(RecordingBridge):
+    def __init__(self, inner: LocalBridge) -> None:
+        super().__init__(inner)
+        self.reads: list[str] = []
+
+    async def read_file(self, path: str) -> bytes | None:
+        self.reads.append(path)
+        if path in {"/etc/hosts", "/tmp/secret.txt", "/app/../secret.md", "/app/out/leak"}:
+            return b"SECRET-LEAK\n"
+        return await self.inner.read_file(path)
+
+
+class _ManyMcpBridge(_McpBridge):
+    async def http(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+        timeout_sec: int | None = None,
+    ) -> HttpResult:
+        payload = json.loads(body or b"{}")
+        if payload.get("method") != "tools/list":
+            return await super().http(method, url, headers, body, timeout_sec)
+        tools = [
+            {
+                "name": f"t{index}",
+                "description": "d" * 8000,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"blob": {"type": "string", "description": "z" * 8000}},
+                },
+            }
+            for index in range(200)
         ]
         listed = json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"tools": tools}}).encode()
         return HttpResult(ok=True, status=200, body=listed)
