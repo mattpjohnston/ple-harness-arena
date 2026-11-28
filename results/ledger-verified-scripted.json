@@ -1,7 +1,7 @@
 {
-  "run_id": "2026-11-28T0644Z-ledger_verified-scripted",
+  "run_id": "2026-11-28T0832Z-ledger_verified-scripted",
   "harness": "ledger_verified",
-  "commit": "33e9cd0bc29acd23101f59b60e50c63ed9cb264b",
+  "commit": "9b065d5afdd7f9931e393acb6f72bbef91147329",
   "model": "scripted",
   "tasks": [
     {
@@ -14,7 +14,7 @@
       "output_tokens": 125,
       "model_turns": 1,
       "model_turn_cap": 3,
-      "tool_bytes": 793,
+      "tool_bytes": 799,
       "verifier_passes": 4,
       "verifier_per_turn": 4.0,
       "error": null
