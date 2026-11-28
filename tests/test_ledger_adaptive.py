@@ -1,13 +1,19 @@
 import asyncio
 import json
+import struct
+import zipfile
+import zlib
 from collections.abc import Callable, Sequence
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from ple_arena.harnesses.ledger_adaptive import HARNESS
-from ple_arena.harnesses.ledger_adaptive.gate import verify_deliverables
+from ple_arena.harnesses.ledger_adaptive.drafts import discover_deliverables
+from ple_arena.harnesses.ledger_adaptive.gate import file_ok, verify_deliverables
 from ple_arena.harnesses.ledger_adaptive.policy import marginal_stop
 from ple_arena.harnesses.ledger_adaptive.scripted_run import scripted_payload
+from ple_arena.harnesses.ledger_adaptive.staging import stage_artifacts
 from ple_arena.interface import (
     ExecResult,
     Harness,
@@ -28,10 +34,21 @@ def _note(marker: str) -> str:
     return f"{marker}\n{_CHECKS}"
 
 
-def _write(path: str, content: str, objective: float, call_id: str, tokens: tuple[int, int] = (1, 1)) -> ModelReply:
-    call = ToolCall(call_id, "write_file", json.dumps({"path": path, "content": content}))
+def _write(
+    path: str,
+    content: str,
+    objective: float,
+    call_id: str,
+    tokens: tuple[int, int] = (1, 1),
+    *,
+    score_in_file: bool = True,
+) -> ModelReply:
+    body = content
+    if score_in_file and not content.startswith("OBJECTIVE ") and "\nOBJECTIVE " not in content:
+        body = f"{content}OBJECTIVE {objective}\n"
+    call = ToolCall(call_id, "write_file", json.dumps({"path": path, "content": body}))
     return ModelReply(
-        content=f"OBJECTIVE {objective}\n",
+        content=f"note {objective}\n",
         tool_calls=(call,),
         input_tokens=tokens[0],
         output_tokens=tokens[1],
@@ -148,6 +165,9 @@ def test_marginal_stop_threshold() -> None:
     assert marginal_stop([0.5, 0.0, 0.0], 0.5) is True
     assert marginal_stop([0.2, 0.2], 0.4) is False
     assert marginal_stop([], None) is False
+    assert marginal_stop([0.0, 0.2], 0.2) is False
+    assert marginal_stop([-1.0, 0.05], -0.95) is False
+    assert marginal_stop([0.0, 0.0], 0.0) is True
 
 
 def test_verify_deliverables_accepts_a_checked_note() -> None:
@@ -195,7 +215,7 @@ def test_rising_objective_hits_the_hard_cap(tmp_path: Path) -> None:
 
 def test_gate_refusal_keeps_a_parseable_file(tmp_path: Path) -> None:
     def reply(index: int) -> ModelReply:
-        return _write(_NOTE, "no checks\n", 0.9, f"w{index}")
+        return _write(_NOTE, "no checks\n", 0.9, f"w{index}", score_in_file=False)
 
     outcome, bridge, _model = _drive(tmp_path, f"Write {_NOTE}", RecordingModel(fn=reply))
     cost = _assert_cost(outcome, bridge)
@@ -230,7 +250,7 @@ def test_bad_pdf_restores_a_parseable_draft(tmp_path: Path) -> None:
     path = "/app/out/report.pdf"
 
     def reply(index: int) -> ModelReply:
-        return _write(path, "not a pdf", 0.9, f"w{index}")
+        return _write(path, "not a pdf", 0.9, f"w{index}", score_in_file=False)
 
     outcome, _bridge, _model = _drive(tmp_path, f"Write {path}", RecordingModel(fn=reply))
     data = (tmp_path / "out" / "report.pdf").read_bytes()
@@ -319,7 +339,7 @@ class _McpBridge(RecordingBridge):
         return HttpResult(ok=True, status=200, body=b'{"jsonrpc":"2.0","id":3,"result":{}}')
 
 
-def test_unused_mcp_tools_drop_after_two_turns(tmp_path: Path) -> None:
+def test_history_kept_and_unused_tools_drop_later(tmp_path: Path) -> None:
     message = TaskMessage(instruction=f"Write {_NOTE}", mcp_servers=(McpServer("apps", "http://127.0.0.1:9/mcp/"),))
     bridge = _McpBridge(LocalBridge(tmp_path, message))
 
@@ -327,11 +347,10 @@ def test_unused_mcp_tools_drop_after_two_turns(tmp_path: Path) -> None:
         calls: list[ToolCall] = []
         if index == 0:
             calls.append(ToolCall("a", "alpha", "{}"))
-        calls.append(
-            ToolCall(f"w{index}", "write_file", json.dumps({"path": _NOTE, "content": _note(f"step-{index}")}))
-        )
+        body = _note(f"step-{index}") + f"OBJECTIVE {0.2 * (index + 1)}\n"
+        calls.append(ToolCall(f"w{index}", "write_file", json.dumps({"path": _NOTE, "content": body})))
         return ModelReply(
-            content=f"OBJECTIVE {0.2 * (index + 1)}\n",
+            content=f"step-{index}-kept\n",
             tool_calls=tuple(calls),
             input_tokens=1,
             output_tokens=1,
@@ -342,9 +361,11 @@ def test_unused_mcp_tools_drop_after_two_turns(tmp_path: Path) -> None:
     )
     cost = _assert_cost(outcome, bridge)
     assert cost["turns_used"] == 8
+    assert "step-0-kept" in json.dumps(model.calls[3])
     assert "beta" in _tool_names(model.tools[0])
-    assert "beta" in _tool_names(model.tools[1])
-    assert "beta" not in _tool_names(model.tools[2])
+    assert "beta" in _tool_names(model.tools[2])
+    assert "beta" in _tool_names(model.tools[3])
+    assert "beta" not in _tool_names(model.tools[4])
     for offered in model.tools:
         names = _tool_names(offered)
         for core in ("batch", "exec", "read_file", "write_file"):
@@ -361,7 +382,7 @@ def test_batch_runs_each_call(tmp_path: Path) -> None:
         "calls": [
             {"name": "exec", "arguments": {"command": "echo one"}},
             {"name": "exec", "arguments": {"command": "echo two"}},
-            {"name": "write_file", "arguments": {"path": _NOTE, "content": _note("BATCH")}},
+            {"name": "write_file", "arguments": {"path": _NOTE, "content": _note("BATCH") + "OBJECTIVE 0.5\n"}},
         ]
     }
     replies = [
@@ -376,7 +397,7 @@ def test_batch_runs_each_call(tmp_path: Path) -> None:
     ]
     outcome, bridge, _model = _drive(tmp_path, f"Write {_NOTE}", RecordingModel(replies))
     assert outcome.error is None
-    assert bridge.execs == ["echo one", "echo two"]
+    assert [command for command in bridge.execs if command.startswith("echo ")] == ["echo one", "echo two"]
     assert (tmp_path / "out" / "note.md").read_text().startswith("BATCH\n")
 
 
@@ -401,3 +422,212 @@ def test_scripted_payload_records_the_plateau(tmp_path: Path) -> None:
     assert row["output_tokens"] == 12
     assert row["error"] is None
     assert row["hard_constraints_met"] is True
+
+
+def test_chat_objective_does_not_replace_the_file_score(tmp_path: Path) -> None:
+    good = _note("GOOD") + "OBJECTIVE 0.4\n"
+    replies = [
+        _write(_NOTE, good, 0.4, "w0", score_in_file=False),
+        ModelReply(content="OBJECTIVE 0.99\n", input_tokens=1, output_tokens=1),
+        _write(_NOTE, "stub\n", 9.0, "w1", score_in_file=False),
+        ModelReply(content="OBJECTIVE 9\n", input_tokens=1, output_tokens=1),
+    ]
+    outcome, _bridge, _model = _drive(tmp_path, f"Write {_NOTE}", RecordingModel(replies))
+    final = (tmp_path / "out" / "note.md").read_text()
+    assert outcome.error is None
+    assert final.startswith("GOOD\n")
+    assert "stub" not in final
+    assert "Sealed objective 0.4." in outcome.final_message
+
+
+def test_failed_rollback_sets_error(tmp_path: Path) -> None:
+    for explode in (False, True):
+        message = TaskMessage(instruction=f"Write {_NOTE}")
+        bridge = _RestoreFails(LocalBridge(tmp_path, message), explode=explode)
+        replies = [
+            _write(_NOTE, _note("GOOD"), 0.4, "w0"),
+            _write(_NOTE, "stub\n", 0.1, "w1", score_in_file=False),
+            ModelReply(content="OBJECTIVE 0.4\n", input_tokens=1, output_tokens=1),
+        ]
+        outcome = asyncio.run(HARNESS.run(message, bridge, RecordingModel(replies), FakeClock(21600)))
+        assert outcome.error == "rollback failed"
+        assert (tmp_path / "out" / "note.md").read_text() == "stub\n"
+
+
+def test_corrupt_packages_score_zero() -> None:
+    empty_ifc = b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n"
+    assert file_ok("/app/out/a.pdf", b"%PDF-1.4\n%%EOF") is False
+    assert file_ok("/app/out/a.ifc", empty_ifc) is False
+    assert file_ok("/app/out/a.docx", _zip_bytes("word/document.xml", b"not xml")) is False
+    assert file_ok("/app/out/a.xlsx", _corrupt_crc()) is False
+    result = verify_deliverables({"/app/out/a.docx": _broken_deflate(), _NOTE: _note("x").encode()})
+    assert result.passed is False
+    assert result.files_ok is False
+
+
+def test_power_token_and_real_packages() -> None:
+    power = verify_deliverables({_NOTE: b"UNIT 10 m + 2 m\nSYMPY x^2 == x**2\n"})
+    assert power.passed
+    broken = verify_deliverables({_NOTE: b"UNIT 10 m + 2 m\nSYMPY ( == )\n"})
+    assert not broken.passed
+    assert broken.units_ok
+    assert not broken.sympy_ok
+    packed = _ooxml_with_checks()
+    assert verify_deliverables({"/app/out/report.docx": packed}).passed
+    assert verify_deliverables({"/app/out/report.pdf": _flate_pdf()}).passed
+    body = json.dumps({"unit": "10 m + 2 m", "sympy": "(x-1)*(x+1) == x**2 - 1", "objective": 0.4}).encode()
+    assert verify_deliverables({"/app/out/answer.json": body}).passed
+
+
+def test_done_without_a_numeric_objective(tmp_path: Path) -> None:
+    replies = [
+        _write(_NOTE, _note("DONE"), 0.0, "w0", score_in_file=False),
+        ModelReply(content="no number\n", input_tokens=1, output_tokens=1),
+        ModelReply(content="OBJECTIVE 9\n", input_tokens=1, output_tokens=1),
+    ]
+    outcome, _bridge, _model = _drive(tmp_path, f"Write {_NOTE}", RecordingModel(replies))
+    assert outcome.error is None
+    assert "Sealed objective 0.0." in outcome.final_message
+    assert (tmp_path / "out" / "note.md").read_text().startswith("DONE\n")
+
+
+def test_discovery_skips_inputs_dotdot_and_keeps_case() -> None:
+    instruction = "Read /app/input.csv and /app/../secret.md. Write /app/out/Report.PDF."
+    assert discover_deliverables(instruction, "/app") == ["/app/out/Report.PDF"]
+
+
+def test_staging_refuses_symlink_and_escape(tmp_path: Path) -> None:
+    wheels = tmp_path / ".ledger_adaptive" / "wheels"
+    wheels.mkdir(parents=True)
+    sentinel = tmp_path / "sentinel.txt"
+    sentinel.write_bytes(b"keep\n")
+    (wheels / "base_marker.txt").symlink_to(sentinel)
+    message = TaskMessage(instruction=f"Write {_NOTE}")
+    bridge = RecordingBridge(LocalBridge(tmp_path, message))
+    replies = [
+        _write(_NOTE, _note("FIRST"), 0.5, "w0"),
+        ModelReply(content="note\n", input_tokens=1, output_tokens=1),
+        ModelReply(content="note\n", input_tokens=1, output_tokens=1),
+    ]
+    outcome, _bridge, _model = _drive(
+        tmp_path, message.instruction, RecordingModel(replies), task=message, bridge=bridge
+    )
+    assert outcome.error is None
+    assert sentinel.read_bytes() == b"keep\n"
+    escaped = TaskMessage(instruction="Write /app/out/note.md", workdir="/app/../outside")
+    sink = RecordingBridge(LocalBridge(tmp_path, escaped))
+    asyncio.run(stage_artifacts(sink, escaped.workdir, ["/app/out/note.md"]))
+    assert [path for path, _payload in sink.writes if ".ledger_adaptive" in path] == []
+
+
+def test_surrogate_nul_and_non_utf8_do_not_crash(tmp_path: Path) -> None:
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "note.md").write_bytes(b"\xff\xfe bad")
+    good = "\ud800\n" + _note("SAFE") + "OBJECTIVE 0.2\n"
+    replies = [
+        ModelReply(
+            content="note\n",
+            tool_calls=(
+                ToolCall("n", "write_file", json.dumps({"path": _NOTE + "\x00x", "content": good})),
+                ToolCall("r", "read_file", json.dumps({"path": _NOTE})),
+                ToolCall("s", "write_file", json.dumps({"path": _NOTE, "content": good})),
+            ),
+            input_tokens=1,
+            output_tokens=1,
+        ),
+        ModelReply(content="note\n", input_tokens=1, output_tokens=1),
+        ModelReply(content="note\n", input_tokens=1, output_tokens=1),
+    ]
+    outcome, _bridge, _model = _drive(tmp_path, f"Write {_NOTE}", RecordingModel(replies))
+    assert outcome.error is None
+    assert "SAFE" in (tmp_path / "out" / "note.md").read_text()
+
+
+class _RestoreFails(RecordingBridge):
+    def __init__(self, inner: LocalBridge, *, explode: bool) -> None:
+        super().__init__(inner)
+        self.explode = explode
+        self.seen_bad = False
+
+    async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
+        self.writes.append((path, content))
+        if content.startswith(b"stub\n"):
+            self.seen_bad = True
+        if self.seen_bad and b"GOOD" in content:
+            if self.explode:
+                msg = "disk"
+                raise OSError(msg)
+            return False
+        return await self.inner.write_file(path, content, append=append)
+
+
+def _zip_bytes(member: str, payload: bytes, types: bytes | None = None) -> bytes:
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as zipped:
+        zipped.writestr("[Content_Types].xml", types or b"<Types></Types>")
+        zipped.writestr(member, payload)
+    return buf.getvalue()
+
+
+def _corrupt_crc() -> bytes:
+    raw = bytearray(_zip_bytes("xl/workbook.xml", b"<workbook/>"))
+    raw[80] ^= 0xFF
+    return bytes(raw)
+
+
+def _broken_deflate() -> bytes:
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
+        zipped.writestr("word/document.xml", b"<doc>hello world this is longer</doc>")
+        zipped.writestr("[Content_Types].xml", b"<Types></Types>")
+    raw = bytearray(buf.getvalue())
+    sig = raw.find(b"PK\x03\x04")
+    name_len, extra_len = struct.unpack_from("<HH", raw, sig + 26)
+    compressed = struct.unpack_from("<I", raw, sig + 18)[0]
+    start = sig + 30 + name_len + extra_len
+    raw[start : start + compressed] = b"\xff" * compressed
+    return bytes(raw)
+
+
+def _ooxml_with_checks() -> bytes:
+    member = "word/document.xml"
+    types = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        f'<Override PartName="/{member}" ContentType="application/xml"/>'
+        "</Types>"
+    ).encode()
+    part = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b"<w:t>UNIT 10 m + 2 m</w:t>"
+        b"<w:t>SYMPY (x-1)*(x+1) == x**2 - 1</w:t>"
+        b"<w:t>OBJECTIVE 0.4</w:t>"
+        b"</w:document>"
+    )
+    return _zip_bytes(member, part, types)
+
+
+def _flate_pdf() -> bytes:
+    raw_text = b"UNIT 10 m + 2 m\nSYMPY (x-1)*(x+1) == x**2 - 1\nOBJECTIVE 0.4\n"
+    compressor = zlib.compressobj(wbits=-15)
+    raw = compressor.compress(raw_text) + compressor.flush()
+    stream = f"<< /Length {len(raw)} /Filter /FlateDecode >>\nstream\n".encode() + raw + b"\nendstream\n"
+    objects = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>\nendobj\n",
+        b"4 0 obj\n" + stream + b"endobj\n",
+    ]
+    header = b"%PDF-1.4\n"
+    body = b""
+    offsets = [0]
+    cursor = len(header)
+    for obj in objects:
+        offsets.append(cursor)
+        body += obj
+        cursor += len(obj)
+    rows = "".join(f"{offset:010d} 00000 n \n" for offset in offsets[1:])
+    xref = f"xref\n0 5\n0000000000 65535 f \n{rows}".encode()
+    trailer = f"trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{cursor}\n%%EOF\n".encode()
+    return header + body + xref + trailer

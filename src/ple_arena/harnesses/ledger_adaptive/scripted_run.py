@@ -11,7 +11,7 @@ from ple_arena.harnesses.ledger_adaptive import HARNESS
 from ple_arena.interface import ModelReply, TaskMessage, ToolCall
 from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
 
-_NOTE = "plateau\nUNIT 10 m + 2 m\nSYMPY (x-1)*(x+1) == x**2 - 1\n"
+_NOTE = "plateau\nUNIT 10 m + 2 m\nSYMPY (x-1)*(x+1) == x**2 - 1\nOBJECTIVE 0.5\n"
 
 
 def scripted_payload(commit: str, workdir: Path) -> dict[str, Any]:

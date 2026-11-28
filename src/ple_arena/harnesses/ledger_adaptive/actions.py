@@ -118,31 +118,50 @@ def _batch_args(raw: Any) -> dict[str, Any] | None:
 
 async def _exec(args: dict[str, Any], bridge: Bridge) -> str:
     command = args.get("command")
-    if not isinstance(command, str) or not command:
+    if not isinstance(command, str) or not command or "\x00" in command:
         return "exec: missing command"
-    result = await bridge.exec(command)
+    try:
+        result = await bridge.exec(command)
+    except Exception:
+        return "exec: failed"
     return result.output
 
 
 async def _read(args: dict[str, Any], bridge: Bridge) -> str:
-    path = args.get("path")
-    if not isinstance(path, str) or not path:
+    path = _safe_path(args.get("path"))
+    if path is None:
         return "read_file: missing path"
-    data = await bridge.read_file(path)
+    try:
+        data = await bridge.read_file(path)
+    except Exception:
+        return f"read_file: missing {path}"
     if data is None:
         return f"read_file: missing {path}"
     return data.decode("utf-8", errors="replace")
 
 
 async def _write(args: dict[str, Any], bridge: Bridge) -> str:
-    path = args.get("path")
-    if not isinstance(path, str) or not path:
+    path = _safe_path(args.get("path"))
+    if path is None:
         return "write_file: missing path"
     payload = _file_bytes(args)
     if payload is None:
         return "write_file: missing content"
-    ok = await bridge.write_file(path, payload)
+    try:
+        ok = await bridge.write_file(path, payload)
+    except Exception:
+        return "write_file: rejected"
     return "write_file: ok" if ok else "write_file: rejected"
+
+
+def _safe_path(path: Any) -> str | None:
+    if not isinstance(path, str) or not path or "\x00" in path:
+        return None
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return path
 
 
 def _file_bytes(args: dict[str, Any]) -> bytes | None:
@@ -157,7 +176,7 @@ def _file_bytes(args: dict[str, Any]) -> bytes | None:
     content = args.get("content")
     if not isinstance(content, str):
         return None
-    return content.encode("utf-8")
+    return content.encode("utf-8", errors="replace")
 
 
 async def _mcp(tool: McpTool, args: dict[str, Any], bridge: Bridge) -> str:
@@ -168,7 +187,11 @@ async def _mcp(tool: McpTool, args: dict[str, Any], bridge: Bridge) -> str:
         "params": {"name": tool.remote_name, "arguments": args},
     }
     merged = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json", **tool.headers}
-    result = await bridge.http("POST", tool.url, merged, json.dumps(payload).encode())
+    try:
+        body = json.dumps(payload).encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return "mcp call failed"
+    result = await bridge.http("POST", tool.url, merged, body)
     if not result.ok:
         return "mcp call failed"
     return result.body.decode("utf-8", errors="replace")

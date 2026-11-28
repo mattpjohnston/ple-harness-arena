@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import json
 import re
+import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 
 import sympy
 from sympy.parsing.sympy_parser import (
+    TokenError,
+    convert_xor,
     implicit_multiplication_application,
     parse_expr,
     standard_transformations,
@@ -18,7 +22,9 @@ _UNIT_LINE = re.compile(r"(?m)^UNIT\s+(.+)$")
 _SYMPY_LINE = re.compile(r"(?m)^SYMPY\s+(.+)$")
 _SYMPY_CHARS = re.compile(r"^[0-9A-Za-z_+\-*/^().,\s]+$")
 _NUMBER = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)")
-_TRANSFORMATIONS = (*standard_transformations, implicit_multiplication_application)
+_TRANSFORMATIONS = (*standard_transformations, implicit_multiplication_application, convert_xor)
+_PDF_MIN = 128
+_STREAM = re.compile(rb"stream\r?\n(.*?)endstream", re.DOTALL)
 
 _DIMLESS = (0, 0, 0, 0, 0, 0, 0)
 _Dim = tuple[int, int, int, int, int, int, int]
@@ -79,35 +85,53 @@ def file_ok(path: str, data: bytes | None) -> bool:
         return False
     try:
         return _suffix_ok(Path(path).suffix.lower(), data)
-    except (zipfile.BadZipFile, UnicodeError, json.JSONDecodeError, ValueError):
+    except (
+        zipfile.BadZipFile,
+        zlib.error,
+        ET.ParseError,
+        UnicodeError,
+        json.JSONDecodeError,
+        ValueError,
+        OSError,
+    ):
         return False
 
 
 def _suffix_ok(suffix: str, data: bytes) -> bool:
     member = _OFFICE.get(suffix)
     if suffix == ".pdf":
-        ok = data.startswith(b"%PDF-") and b"%%EOF" in data
+        ok = _pdf_ok(data)
     elif member is not None:
-        ok = _zip_has(data, member)
+        ok = _office_ok(data, member)
     elif suffix == ".ifc":
-        text = data.decode("utf-8")
-        ok = "ISO-10303-21" in text and "END-ISO-10303-21" in text
+        ok = _ifc_ok(data)
     elif suffix == ".json":
         json.loads(data)
         ok = True
     elif suffix in _TEXT:
         data.decode("utf-8")
-        ok = True
+        ok = bool(data)
     else:
         ok = True
     return ok
 
 
 def verify_deliverables(files: dict[str, bytes]) -> GateResult:
-    files_ok = all(file_ok(path, data) for path, data in files.items())
-    text = "\n".join(_extract(path, data) for path, data in files.items())
-    units_ok = _units_ok(text)
-    sympy_ok = _sympy_ok(text)
+    try:
+        files_ok = all(file_ok(path, data) for path, data in files.items())
+        text = deliverable_text(files)
+        units_ok = _units_ok(text)
+        sympy_ok = _sympy_ok(text)
+    except (
+        zipfile.BadZipFile,
+        zlib.error,
+        ET.ParseError,
+        UnicodeError,
+        json.JSONDecodeError,
+        ValueError,
+        OSError,
+    ):
+        return GateResult(False, False, False, False, ("files",))
     failures: list[str] = []
     if not files_ok:
         failures.append("files")
@@ -118,28 +142,124 @@ def verify_deliverables(files: dict[str, bytes]) -> GateResult:
     return GateResult(files_ok and units_ok and sympy_ok, files_ok, units_ok, sympy_ok, tuple(failures))
 
 
-def _zip_has(data: bytes, member: str) -> bool:
+def deliverable_text(files: dict[str, bytes]) -> str:
+    return "\n".join(_extract(path, data) for path, data in files.items())
+
+
+def _pdf_ok(data: bytes) -> bool:
+    if len(data) < _PDF_MIN or not data.startswith(b"%PDF-"):
+        return False
+    if b"%%EOF" not in data[-64:] or b"/Root" not in data:
+        return False
+    marker = data.rfind(b"startxref")
+    if marker < 0:
+        return False
+    lines = data[marker:].splitlines()
+    if len(lines) < 2 or not lines[1].strip().isdigit():
+        return False
+    offset = int(lines[1].strip())
+    if offset < 0 or offset + 4 > len(data):
+        return False
+    pointed = data[offset : offset + 16]
+    return pointed.startswith(b"xref") or b" obj" in pointed or pointed[:1].isdigit()
+
+
+def _office_ok(data: bytes, member: str) -> bool:
     with zipfile.ZipFile(BytesIO(data)) as zipped:
+        if zipped.testzip() is not None:
+            return False
         names = set(zipped.namelist())
-    return "[Content_Types].xml" in names and member in names
+        if "[Content_Types].xml" not in names or member not in names:
+            return False
+        types = zipped.read("[Content_Types].xml")
+        part = zipped.read(member)
+    if member.encode() not in types and f"/{member}".encode() not in types:
+        return False
+    ET.fromstring(types)
+    ET.fromstring(part)
+    return True
+
+
+def _ifc_ok(data: bytes) -> bool:
+    text = data.decode("utf-8")
+    if "\x00" in text or "ISO-10303-21" not in text or "END-ISO-10303-21" not in text:
+        return False
+    if "FILE_SCHEMA" not in text:
+        return False
+    return re.search(r"#\d+\s*=", text) is not None
 
 
 def _extract(path: str, data: bytes) -> str:
     suffix = Path(path).suffix.lower()
-    if suffix in _TEXT or suffix in {".json", ".ifc"}:
-        return data.decode("utf-8", errors="replace")
-    if suffix in _OFFICE:
-        try:
-            with zipfile.ZipFile(BytesIO(data)) as zipped:
-                parts = [
-                    zipped.read(name).decode("utf-8", errors="replace")
-                    for name in zipped.namelist()
-                    if name.endswith(".xml")
-                ]
-        except zipfile.BadZipFile:
-            return ""
-        return "\n".join(parts)
-    return data.decode("latin-1", errors="replace")
+    try:
+        if suffix == ".json":
+            return _json_text(data)
+        if suffix == ".pdf":
+            return _pdf_text(data)
+        if suffix in _OFFICE:
+            return _office_text(data)
+        if suffix in _TEXT or suffix == ".ifc":
+            return _plain(data.decode("utf-8", errors="replace"))
+        return _plain(data.decode("latin-1", errors="replace"))
+    except (zipfile.BadZipFile, zlib.error, ET.ParseError, UnicodeError, ValueError, OSError):
+        return ""
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"<[^>\n]+>", "\n", text)
+
+
+def _json_text(data: bytes) -> str:
+    raw = data.decode("utf-8", errors="replace")
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeError, ValueError):
+        return _plain(raw)
+    return _plain(raw) + "\n" + _json_fields(parsed)
+
+
+def _json_fields(value: object) -> str:
+    lines: list[str] = []
+    if isinstance(value, dict):
+        unit = value.get("unit")
+        if isinstance(unit, str):
+            lines.append(f"UNIT {unit}")
+        identity = value.get("sympy")
+        if isinstance(identity, str):
+            lines.append(f"SYMPY {identity}")
+        objective = value.get("objective")
+        if isinstance(objective, (int, float)) and not isinstance(objective, bool):
+            lines.append(f"OBJECTIVE {objective}")
+        for child in value.values():
+            lines.append(_json_fields(child))
+    elif isinstance(value, list):
+        for child in value:
+            lines.append(_json_fields(child))
+    elif isinstance(value, str):
+        lines.append(value)
+    return "\n".join(lines)
+
+
+def _pdf_text(data: bytes) -> str:
+    parts = [data.decode("latin-1", errors="replace")]
+    for match in _STREAM.finditer(data):
+        raw = match.group(1).rstrip(b"\r\n")
+        for wbits in (-zlib.MAX_WBITS, zlib.MAX_WBITS):
+            try:
+                parts.append(zlib.decompress(raw, wbits).decode("latin-1", errors="replace"))
+            except zlib.error:
+                continue
+            else:
+                break
+    return _plain("\n".join(parts))
+
+
+def _office_text(data: bytes) -> str:
+    with zipfile.ZipFile(BytesIO(data)) as zipped:
+        parts = [
+            zipped.read(name).decode("utf-8", errors="replace") for name in zipped.namelist() if name.endswith(".xml")
+        ]
+    return _plain("\n".join(parts))
 
 
 def _units_ok(text: str) -> bool:
@@ -174,7 +294,7 @@ def _sympy_line_ok(expr: str) -> bool:
         left = parse_expr(lhs, transformations=_TRANSFORMATIONS)
         right = parse_expr(rhs, transformations=_TRANSFORMATIONS)
         delta = sympy.simplify(left - right)
-    except (sympy.SympifyError, TypeError, ValueError, SyntaxError):
+    except (sympy.SympifyError, TypeError, ValueError, SyntaxError, TokenError, AttributeError):
         return False
     return delta == 0
 

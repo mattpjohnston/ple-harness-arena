@@ -13,7 +13,7 @@ from ple_arena.harnesses.ledger_adaptive.catalogue import (
     tool_json_size,
 )
 from ple_arena.harnesses.ledger_adaptive.drafts import discover_deliverables, draft_bytes, ensure_drafts
-from ple_arena.harnesses.ledger_adaptive.gate import file_ok, verify_deliverables
+from ple_arena.harnesses.ledger_adaptive.gate import deliverable_text, file_ok, verify_deliverables
 from ple_arena.harnesses.ledger_adaptive.policy import (
     HARD_TURN_CAP,
     CostRecord,
@@ -29,9 +29,11 @@ _SYSTEM = (
     "Write every deliverable the instruction names. "
     "Each finished package needs a line `UNIT <expression>` whose added terms share dimensions, "
     "and a line `SYMPY <lhs> == <rhs>` that is a symbolic identity. "
-    "Put `OBJECTIVE <number>` on its own line when the package is a new best. "
+    "Put `OBJECTIVE <number>` on its own line in the deliverable file. "
+    "The score is read from that file, so a line in the chat does not count. "
+    "A later package replaces the sealed one only when its own bytes score higher and the checks pass. "
     "Group shell and file work in the batch tool. "
-    "Tools you do not use drop out of later turns."
+    "Tools you leave unused for several turns drop out of the catalogue."
 )
 
 
@@ -63,7 +65,7 @@ class _Loop:
         tool_bytes = 0
         input_tokens = 0
         output_tokens = 0
-        previous: list[dict[str, Any]] = []
+        history: list[dict[str, Any]] = []
         reason = "hard_cap"
         blown: str | None = None
         while turns < HARD_TURN_CAP:
@@ -79,7 +81,10 @@ class _Loop:
             tool_bytes += tool_json_size(tools)
             card = _state_card(seal, gains, self.paths)
             try:
-                reply = await self.model.complete(_messages(self.task.instruction, card, previous), tools)
+                reply = await self.model.complete(
+                    _messages(self.task.instruction, card, _older_tools_short(history)),
+                    tools,
+                )
             except Exception as exc:
                 blown = type(exc).__name__
                 reason = "error"
@@ -87,11 +92,15 @@ class _Loop:
             await self.bridge.usage(reply.model, reply.input_tokens, reply.output_tokens, reply.cache_read_tokens)
             input_tokens += reply.input_tokens
             output_tokens += reply.output_tokens
-            previous = await run_tool_calls(reply, self.bridge, self.mcp, last_used, turns)
-            seal = await _settle(self.bridge, self.paths, seal, gains, reply.content)
+            history.extend(await run_tool_calls(reply, self.bridge, self.mcp, last_used, turns))
+            seal, failed = await _settle(self.bridge, self.paths, seal, gains)
             turns += 1
-        if seal is None:
-            await _restore_unparsed(self.bridge, self.paths)
+            if failed:
+                blown = "rollback failed"
+                reason = "rollback"
+                break
+        if seal is None and await _restore_unparsed(self.bridge, self.paths):
+            blown = blown or "rollback failed"
         cost = CostRecord(turns, tool_bytes, input_tokens, output_tokens)
         await self.bridge.log(json.dumps({"ledger_adaptive_cost": cost.as_dict()}, sort_keys=True))
         return _outcome(reason, seal, cost, blown)
@@ -102,34 +111,82 @@ async def _settle(
     paths: list[str],
     seal: Seal | None,
     gains: list[float],
-    content: str | None,
-) -> Seal | None:
-    current = {path: await bridge.read_file(path) or b"" for path in paths}
-    gate = verify_deliverables(current)
-    objective = parse_objective(content)
-    if gate.passed and objective is not None and (seal is None or objective > seal.objective):
+) -> tuple[Seal | None, bool]:
+    try:
+        current = {path: await bridge.read_file(path) or b"" for path in paths}
+        gate = verify_deliverables(current)
+        scored = parse_objective(deliverable_text(current))
+    except Exception:
+        if seal is None:
+            return None, False
+        gains.append(0.0)
+        return seal, not await _restore(bridge, seal)
+    objective = 0.0 if scored is None else scored
+    if gate.passed and (seal is None or objective > seal.objective):
         previous = 0.0 if seal is None else seal.objective
         gains.append(objective - previous)
-        return Seal(objective, {path: bytes(payload) for path, payload in current.items()})
-    if seal is not None:
-        gains.append(0.0)
-        for path, payload in seal.files.items():
-            await bridge.write_file(path, payload)
-    return seal
+        saved = {path: bytes(payload) for path, payload in current.items()}
+        return Seal(objective, saved), False
+    if seal is None:
+        return None, False
+    gains.append(0.0)
+    return seal, not await _restore(bridge, seal)
 
 
-async def _restore_unparsed(bridge: Bridge, paths: list[str]) -> None:
+async def _restore(bridge: Bridge, seal: Seal) -> bool:
+    ok = True
+    for path, payload in seal.files.items():
+        try:
+            wrote = await bridge.write_file(path, payload)
+        except Exception:
+            ok = False
+            continue
+        if not wrote:
+            ok = False
+    return ok
+
+
+async def _restore_unparsed(bridge: Bridge, paths: list[str]) -> bool:
+    failed = False
     for path in paths:
-        if not file_ok(path, await bridge.read_file(path)):
-            await bridge.write_file(path, draft_bytes(path))
+        try:
+            current = await bridge.read_file(path)
+        except Exception:
+            failed = True
+            continue
+        if file_ok(path, current):
+            continue
+        try:
+            wrote = await bridge.write_file(path, draft_bytes(path))
+        except Exception:
+            failed = True
+            continue
+        if not wrote:
+            failed = True
+    return failed
 
 
-def _messages(instruction: str, card: str, previous: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _messages(instruction: str, card: str, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         {"role": "system", "content": _SYSTEM},
         {"role": "user", "content": instruction[:4000] + "\n\n" + card},
-        *previous,
+        *history,
     ]
+
+
+def _older_tools_short(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    last = -1
+    for index, message in enumerate(history):
+        if message.get("role") == "assistant":
+            last = index
+    shown: list[dict[str, Any]] = []
+    for index, message in enumerate(history):
+        if message.get("role") == "tool" and index < last:
+            content = str(message.get("content", "")).split("\n", 1)[0][:160]
+            shown.append({**message, "content": content})
+        else:
+            shown.append(message)
+    return shown
 
 
 def _state_card(seal: Seal | None, gains: list[float], paths: list[str]) -> str:
