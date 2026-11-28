@@ -64,7 +64,7 @@ _KEYWORDS = {"True", "False", "None"}
 _MAGNITUDE_CAP = 10_000
 _GROWTH_CAP = 1_000
 _EVAL_BUDGET_S = 0.5
-# The cap below applies only to a direct literal argument. A call is not sized here.
+# Static pass reads a direct literal. _force reapplies the same caps to a computed magnitude.
 _GROWTH_NAMES = (
     "bell",
     "bernoulli",
@@ -465,6 +465,10 @@ def _timed(compute: Callable[[], Basic]) -> Basic:
         signal.signal(signal.SIGALRM, previous)
 
 
+class _OverCapError(Exception):
+    pass
+
+
 def _force(expr: Basic) -> Basic:
     if isinstance(expr, _FloorDiv):
         left, right = (_force(arg) for arg in expr.args)
@@ -474,7 +478,43 @@ def _force(expr: Basic) -> Basic:
     if not isinstance(expr, Expr) or not expr.args:
         return expr
     args = tuple(_force(arg) if isinstance(arg, Basic) else arg for arg in expr.args)
+    _refuse_computed(expr, args)
     return expr.func(*args)
+
+
+def _refuse_computed(expr: Expr, args: tuple[Basic, ...]) -> None:
+    if isinstance(expr, Pow) and len(args) == 2:
+        if _exponent_over(_held_magnitude(args[0]), _held_magnitude(args[1])):
+            raise _OverCapError
+        return
+    limit = _GROWTH.get(getattr(expr.func, "__name__", ""))
+    if limit is None:
+        return
+    for arg in args:
+        magnitude = _held_magnitude(arg)
+        if magnitude is not None and magnitude > limit:
+            raise _OverCapError
+
+
+def _exponent_over(base: float | None, exponent: float | None) -> bool:
+    if exponent is None or exponent <= _MAGNITUDE_CAP:
+        return False
+    return base is not None and base > 1
+
+
+def _held_magnitude(expr: Basic) -> float | None:
+    if not isinstance(expr, Expr) or expr.free_symbols:
+        return None
+    try:
+        number = expr if isinstance(expr, Number) else expr.evalf()
+        if not isinstance(number, Number):
+            return None
+        magnitude = abs(float(number))
+    except Exception:
+        return math.inf
+    if math.isnan(magnitude):
+        return None
+    return magnitude
 
 
 def _undefined(value: Expr) -> bool:
@@ -615,11 +655,7 @@ def _over_cap(expr: Expr) -> bool:
 
 
 def _power_too_big(power: Pow) -> bool:
-    exponent = _abs_number(power.exp)
-    if exponent is None or exponent <= _MAGNITUDE_CAP:
-        return False
-    base = _abs_number(power.base)
-    return base is not None and base > 1
+    return _exponent_over(_abs_number(power.base), _abs_number(power.exp))
 
 
 def _abs_number(expr: Basic) -> float | None:
