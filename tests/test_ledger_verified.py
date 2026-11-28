@@ -4,6 +4,8 @@ import asyncio
 import base64
 import io
 import json
+import threading
+import time
 import zipfile
 import zlib
 from collections.abc import Sequence
@@ -598,7 +600,7 @@ def test_input_prose_does_not_seal_a_placeholder(tmp_path: Path) -> None:
     assert "9.99" not in outcome.final_message
 
 
-def test_scientific_notation_power_and_open_symbols_pass(tmp_path: Path) -> None:
+def test_scientific_notation_and_small_powers_pass(tmp_path: Path) -> None:
     scientific, _bridge, model = _run(
         tmp_path, INSTRUCTION, [_reply(proof(equation="equation: 1e-3 - 0.001"), finish=True)]
     )
@@ -608,10 +610,6 @@ def test_scientific_notation_power_and_open_symbols_pass(tmp_path: Path) -> None
     power_dir.mkdir()
     power, _bridge, _model = _run(power_dir, INSTRUCTION, [_reply(proof(equation="equation: 2**3 - 8"), finish=True)])
     assert power.error is None
-    opened = tmp_path / "open"
-    opened.mkdir()
-    choice, _bridge, _model = _run(opened, INSTRUCTION, [_reply(proof(equation="equation: sigma*A - F"), finish=True)])
-    assert choice.error is None
 
 
 def test_deflated_office_and_pdf_text_are_read(tmp_path: Path) -> None:
@@ -703,3 +701,192 @@ def test_wheels_skip_symlinks_and_oversize_and_chunk_the_rest(tmp_path: Path) ->
     assert not (staged / "link.whl").exists()
     assert not (staged / "huge.whl").exists()
     assert (work / "out" / "design.md").read_text() == "objective: 0.40\n"
+
+
+@pytest.mark.parametrize("equation", ["todo", "x", "x - x", "F - m*a", "nan", "inf", "0*x", "1 - 2 + x"])
+def test_free_symbols_and_placeholders_do_not_satisfy_a_residual(tmp_path: Path, equation: str) -> None:
+    bad = _reply(proof(equation=f"equation: {equation}"), finish=True)
+    outcome, _bridge, model = _run(tmp_path, INSTRUCTION, [bad] * MODEL_TURN_CAP + [_spare()])
+    assert len(model.calls) == MODEL_TURN_CAP
+    assert outcome.error == "gate failed; refused done"
+    assert (
+        f"correction check=residual path={PATH} detail=equation residual failed: {equation}"
+        in model.calls[1][1]["content"]
+    )
+
+
+def test_huge_power_returns_a_correction_without_hanging(tmp_path: Path) -> None:
+    bad = _reply(proof(equation="equation: 9**9**9"), finish=True)
+    box: list[tuple[Outcome, LocalBridge, ScriptedModel]] = []
+
+    def work() -> None:
+        box.append(_run(tmp_path, INSTRUCTION, [bad] * MODEL_TURN_CAP + [_spare()]))
+
+    started = time.perf_counter()
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(2)
+    assert not thread.is_alive()
+    assert time.perf_counter() - started < 2
+    outcome, _bridge, model = box[0]
+    assert outcome.error == "gate failed; refused done"
+    assert "correction check=residual" in model.calls[1][1]["content"]
+    assert len(model.calls) == MODEL_TURN_CAP
+
+
+def test_an_input_path_cannot_spoof_or_roll_back_the_deliverable(tmp_path: Path) -> None:
+    instruction = (
+        "Read `/app/in/notes.md` then write `/app/out/design.md`.\n"
+        "unit: stress MPa\nresidual: required\ncode: phiMn 0 1\n"
+    )
+    note = ToolCall("n", "write_file", json.dumps({"path": "/app/in/notes.md", "content": "objective: 9.99\n"}))
+    replies = [
+        _reply(proof(objective="0.40"), finish=False, extra=(note,)),
+        _reply(proof(objective="0.70"), finish=True),
+        _spare(),
+    ]
+    outcome, bridge, model = _run(tmp_path, instruction, replies)
+    text = (tmp_path / "out" / "design.md").read_text()
+    logs = "\n".join(bridge.logs)
+    assert len(model.calls) == 2
+    assert outcome.error is None
+    assert "0.70" in text
+    assert "sealed objective=0.4" in logs
+    assert "checkpoint keep objective=0.7" in logs
+    assert "9.99" not in logs
+
+
+def test_a_binary_input_path_does_not_block_the_deliverable(tmp_path: Path) -> None:
+    instruction = "Read the scan at /app/in/scan.pdf and write the memo at /app/out/design.md.\n"
+    outcome, bridge, model = _run(tmp_path, instruction, [_reply("objective: 0.40\n", finish=True)])
+    assert len(model.calls) == 1
+    assert outcome.error is None
+    assert "sealed objective=0.4" in "\n".join(bridge.logs)
+    assert not (tmp_path / "in" / "scan.pdf").exists()
+
+
+def test_xml_tags_and_pdf_literals_are_part_of_the_check(tmp_path: Path) -> None:
+    hidden = "<w:t>equation: 1 - 2</w:t><w:t>objective: 0.40</w:t>"
+    docx = _binary_reply("/app/out/note.docx", base64.b64encode(_ooxml("docx", hidden)).decode("ascii"))
+    outcome, _bridge, model = _run(tmp_path, "deliverable: /app/out/note.docx\n", [docx] * MODEL_TURN_CAP + [_spare()])
+    assert outcome.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+
+    shown = tmp_path / "tj"
+    shown.mkdir()
+    pdf = _binary_reply("/app/out/n.pdf", base64.b64encode(_pdf_tj()).decode("ascii"))
+    tj, _bridge, tj_model = _run(shown, "deliverable: /app/out/n.pdf\n", [pdf] * MODEL_TURN_CAP + [_spare()])
+    assert tj.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in tj_model.calls[1][1]["content"]
+
+    indirect = tmp_path / "indirect"
+    indirect.mkdir()
+    nested = _binary_reply("/app/out/n.pdf", base64.b64encode(_pdf_indirect(b"objective: 0.40\n")).decode("ascii"))
+    sealed, bridge, calls = _run(indirect, "deliverable: /app/out/n.pdf\n", [nested, _spare()])
+    assert len(calls.calls) == 1
+    assert sealed.error is None
+    assert "sealed objective=0.4" in "\n".join(bridge.logs)
+
+
+def test_scientific_units_match_the_whole_token(tmp_path: Path) -> None:
+    good, _bridge, model = _run(tmp_path, INSTRUCTION, [_reply(proof(stress="stress=2.5e2 MPa"), finish=True)])
+    assert len(model.calls) == 1
+    assert good.error is None
+    other = tmp_path / "kn"
+    other.mkdir()
+    bad = _reply(proof(stress="stress=2.5e2 kN"), finish=True)
+    rejected, _bridge, calls = _run(other, INSTRUCTION, [bad] * MODEL_TURN_CAP + [_spare()])
+    assert rejected.error == "gate failed; refused done"
+    assert "stress declared kN, instruction requires MPa" in calls.calls[1][1]["content"]
+
+
+def test_exec_nul_and_surrogate_keep_the_cost_log(tmp_path: Path) -> None:
+    first = _reply(proof(objective="0.40"), finish=False)
+    for index, command in enumerate(("echo ok\x00", "echo \ud800")):
+        work = tmp_path / f"case-{index}"
+        work.mkdir()
+        second = ModelReply(
+            None,
+            (ToolCall("e", "exec", json.dumps({"command": command})), ToolCall("f", "finish", "{}")),
+            1,
+            1,
+            0,
+            "scripted",
+        )
+        outcome, bridge, model = _run(work, INSTRUCTION, [first, second, _spare()])
+        assert len(model.calls) == 2
+        assert outcome.error is None
+        assert any(line.startswith("cost ") for line in bridge.logs)
+        assert "objective: 0.40" in (work / "out" / "design.md").read_text()
+
+
+def test_a_raising_exec_on_a_sealed_run_still_logs_cost(tmp_path: Path) -> None:
+    class _Boom(LocalBridge):
+        async def exec(self, command: str, timeout_sec: int | None = None):
+            del command, timeout_sec
+            msg = "disk"
+            raise RuntimeError(msg)
+
+    task = TaskMessage(instruction=INSTRUCTION)
+    bridge = _Boom(tmp_path, task)
+    first = _reply(proof(objective="0.40"), finish=False)
+    second = ModelReply(
+        None,
+        (ToolCall("e", "exec", json.dumps({"command": "echo hi"})), ToolCall("f", "finish", "{}")),
+        1,
+        1,
+        0,
+        "scripted",
+    )
+    outcome = asyncio.run(HARNESS.run(task, bridge, ScriptedModel([first, second]), FakeClock()))
+    assert outcome.error is None
+    assert any(line.startswith("cost ") for line in bridge.logs)
+
+
+def test_a_wheel_destination_symlink_is_not_clobbered(tmp_path: Path) -> None:
+    secret = tmp_path / "secret.txt"
+    secret.write_bytes(b"keep-me")
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    (wheels / "proof.whl").write_bytes(b"NEW-WHEEL-BYTES")
+    work = tmp_path / "work"
+    link_dir = work / "tmp" / ".wheels"
+    link_dir.mkdir(parents=True)
+    (link_dir / "proof.whl").symlink_to(secret)
+    task = TaskMessage(instruction="deliverable: /app/out/design.md\n")
+    bridge = LocalBridge(work, task)
+    harness = LedgerVerifiedHarness(wheel_source=wheels)
+    outcome = asyncio.run(
+        harness.run(task, bridge, ScriptedModel([_reply("objective: 0.40\n", finish=True)]), FakeClock())
+    )
+    assert outcome.error is None
+    assert secret.read_bytes() == b"keep-me"
+    assert (link_dir / "proof.whl").is_symlink()
+
+
+def _pdf_tj() -> bytes:
+    stream = zlib.compress(b"(equation: 1 - 2) Tj\n(objective: 0.40) Tj\n")
+    raw = (
+        b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode /Length "
+        + str(len(stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + stream
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    if len(raw) < 64:
+        raw += b"%" + (b" " * (64 - len(raw)))
+    return raw
+
+
+def _pdf_indirect(payload: bytes) -> bytes:
+    stream = zlib.compress(payload)
+    body = (
+        b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode /Length 2 0 R >>\nstream\n"
+        + stream
+        + b"\nendstream\nendobj\n2 0 obj\n"
+        + str(len(stream)).encode("ascii")
+        + b"\nendobj\n%%EOF\n"
+    )
+    if len(body) < 64:
+        body += b" " * (64 - len(body))
+    return body

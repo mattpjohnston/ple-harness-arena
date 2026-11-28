@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import json
 import math
 import stat
@@ -111,19 +112,20 @@ class LedgerVerifiedHarness:
             self._wheel_source = wheel_source
 
     async def run(self, task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        ledger = _Ledger()
         try:
-            return await self._run(task, bridge, model, clock)
+            return await self._run(task, bridge, model, clock, ledger)
         except Exception as exc:
-            name = type(exc).__name__
-            return Outcome(final_message=f"harness error: {name}", error=f"harness error: {name}")
+            return await _aborted(bridge, ledger, exc)
 
-    async def _run(self, task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+    async def _run(
+        self, task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock, ledger: _Ledger
+    ) -> Outcome:
         obligations = parse_obligations(task.instruction, task.workdir)
         limit = task.limits.max_write_bytes
         staged = await _stage_wheels(bridge, self._wheel_source, limit)
         await _seed(bridge, obligations, limit)
         await bridge.log(_obligation_line(obligations))
-        ledger = _Ledger()
         if not staged:
             ledger.disk_error = _RESTORE_ERROR
         world = _World(task, bridge, model, clock, obligations, _deadline(task), limit)
@@ -225,13 +227,26 @@ def _mark_disk(ledger: _Ledger) -> None:
     ledger.stop = True
 
 
+async def _aborted(bridge: Bridge, ledger: _Ledger, exc: Exception) -> Outcome:
+    cost = _cost_line(
+        turns=ledger.turns,
+        passes=ledger.passes,
+        tool_bytes=ledger.tool_bytes,
+        input_tokens=ledger.input_tokens,
+        output_tokens=ledger.output_tokens,
+    )
+    with contextlib.suppress(Exception):
+        await bridge.log(cost)
+    name = type(exc).__name__
+    return Outcome(final_message=f"harness error: {name}\n{cost}", error=f"harness error: {name}")
+
+
 def _messages(instruction: str, sealed: Sealed | None, correction: str, attachment: str) -> list[dict[str, Any]]:
     status = "unsealed" if sealed is None else f"sealed objective={_show(sealed.objective)}"
     note = f"\n{correction}" if correction else ""
     system = (
         "Write every deliverable. A labeled quantity must use the same dimension as the instruction. "
-        "Put equation: <expr> on its own line. A numeric expr must evaluate to 0. "
-        "A free symbol is an open choice. "
+        "Put equation: <expr> on its own line. The expr must be numeric and evaluate to 0. "
         "Put a CSV header for each code column and keep every value inside the bounds. "
         "Put objective: <number> on its own line when you have a score. "
         "A draft is sealed only when every local check passes. "
@@ -332,6 +347,8 @@ def _wheel_bytes(wheel: Path) -> bytes | None:
 async def _stage_wheels(bridge: Bridge, source: Path, limit: int) -> bool:
     ok = True
     for path, data in _wheel_payloads(source):
+        if _dest_is_symlink(bridge, path):
+            continue
         if not await _put(bridge, path, data, limit=limit):
             ok = False
     return ok
@@ -363,7 +380,7 @@ def _placeholder(path: str) -> bytes:
 
 
 async def _put(bridge: Bridge, path: str, content: bytes, *, limit: int) -> bool:
-    if "\x00" in path:
+    if "\x00" in path or _dest_is_symlink(bridge, path):
         return False
     try:
         current = await bridge.read_file(path)
@@ -421,13 +438,62 @@ async def _apply(world: _World, calls: tuple[ToolCall, ...]) -> tuple[str, bool]
             await _write(world, args)
         elif call.name == "exec":
             command = args.get("command")
-            if isinstance(command, str) and command.strip():
-                result = await world.bridge.exec(command)
-                chunks.append(f"exec_exit={result.exit_code}\n{result.output}")
+            if isinstance(command, str):
+                await _exec(world, command, chunks)
         elif call.name == "finish":
             finished = True
     blob = "\n".join(chunks).encode("utf-8")[:_FORWARDED_TOOL_RESULT_BYTES].decode("utf-8", errors="ignore")
     return blob, finished
+
+
+async def _exec(world: _World, command: str, chunks: list[str]) -> None:
+    safe = _safe_command(command)
+    if safe is None:
+        chunks.append("exec_rejected")
+        return
+    try:
+        result = await world.bridge.exec(safe)
+    except _WRITE_ERRORS:
+        chunks.append("exec_rejected")
+        return
+    chunks.append(f"exec_exit={result.exit_code}\n{result.output}")
+
+
+def _safe_command(command: str) -> str | None:
+    if "\x00" in command or not command.strip():
+        return None
+    try:
+        command.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return command
+
+
+def _dest_is_symlink(bridge: Bridge, path: str) -> bool:
+    leaf = _scratch_leaf(bridge, path)
+    if leaf is None:
+        return False
+    try:
+        return leaf.is_symlink()
+    except OSError:
+        return False
+
+
+def _scratch_leaf(bridge: Bridge, path: str) -> Path | None:
+    workdir = getattr(bridge, "workdir", None)
+    task = getattr(bridge, "task", None)
+    if not isinstance(workdir, Path) or task is None:
+        return None
+    root = str(task.workdir).rstrip("/") or "/"
+    raw = path.replace("\\", "/")
+    if raw == root or raw.startswith(f"{root}/"):
+        relative = raw[len(root) :].lstrip("/")
+    elif raw.startswith("/"):
+        relative = raw.lstrip("/")
+    else:
+        relative = raw
+    parts = [part for part in relative.split("/") if part not in ("", ".")]
+    return workdir.joinpath(*parts)
 
 
 async def _write(world: _World, args: dict[str, Any]) -> None:

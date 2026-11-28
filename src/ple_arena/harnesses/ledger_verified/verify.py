@@ -6,6 +6,7 @@ import io
 import json
 import math
 import re
+import threading
 import zipfile
 import zlib
 from collections.abc import Mapping
@@ -21,7 +22,7 @@ _TOL = 1e-6
 _MAX_EQUATION = 200
 _PDF_MIN = 64
 _IFC_MIN = 64
-_NUMBER = r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)"
+_NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 _BOUND = r"[+-]?(?:nan|inf|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 _UNIT_TOKEN = r"[A-Za-z][A-Za-z0-9]*"
@@ -29,6 +30,11 @@ _EXPR_CHARS = re.compile(r"^[0-9A-Za-z_+\-*/().,\s^]+$")
 _DELIVERABLE = re.compile(r"(?m)^deliverable:\s*(\S+)\s*$")
 _TICK_PATH = re.compile(r"`(/[^`\s]+)`")
 _PROSE_PATH = re.compile(r"(/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+\.(?:md|txt|pdf|xlsx|docx|pptx|ifc|json|csv))\b")
+_INPUT_DIR = re.compile(r"/(?:in|input|inputs|data)(?:/|$)")
+_INPUT_CUE = re.compile(r"(?i)\b(?:read|input|source|given|attached|provided|consult)\b")
+_OUTPUT_CUE = re.compile(r"(?i)\b(?:write|deliver|save|produce|output|create)\b")
+_MAX_POW = 12
+_EVAL_SEC = 1.0
 _UNIT = re.compile(rf"(?m)^unit:\s*({_NAME})\s+({_UNIT_TOKEN})\s*$")
 _RESIDUAL = re.compile(r"(?m)^residual:\s*required\s*$")
 _CODE = re.compile(rf"(?m)^code:\s*({_NAME})\s+({_BOUND})\s+({_BOUND})\s*$", re.IGNORECASE)
@@ -126,11 +132,10 @@ def parse_obligations(instruction: str, workdir: str) -> Obligations:
         _add_path(paths, raw, workdir)
     if not paths:
         for raw in _TICK_PATH.findall(instruction):
-            if Path(raw).suffix:
-                _add_path(paths, raw, workdir)
+            _add_loose_path(paths, instruction, raw, workdir)
     if not paths:
         for raw in _PROSE_PATH.findall(instruction):
-            _add_path(paths, raw, workdir)
+            _add_loose_path(paths, instruction, raw, workdir)
     if not paths:
         fallback = _resolve("out/draft.md", workdir)
         paths.append(fallback or f"{workdir.rstrip('/')}/out/draft.md")
@@ -224,13 +229,43 @@ def deliverable_text(path: str, data: bytes) -> str:
         members = _zip_members(data)
         if members is None:
             return ""
-        return "\n".join(item.decode("utf-8", errors="replace") for item in members.values())
-    if suffix == ".pdf":
-        return _pdf_text(data)
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        return data.decode("latin-1", errors="replace")
+        raw = "\n".join(item.decode("utf-8", errors="replace") for item in members.values())
+    elif suffix == ".pdf":
+        raw = _pdf_text(data)
+    else:
+        try:
+            raw = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raw = data.decode("latin-1", errors="replace")
+    return _visible_text(raw)
+
+
+def _add_loose_path(paths: list[str], instruction: str, raw: str, workdir: str) -> None:
+    if not Path(raw).suffix or _input_path(instruction, raw):
+        return
+    _add_path(paths, raw, workdir)
+
+
+def _input_path(instruction: str, raw: str) -> bool:
+    if _INPUT_DIR.search(raw.replace("\\", "/")):
+        return True
+    index = instruction.find(raw)
+    if index < 0:
+        return False
+    window = instruction[max(0, index - 60) : index]
+    return _INPUT_CUE.search(window) is not None and _OUTPUT_CUE.search(window) is None
+
+
+def _visible_text(text: str) -> str:
+    plain = re.sub(r"<[^>]*>", "\n", text)
+    literals = [_pdf_literal(match.group(1)) for match in re.finditer(r"\(((?:\\.|[^\\)])*)\)\s*Tj", text)]
+    if not literals:
+        return plain
+    return plain + "\n" + "\n".join(literals)
+
+
+def _pdf_literal(raw: str) -> str:
+    return raw.replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\")
 
 
 def _unit_failures(texts: list[tuple[str, str]], need: UnitNeed, fallback: str) -> tuple[Failure, ...]:
@@ -271,21 +306,38 @@ def _residual_failures(texts: list[tuple[str, str]], required: bool, fallback: s
 
 def _residual_problem(expr: str) -> str | None:
     found = _read_expr(expr)
-    if found is None:
+    if found is None or found.names or not found.pow_ok:
         return f"equation residual failed: {expr}"
-    if found.names:
-        return None
     if found.operators == 0 or not any(abs(item) > _TOL for item in found.numbers):
         bare = found.operators == 0 and found.numbers and abs(found.numbers[0]) > _TOL
         if not bare:
             return f"equation residual is vacuous: {expr}"
-    try:
-        value = complex(N(sympify(expr)))
-    except (SympifyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
+    value = _eval_residual(expr)
+    if value is None:
         return f"equation residual failed: {expr}"
     if math.isfinite(value.real) and math.isfinite(value.imag) and abs(value.real) <= _TOL and abs(value.imag) <= _TOL:
         return None
     return f"equation residual failed: {expr}"
+
+
+def _eval_residual(expr: str) -> complex | None:
+    box: list[object] = []
+
+    def work() -> None:
+        try:
+            box.append(complex(N(sympify(expr))))
+        except (SympifyError, TypeError, ValueError, OverflowError, ZeroDivisionError) as exc:
+            box.append(exc)
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(_EVAL_SEC)
+    if thread.is_alive() or not box or isinstance(box[0], Exception):
+        return None
+    value = box[0]
+    if isinstance(value, complex):
+        return value
+    return None
 
 
 @dataclass
@@ -293,6 +345,7 @@ class _Expr:
     names: list[str]
     numbers: list[float]
     operators: int
+    pow_ok: bool = True
 
 
 def _read_expr(expr: str) -> _Expr | None:
@@ -318,9 +371,19 @@ def _walk(node: ast.AST, found: _Expr) -> bool:
     if isinstance(node, ast.UnaryOp):
         return isinstance(node.op, ast.UAdd | ast.USub) and _walk(node.operand, found)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add | ast.Sub | ast.Mult | ast.Div | ast.Pow):
+        if isinstance(node.op, ast.Pow) and not _small_exponent(node.right):
+            found.pow_ok = False
         found.operators += 1
         return _walk(node.left, found) and _walk(node.right, found)
     return False
+
+
+def _small_exponent(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Constant) or isinstance(node.value, bool):
+        return False
+    if not isinstance(node.value, int | float) or not math.isfinite(float(node.value)):
+        return False
+    return abs(float(node.value)) <= _MAX_POW
 
 
 def _take_number(node: ast.Constant, found: _Expr) -> bool:
@@ -499,9 +562,9 @@ def _pdf_text(data: bytes) -> str:
         if b"FlateDecode" not in prior:
             continue
         start = match.end()
-        length = re.search(rb"/Length\s+(\d+)", prior)
+        length = _stream_length(data, prior)
         if length is not None:
-            blob = data[start : start + int(length.group(1))]
+            blob = data[start : start + length]
         else:
             end = data.find(b"endstream", start)
             if end < 0:
@@ -512,6 +575,23 @@ def _pdf_text(data: bytes) -> str:
         except zlib.error:
             continue
     return "\n".join(pieces)
+
+
+def _stream_length(data: bytes, prior: bytes) -> int | None:
+    indirect = re.search(rb"/Length\s+(\d+)\s+(\d+)\s+R\b", prior)
+    if indirect is not None:
+        return _pdf_int_object(data, int(indirect.group(1)), int(indirect.group(2)))
+    direct = re.search(rb"/Length\s+(\d+)\b", prior)
+    if direct is None:
+        return None
+    return int(direct.group(1))
+
+
+def _pdf_int_object(data: bytes, number: int, generation: int) -> int | None:
+    match = re.search(rb"%d %d obj\s+(\d+)" % (number, generation), data)
+    if match is None:
+        return None
+    return int(match.group(1))
 
 
 def _csv(path: str, data: bytes) -> Failure | None:
