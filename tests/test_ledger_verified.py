@@ -2469,15 +2469,6 @@ def test_a_slide_master_static_equation_is_checked(tmp_path: Path) -> None:
     refused, _bridge, model = _run(work, _gate(path), [_blob_reply(path, layout_bad)] * MODEL_TURN_CAP + [_spare()])
     assert refused.error == "gate failed; refused done"
     assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
-    work = tmp_path / "placeholder"
-    work.mkdir()
-    with zipfile.ZipFile(io.BytesIO(deck)) as package:
-        layout_xml = package.read(layout).decode()
-    assert "\u2039#\u203a" in layout_xml
-    shown = _zip_add(deck, layout, layout_xml.replace("\u2039#\u203a", "equation: 1 - 2", 1).encode())
-    refused, _bridge, model = _run(work, _gate(path), [_blob_reply(path, shown)] * MODEL_TURN_CAP + [_spare()])
-    assert refused.error == "gate failed; refused done"
-    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
 
 
 def test_a_notes_slide_equation_is_checked(tmp_path: Path) -> None:
@@ -2509,6 +2500,190 @@ def test_a_notes_slide_equation_is_checked(tmp_path: Path) -> None:
     sealed, _bridge, model = _run(work, _gate(path), [_blob_reply(path, good), _spare()])
     assert len(model.calls) == 1
     assert sealed.error is None
+
+
+def _linked_chart_title(blob: bytes, formula: str, cache: str) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        xml = package.read("xl/charts/chart1.xml").decode()
+    start = xml.find("<title>")
+    end = xml.find("</title>") + len("</title>")
+    assert start >= 0
+    linked = (
+        "<title><tx><strRef><f>"
+        + formula
+        + '</f><strCache><ptCount val="1"/><pt idx="0"><v>'
+        + cache
+        + "</v></pt></strCache></strRef></tx></title>"
+    )
+    return _zip_add(blob, "xl/charts/chart1.xml", (xml[:start] + linked + xml[end:]).encode())
+
+
+def _title_slide() -> bytes:
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[0])
+    slide.shapes.title.text = "equation: 100/400 - 1/4"
+    frame = slide.shapes.add_textbox(Inches(0.5), Inches(3), Inches(8), Inches(1.2)).text_frame
+    frame.text = "stress=250 MPa"
+    frame.add_paragraph().text = "objective: 0.40"
+    buf = io.BytesIO()
+    deck.save(buf)
+    return buf.getvalue()
+
+
+def _layout_of(blob: bytes, slide: str = "ppt/slides/slide1.xml") -> str:
+    rels_name = slide.replace("ppt/slides/", "ppt/slides/_rels/") + ".rels"
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        rels = package.read(rels_name).decode()
+    target = rels.split('Target="', 1)[1].split('"', 1)[0]
+    return "ppt/" + target.removeprefix("../")
+
+
+def _retarget_title(blob: bytes, *, layout_type: str, slide_type: str, slide_idx: str | None) -> bytes:
+    layout = _layout_of(blob)
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        layout_xml = package.read(layout).decode()
+        slide_xml = package.read("ppt/slides/slide1.xml").decode()
+    layout_xml = layout_xml.replace('type="ctrTitle"', f'type="{layout_type}"', 1)
+    layout_xml = layout_xml.replace("Click to edit Master title style", "equation: 1 - 2", 1)
+    slide_ph = f'type="{slide_type}"'
+    if slide_idx is not None:
+        slide_ph += f' idx="{slide_idx}"'
+    slide_xml = slide_xml.replace('type="ctrTitle"', slide_ph, 1)
+    updated = _zip_add(blob, layout, layout_xml.encode())
+    return _zip_add(updated, "ppt/slides/slide1.xml", slide_xml.encode())
+
+
+def _set_hf(blob: bytes, **flags: str) -> bytes:
+    attrs = " ".join(f'{name}="{value}"' for name, value in flags.items())
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        slide = package.read("ppt/slides/slide1.xml").decode()
+    element = f"<p:hf {attrs}/>"
+    if "<p:hf" in slide:
+        start = slide.find("<p:hf")
+        end = slide.find("/>", start) + 2
+        slide = slide[:start] + element + slide[end:]
+    else:
+        slide = slide.replace("</p:sld>", element + "</p:sld>", 1)
+    return _zip_add(blob, "ppt/slides/slide1.xml", slide.encode())
+
+
+def _plant_layout_text(blob: bytes, old: str, new: str) -> bytes:
+    layout = _layout_of(blob)
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        xml = package.read(layout).decode()
+    assert old in xml
+    return _zip_add(blob, layout, xml.replace(old, new, 1).encode())
+
+
+def _chartsheet(lines: tuple[str, ...], title: str) -> bytes:
+    book = Workbook()
+    sheet = book.active
+    assert sheet is not None
+    for index, line in enumerate(lines, start=1):
+        sheet.cell(index, 1, line)
+    sheet["B1"] = 1
+    chart_sheet = book.create_chartsheet()
+    chart = BarChart()
+    chart.title = title
+    chart.add_data(Reference(sheet, min_col=2, min_row=1, max_row=1))
+    chart_sheet.add_chart(chart)
+    buf = io.BytesIO()
+    book.save(buf)
+    return buf.getvalue()
+
+
+def test_a_linked_chart_title_uses_the_cache(tmp_path: Path) -> None:
+    path = "/app/out/n.xlsx"
+    body = _titled_chart("stress=250 MPa", "equation: 100/400 - 1/4", "objective: 0.40", title="Sales")
+    linked = _linked_chart_title(body, "equation: 1 - 2", "Sales")
+    sealed, _bridge, model = _run(tmp_path, _gate(path), [_blob_reply(path, linked), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    work = tmp_path / "cache"
+    work.mkdir()
+    cached = _linked_chart_title(body, "Sheet1!A1", "equation: 1 - 2")
+    refused, _bridge, model = _run(work, _gate(path), [_blob_reply(path, cached)] * MODEL_TURN_CAP + [_spare()])
+    assert refused.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+    assert "Sheet1!A1" not in model.calls[1][1]["content"]
+
+
+def test_an_overridden_title_placeholder_is_suppressed(tmp_path: Path) -> None:
+    path = "/app/out/n.pptx"
+    alias = _retarget_title(_title_slide(), layout_type="title", slide_type="ctrTitle", slide_idx=None)
+    sealed, _bridge, model = _run(tmp_path, _gate(path), [_blob_reply(path, alias), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    work = tmp_path / "idx"
+    work.mkdir()
+    indexed = _retarget_title(_title_slide(), layout_type="title", slide_type="title", slide_idx="0")
+    sealed, _bridge, model = _run(work, _gate(path), [_blob_reply(path, indexed), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+
+
+def test_header_footer_flags_hide_layout_placeholders(tmp_path: Path) -> None:
+    path = "/app/out/n.pptx"
+    deck = _pptx_paragraphs("equation: 100/400 - 1/4")
+    dated = _plant_layout_text(deck, "1/27/13", "equation: 1 - 2")
+    off = _set_hf(dated, sldNum="0", hdr="0", ftr="0", dt="0")
+    sealed, _bridge, model = _run(tmp_path, _gate(path), [_blob_reply(path, off), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    work = tmp_path / "date-on"
+    work.mkdir()
+    on = _set_hf(dated, sldNum="0", hdr="0", ftr="0", dt="1")
+    refused, _bridge, model = _run(work, _gate(path), [_blob_reply(path, on)] * MODEL_TURN_CAP + [_spare()])
+    assert refused.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+    numbered = _plant_layout_text(deck, "\u2039#\u203a", "equation: 1 - 2")
+    work = tmp_path / "number-off"
+    work.mkdir()
+    hidden = _set_hf(numbered, sldNum="0", hdr="0", ftr="0", dt="0")
+    sealed, _bridge, model = _run(work, _gate(path), [_blob_reply(path, hidden), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    work = tmp_path / "number-on"
+    work.mkdir()
+    shown = _set_hf(numbered, sldNum="1", hdr="0", ftr="0", dt="0")
+    refused, _bridge, model = _run(work, _gate(path), [_blob_reply(path, shown)] * MODEL_TURN_CAP + [_spare()])
+    assert refused.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+    footer = _plant_layout_text(
+        deck,
+        '<p:ph type="ftr" sz="quarter" idx="11"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p>',
+        '<p:ph type="ftr" sz="quarter" idx="11"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody>'
+        "<a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>equation: 1 - 2</a:t></a:r>",
+    )
+    work = tmp_path / "footer-off"
+    work.mkdir()
+    quiet = _set_hf(footer, sldNum="0", hdr="0", ftr="0", dt="0")
+    sealed, _bridge, model = _run(work, _gate(path), [_blob_reply(path, quiet), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    work = tmp_path / "footer-on"
+    work.mkdir()
+    loud = _set_hf(footer, sldNum="0", hdr="0", ftr="1", dt="0")
+    refused, _bridge, model = _run(work, _gate(path), [_blob_reply(path, loud)] * MODEL_TURN_CAP + [_spare()])
+    assert refused.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+
+
+def test_a_chartsheet_title_is_scored(tmp_path: Path) -> None:
+    path = "/app/out/n.xlsx"
+    only = _chartsheet(("stress=250 MPa", "objective: 0.40"), "equation: 100/400 - 1/4")
+    sealed, _bridge, model = _run(tmp_path, _gate(path), [_blob_reply(path, only), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    work = tmp_path / "bad"
+    work.mkdir()
+    bad = _chartsheet(
+        ("stress=250 MPa", "equation: 100/400 - 1/4", "objective: 0.40"),
+        "equation: 1 - 2",
+    )
+    refused, _bridge, model = _run(work, _gate(path), [_blob_reply(path, bad)] * MODEL_TURN_CAP + [_spare()])
+    assert refused.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
 
 
 def test_a_quoted_newline_keeps_the_code_value(tmp_path: Path) -> None:
