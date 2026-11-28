@@ -196,7 +196,7 @@ def test_scientific_notation_is_checked_and_bad_syntax_does_not_crash() -> None:
         parse_ledger("sigma = (1+.\n", Limits()),
         "sigma = (1+.\n",
     )
-    assert any(item.name == "sympy" and item.passed for item in broken.verdicts)
+    assert any(item.name == "sympy" and not item.passed and item.detail == "malformed" for item in broken.verdicts)
 
 
 def test_flate_pdf_text_is_visible_to_the_gates(tmp_path: Path) -> None:
@@ -473,6 +473,47 @@ def test_parenthesised_equations_keep_the_whole_right_hand_side() -> None:
             bad,
         )
         assert any(item.name == "sympy" and not item.passed and item.detail == "malformed" for item in report.verdicts)
+
+
+def test_power_implicit_product_and_broken_parens(tmp_path: Path) -> None:
+    assert MAX_TURNS == 32
+    _assert_sympy("x = 2^3\n", "x = 8\n", passed=True)
+    _assert_sympy("x = 2^3\n", "x = 2\n", passed=False)
+    _assert_sympy("I = 1/12 * 2 * 3^3\n", "I = 4.5\n", passed=True)
+    _assert_sympy("I = 1/12 * 2 * 3^3\n", "I = 0.5\n", passed=False)
+    _assert_sympy("x = 10(2+3)\n", "x = 50\n", passed=True)
+    _assert_sympy("x = (2+3)(4+5)\n", "x = 45\n", passed=True)
+    for bad in ("c = (0.5 *.)\n", "v = (1.2.3)\n", "x = ()\n", "x = (2+3\n", "x = 2*\n"):
+        _assert_sympy(bad, "x = 1\n", passed=False, detail="malformed")
+    task = task_for("x = (2+3\nWrite /app/report.pdf.")
+    bridge = LocalBridge(tmp_path, task)
+    reply = ModelReply(None, (write_call("/app/report.pdf", pdf_bytes("x = 5\n").decode("ascii")), finish_call()))
+    outcome = asyncio.run(HARNESS.run(task, bridge, scripted(reply), FakeClock()))
+    assert outcome.error is not None
+
+
+def test_boolean_rhs_is_refused_without_crashing(tmp_path: Path) -> None:
+    for word in ("True", "False", "None"):
+        _assert_sympy(f"Ensure valid = {word}. Write /app/report.pdf.\n", "ok\n", passed=False, detail="malformed")
+    _assert_sympy("sigma = 1000/2.\n", "sigma = 500\n", passed=True)
+    task = task_for("Ensure valid = True. Write /app/report.pdf.")
+    bridge = LocalBridge(tmp_path, task)
+    reply = ModelReply(None, (write_call("/app/report.pdf", pdf_bytes("ok\n").decode("ascii")), finish_call()))
+    outcome = asyncio.run(HARNESS.run(task, bridge, scripted(reply), FakeClock()))
+    assert outcome.error is not None
+
+
+def _assert_sympy(instruction: str, body: str, *, passed: bool, detail: str | None = None) -> None:
+    report = evaluate(
+        {"/app/report.pdf": pdf_bytes(body)},
+        ("/app/report.pdf",),
+        parse_ledger(instruction, Limits()),
+        instruction,
+    )
+    match = next(item for item in report.verdicts if item.name == "sympy")
+    assert match.passed is passed
+    if detail is not None:
+        assert match.detail == detail
 
 
 def test_zero_divisor_is_only_a_divisor_that_is_zero() -> None:

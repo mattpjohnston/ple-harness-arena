@@ -10,7 +10,7 @@ import zlib
 from dataclasses import dataclass
 from tokenize import TokenError
 
-from sympy import Symbol
+from sympy import Expr, Symbol
 from sympy.parsing.sympy_parser import parse_expr
 
 from ple_arena.harnesses.constraint_ledger.ledger import Ledger
@@ -308,102 +308,184 @@ def _solve(parts: list[tuple[str, str]]) -> tuple[tuple[tuple[str, float], ...],
 
 
 def _classify(rhs: str, known: dict[str, float]) -> tuple[str, float | None]:
+    value = _parsed_expr(rhs, known)
+    if isinstance(value, str):
+        return value, None
+    if value.free_symbols:
+        return "symbol", None
+    if value.is_finite is not True:
+        return "residual", None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "malformed", None
+    return "value", number
+
+
+def _parsed_expr(rhs: str, known: dict[str, float]) -> Expr | str:
     local: dict[str, Symbol | float] = {}
     for name in set(_IDENT.findall(rhs)):
         local[name] = known[name] if name in known else Symbol(name)
     try:
         value = parse_expr(rhs, local_dict=local)
     except ZeroDivisionError:
-        return "residual", None
+        return "residual"
     except (TokenError, SyntaxError, TypeError, ValueError):
-        return "malformed", None
-    if value.free_symbols:
-        return "symbol", None
-    if value.is_finite is not True:
-        return "residual", None
-    try:
-        return "value", float(value)
-    except (TypeError, ValueError):
-        return "malformed", None
+        return "malformed"
+    if not isinstance(value, Expr):
+        return "malformed"
+    return value
 
 
 def _read_rhs(text: str, start: int) -> tuple[str | None, str | None]:
-    index = start
-    expect_atom = True
-    depth = 0
-    last = start
-    while index < len(text):
-        index = _gap(text, index)
-        if index >= len(text) or text[index] in ",;\n":
-            break
-        status, index, expect_atom, depth = _rhs_step(text, index, expect_atom, depth)
-        if status == "bad":
-            if depth == 0 and last != start:
-                return None, "malformed"
+    return _Rhs(text, start).read()
+
+
+class _Rhs:
+    def __init__(self, text: str, start: int) -> None:
+        self.text = text
+        self.n = len(text)
+        self.i = start
+
+    def read(self) -> tuple[str | None, str | None]:
+        if self._boundary(self._peek()):
             return None, None
-        if status == "stop":
-            break
-        last = index
-    if depth != 0:
-        return None, None
-    if expect_atom:
-        if last != start:
+        node = self._expr()
+        if node is None or not self._tail_ok():
             return None, "malformed"
-        return None, None
-    rhs = text[start:last].strip()
-    return (rhs or None), None
+        return node, None
 
+    def _expr(self) -> str | None:
+        left = self._term()
+        if left is None:
+            return None
+        while True:
+            index = self._peek()
+            if index >= self.n or self.text[index] not in "+-":
+                return left
+            op = self.text[index]
+            self.i = index + 1
+            right = self._term()
+            if right is None:
+                return None
+            left = f"({left}{op}{right})"
 
-def _rhs_step(text: str, index: int, expect_atom: bool, depth: int) -> tuple[str, int, bool, int]:
-    char = text[index]
-    if char == "." and not expect_atom:
-        nxt = text[index + 1] if index + 1 < len(text) else ""
-        status = "bad" if nxt.isdigit() else "stop"
-        return status, index, expect_atom, depth
-    if char in "()":
-        return _paren(char, index, expect_atom, depth)
-    if not expect_atom:
-        oplen = _oplen(text, index)
-        if oplen:
-            return "ok", index + oplen, True, depth
-        return "stop", index, expect_atom, depth
-    return _atom(text, index, depth)
+    def _term(self) -> str | None:
+        left = self._power()
+        if left is None:
+            return None
+        while True:
+            op = self._mul()
+            if op is None:
+                if not self._juxtaposed():
+                    return left
+                right = self._power()
+                if right is None:
+                    return None
+                left = f"({left}*{right})"
+                continue
+            right = self._power()
+            if right is None:
+                return None
+            left = f"({left}{op}{right})"
 
+    def _power(self) -> str | None:
+        base = self._unary()
+        if base is None:
+            return None
+        index = self._peek()
+        if index < self.n and self.text[index] == "^":
+            self.i = index + 1
+            exp = self._power()
+            if exp is None:
+                return None
+            return f"({base}**{exp})"
+        if self.text.startswith("**", index):
+            self.i = index + 2
+            exp = self._power()
+            if exp is None:
+                return None
+            return f"({base}**{exp})"
+        return base
 
-def _paren(char: str, index: int, expect_atom: bool, depth: int) -> tuple[str, int, bool, int]:
-    if char == ")":
-        if expect_atom:
-            return "bad", index, expect_atom, depth
-        if depth == 0:
-            return "stop", index, expect_atom, depth
-        return "ok", index + 1, False, depth - 1
-    if expect_atom:
-        return "ok", index + 1, True, depth + 1
-    return "stop", index, expect_atom, depth
+    def _unary(self) -> str | None:
+        index = self._peek()
+        if index < self.n and self.text[index] in "+-":
+            op = self.text[index]
+            self.i = index + 1
+            inner = self._unary()
+            if inner is None:
+                return None
+            return f"({op}{inner})"
+        return self._primary()
 
+    def _primary(self) -> str | None:
+        self.i = self._peek()
+        if self.i >= self.n or self.text[self.i] in ",;\n":
+            return None
+        if self.text[self.i] == "(":
+            return self._group()
+        number = _NUM_TOKEN.match(self.text, self.i)
+        if number:
+            self.i = number.end()
+            return number.group(0)
+        ident = _IDENT.match(self.text, self.i)
+        if ident:
+            self.i = ident.end()
+            return ident.group(0)
+        return None
 
-def _atom(text: str, index: int, depth: int) -> tuple[str, int, bool, int]:
-    number = _NUM_TOKEN.match(text, index)
-    if number:
-        return "ok", number.end(), False, depth
-    ident = _IDENT.match(text, index)
-    if ident:
-        return "ok", ident.end(), False, depth
-    return "bad", index, True, depth
+    def _group(self) -> str | None:
+        self.i += 1
+        if self._at(")"):
+            return None
+        inner = self._expr()
+        if inner is None or not self._at(")"):
+            return None
+        self.i += 1
+        return f"({inner})"
 
+    def _at(self, char: str) -> bool:
+        index = self._peek()
+        if index >= self.n or self.text[index] != char:
+            return False
+        self.i = index
+        return True
 
-def _oplen(text: str, index: int) -> int:
-    if text.startswith(("//", "**"), index):
-        return 2
-    if text[index] in "+-*/%":
-        return 1
-    return 0
+    def _mul(self) -> str | None:
+        index = self._peek()
+        if self.text.startswith("//", index):
+            self.i = index + 2
+            return "//"
+        if self.text.startswith("**", index) or index >= self.n or self.text[index] not in "*/%":
+            return None
+        self.i = index + 1
+        return self.text[index]
 
+    def _juxtaposed(self) -> bool:
+        index = self._peek()
+        return index < self.n and self.text[index] == "("
 
-def _gap(text: str, index: int) -> int:
-    while index < len(text) and text[index] in " \t":
-        index += 1
-    return index
+    def _tail_ok(self) -> bool:
+        start = self.i
+        index = self._peek()
+        if self._boundary(index):
+            return True
+        return index > start and (self.text[index].isalpha() or self.text[index] == "_")
+
+    def _boundary(self, index: int) -> bool:
+        if index >= self.n or self.text[index] in ",;\n":
+            return True
+        if self.text[index] != ".":
+            return False
+        nxt = self.text[index + 1] if index + 1 < self.n else ""
+        return not nxt.isdigit()
+
+    def _peek(self) -> int:
+        index = self.i
+        while index < self.n and self.text[index] in " \t":
+            index += 1
+        return index
 
 
 def _tolerance(ledger: Ledger) -> float:
