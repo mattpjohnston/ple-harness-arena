@@ -470,30 +470,63 @@ def _safe_command(command: str) -> str | None:
 
 
 def _dest_is_symlink(bridge: Bridge, path: str) -> bool:
-    leaf = _scratch_leaf(bridge, path)
-    if leaf is None:
+    mapped = _mapped_dest(bridge, path)
+    if mapped is None:
         return False
+    leaf, root = mapped
+    return _chain_redirects(leaf, root)
+
+
+def _bridge_root(bridge: Bridge) -> Path | None:
+    for name in ("workdir", "root", "scratch", "directory"):
+        value = getattr(bridge, name, None)
+        if isinstance(value, Path):
+            return value
     try:
-        return leaf.is_symlink()
-    except OSError:
-        return False
-
-
-def _scratch_leaf(bridge: Bridge, path: str) -> Path | None:
-    workdir = getattr(bridge, "workdir", None)
-    task = getattr(bridge, "task", None)
-    if not isinstance(workdir, Path) or task is None:
+        values = vars(bridge).values()
+    except TypeError:
         return None
-    root = str(task.workdir).rstrip("/") or "/"
+    for value in values:
+        if isinstance(value, Path):
+            return value
+    return None
+
+
+def _mapped_dest(bridge: Bridge, path: str) -> tuple[Path, Path] | None:
+    root = _bridge_root(bridge)
+    task = getattr(bridge, "task", None)
+    if root is None or task is None:
+        return None
+    logical = str(getattr(task, "workdir", "/app") or "/app").rstrip("/") or "/"
     raw = path.replace("\\", "/")
-    if raw == root or raw.startswith(f"{root}/"):
-        relative = raw[len(root) :].lstrip("/")
+    if raw == logical or raw.startswith(f"{logical}/"):
+        relative = raw[len(logical) :].lstrip("/")
     elif raw.startswith("/"):
         relative = raw.lstrip("/")
     else:
         relative = raw
     parts = [part for part in relative.split("/") if part not in ("", ".")]
-    return workdir.joinpath(*parts)
+    return root.joinpath(*parts), root
+
+
+def _chain_redirects(leaf: Path, root: Path) -> bool:
+    try:
+        home = root.resolve()
+        parts = leaf.relative_to(root).parts
+    except (OSError, ValueError):
+        return True
+    cursor = root
+    for part in parts:
+        cursor = cursor / part
+        try:
+            if cursor.is_symlink():
+                target = cursor.resolve()
+                return not target.is_relative_to(home) or target != cursor
+        except OSError:
+            return True
+        if not cursor.exists():
+            break
+    return False
 
 
 async def _write(world: _World, args: dict[str, Any]) -> None:

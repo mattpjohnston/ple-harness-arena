@@ -30,9 +30,12 @@ _EXPR_CHARS = re.compile(r"^[0-9A-Za-z_+\-*/().,\s^]+$")
 _DELIVERABLE = re.compile(r"(?m)^deliverable:\s*(\S+)\s*$")
 _TICK_PATH = re.compile(r"`(/[^`\s]+)`")
 _PROSE_PATH = re.compile(r"(/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+\.(?:md|txt|pdf|xlsx|docx|pptx|ifc|json|csv))\b")
-_INPUT_DIR = re.compile(r"/(?:in|input|inputs|data)(?:/|$)")
-_INPUT_CUE = re.compile(r"(?i)\b(?:read|input|source|given|attached|provided|consult)\b")
-_OUTPUT_CUE = re.compile(r"(?i)\b(?:write|deliver|save|produce|output|create)\b")
+_INPUT_DIR = re.compile(r"/(?:in|input|inputs|data|brief)(?:/|$)")
+_OUTPUT_DIR = re.compile(r"/(?:out|output|deliverables)(?:/|$)")
+_INPUT_CUE = re.compile(r"(?i)\b(?:read|input|source|given|attached|provided|consult|inspect|using|use|see|review)\b")
+_OUTPUT_CUE = re.compile(r"(?i)\b(?:write|deliver|save|produce|output|create|put)\b")
+_TAG = re.compile(r"</?[A-Za-z!][^>\n]*>")
+_MARKUP = frozenset({".html", ".htm", ".xml", ".xhtml", ".svg"})
 _MAX_POW = 12
 _EVAL_SEC = 1.0
 _UNIT = re.compile(rf"(?m)^unit:\s*({_NAME})\s+({_UNIT_TOKEN})\s*$")
@@ -133,7 +136,6 @@ def parse_obligations(instruction: str, workdir: str) -> Obligations:
     if not paths:
         for raw in _TICK_PATH.findall(instruction):
             _add_loose_path(paths, instruction, raw, workdir)
-    if not paths:
         for raw in _PROSE_PATH.findall(instruction):
             _add_loose_path(paths, instruction, raw, workdir)
     if not paths:
@@ -230,14 +232,103 @@ def deliverable_text(path: str, data: bytes) -> str:
         if members is None:
             return ""
         raw = "\n".join(item.decode("utf-8", errors="replace") for item in members.values())
-    elif suffix == ".pdf":
-        raw = _pdf_text(data)
-    else:
-        try:
-            raw = data.decode("utf-8")
-        except UnicodeDecodeError:
-            raw = data.decode("latin-1", errors="replace")
-    return _visible_text(raw)
+        return _markup_text(raw)
+    if suffix == ".pdf":
+        return _pdf_visible(_pdf_text(data))
+    try:
+        raw = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raw = data.decode("latin-1", errors="replace")
+    if suffix in _MARKUP:
+        return _markup_text(raw)
+    return raw
+
+
+def _markup_text(text: str) -> str:
+    plain = _TAG.sub("\n", text)
+    return re.sub(r"\n{2,}", "\n", plain)
+
+
+def _pdf_visible(text: str) -> str:
+    literals = _pdf_operands(text)
+    if not literals:
+        return text
+    return text + "\n" + "\n".join(literals)
+
+
+def _pdf_operands(text: str) -> list[str]:
+    found: list[str] = []
+    for match in re.finditer(r"(?i)\)\s*Tj\b", text):
+        literal = _string_ending_at(text, match.start())
+        if literal is not None:
+            found.append(literal)
+    for match in re.finditer(r"(?i)\]\s*TJ\b", text):
+        found.extend(_balanced_strings(text[max(0, match.start() - 800) : match.start()]))
+    return found
+
+
+def _string_ending_at(text: str, close: int) -> str | None:
+    depth = 0
+    index = close
+    while index >= 0:
+        if text[index] == ")" and not _escaped(text, index):
+            depth += 1
+        elif text[index] == "(" and not _escaped(text, index):
+            depth -= 1
+            if depth == 0:
+                literal, _end = _one_pdf_string(text, index)
+                return literal
+        index -= 1
+    return None
+
+
+def _escaped(text: str, index: int) -> bool:
+    slashes = 0
+    cursor = index - 1
+    while cursor >= 0 and text[cursor] == "\\":
+        slashes += 1
+        cursor -= 1
+    return slashes % 2 == 1
+
+
+def _balanced_strings(chunk: str) -> list[str]:
+    found: list[str] = []
+    index = 0
+    while index < len(chunk):
+        if chunk[index] != "(":
+            index += 1
+            continue
+        literal, index = _one_pdf_string(chunk, index)
+        if literal is not None:
+            found.append(literal)
+    return found
+
+
+def _one_pdf_string(chunk: str, start: int) -> tuple[str | None, int]:
+    chars: list[str] = []
+    depth = 1
+    index = start + 1
+    while index < len(chunk) and depth:
+        char = chunk[index]
+        if char == "\\":
+            if index + 1 >= len(chunk):
+                return None, start + 1
+            chars.append({"n": "\n", "r": "\r", "t": "\t"}.get(chunk[index + 1], chunk[index + 1]))
+            index += 2
+            continue
+        if char == "(":
+            depth += 1
+            chars.append(char)
+        elif char == ")":
+            depth -= 1
+            if depth:
+                chars.append(char)
+        else:
+            chars.append(char)
+        index += 1
+    if depth:
+        return None, start + 1
+    return "".join(chars), index
 
 
 def _add_loose_path(paths: list[str], instruction: str, raw: str, workdir: str) -> None:
@@ -247,25 +338,31 @@ def _add_loose_path(paths: list[str], instruction: str, raw: str, workdir: str) 
 
 
 def _input_path(instruction: str, raw: str) -> bool:
-    if _INPUT_DIR.search(raw.replace("\\", "/")):
+    normalized = raw.replace("\\", "/")
+    if _OUTPUT_DIR.search(normalized):
+        return False
+    if _INPUT_DIR.search(normalized):
         return True
     index = instruction.find(raw)
     if index < 0:
         return False
-    window = instruction[max(0, index - 60) : index]
-    return _INPUT_CUE.search(window) is not None and _OUTPUT_CUE.search(window) is None
+    return _nearest_role(instruction, index, len(raw)) == "input"
 
 
-def _visible_text(text: str) -> str:
-    plain = re.sub(r"<[^>]*>", "\n", text)
-    literals = [_pdf_literal(match.group(1)) for match in re.finditer(r"\(((?:\\.|[^\\)])*)\)\s*Tj", text)]
-    if not literals:
-        return plain
-    return plain + "\n" + "\n".join(literals)
-
-
-def _pdf_literal(raw: str) -> str:
-    return raw.replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\")
+def _nearest_role(instruction: str, index: int, length: int) -> str | None:
+    before = instruction[max(0, index - 120) : index]
+    after = instruction[index + length : index + length + 80]
+    best: tuple[int, str] | None = None
+    windows = (("before", before), ("after", after))
+    for origin, text in windows:
+        for label, pattern in (("input", _INPUT_CUE), ("output", _OUTPUT_CUE)):
+            for match in pattern.finditer(text):
+                distance = len(text) - match.end() if origin == "before" else match.start()
+                if best is None or distance < best[0]:
+                    best = (distance, label)
+    if best is None:
+        return None
+    return best[1]
 
 
 def _unit_failures(texts: list[tuple[str, str]], need: UnitNeed, fallback: str) -> tuple[Failure, ...]:
@@ -371,19 +468,41 @@ def _walk(node: ast.AST, found: _Expr) -> bool:
     if isinstance(node, ast.UnaryOp):
         return isinstance(node.op, ast.UAdd | ast.USub) and _walk(node.operand, found)
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add | ast.Sub | ast.Mult | ast.Div | ast.Pow):
-        if isinstance(node.op, ast.Pow) and not _small_exponent(node.right):
+        if isinstance(node.op, ast.Pow) and not _power_allowed(node):
             found.pow_ok = False
         found.operators += 1
         return _walk(node.left, found) and _walk(node.right, found)
     return False
 
 
-def _small_exponent(node: ast.AST) -> bool:
+def _power_allowed(node: ast.BinOp) -> bool:
+    if _contains_pow(node.left):
+        return False
+    value = _signed_constant(node.right)
+    return value is not None and abs(value) <= _MAX_POW
+
+
+def _contains_pow(node: ast.AST) -> bool:
+    if isinstance(node, ast.UnaryOp):
+        return _contains_pow(node.operand)
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, ast.Pow):
+            return True
+        return _contains_pow(node.left) or _contains_pow(node.right)
+    return False
+
+
+def _signed_constant(node: ast.AST) -> float | None:
+    sign = 1.0
+    while isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd | ast.USub):
+        if isinstance(node.op, ast.USub):
+            sign *= -1
+        node = node.operand
     if not isinstance(node, ast.Constant) or isinstance(node.value, bool):
-        return False
+        return None
     if not isinstance(node.value, int | float) or not math.isfinite(float(node.value)):
-        return False
-    return abs(float(node.value)) <= _MAX_POW
+        return None
+    return sign * float(node.value)
 
 
 def _take_number(node: ast.Constant, found: _Expr) -> bool:
@@ -578,20 +697,28 @@ def _pdf_text(data: bytes) -> str:
 
 
 def _stream_length(data: bytes, prior: bytes) -> int | None:
-    indirect = re.search(rb"/Length\s+(\d+)\s+(\d+)\s+R\b", prior)
-    if indirect is not None:
-        return _pdf_int_object(data, int(indirect.group(1)), int(indirect.group(2)))
-    direct = re.search(rb"/Length\s+(\d+)\b", prior)
-    if direct is None:
+    matches = list(re.finditer(rb"/Length\s+(\d+)(?:\s+(\d+)\s+R\b)?", prior))
+    if not matches:
         return None
-    return int(direct.group(1))
+    last = matches[-1]
+    number = int(last.group(1))
+    generation = last.group(2)
+    if generation is None:
+        return number
+    return _pdf_int_object(data, number, int(generation))
 
 
 def _pdf_int_object(data: bytes, number: int, generation: int) -> int | None:
-    match = re.search(rb"%d %d obj\s+(\d+)" % (number, generation), data)
+    match = re.search(rb"(?<![0-9])%d %d obj\b" % (number, generation), data)
     if match is None:
         return None
-    return int(match.group(1))
+    end = data.find(b"endobj", match.end())
+    if end < 0:
+        return None
+    digits = re.search(rb"(\d+)", data[match.end() : end])
+    if digits is None:
+        return None
+    return int(digits.group(1))
 
 
 def _csv(path: str, data: bytes) -> Failure | None:
