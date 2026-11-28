@@ -1,0 +1,15 @@
+{
+  "id": "npsh-margin",
+  "discipline": "fluids",
+  "instruction": "Select a pump from the pump table and the project specification. The workspace holds the project documents. Write /app/design.json with npsha_m, pump, npshr_m, ratio and power_kw.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "design.json"
+  ],
+  "grading": "design"
+}

@@ -1,0 +1,7 @@
+{
+  "pole_rad_s": 10.0,
+  "controller": "C400",
+  "gain": 400.0,
+  "phase_deg": 28.020176119334828,
+  "settle_s": 0.15
+}

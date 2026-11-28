@@ -1,0 +1,15 @@
+{
+  "id": "rt60-finish",
+  "discipline": "acoustics",
+  "instruction": "Select a room finish from the finish table and the project specification. The workspace holds the project documents. Write /app/design.json with volume_m3, finish, alpha, rt60_s and cost.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "design.json"
+  ],
+  "grading": "design"
+}

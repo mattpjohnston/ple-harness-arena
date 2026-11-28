@@ -1,0 +1,15 @@
+{
+  "id": "fin-rise",
+  "discipline": "thermal",
+  "instruction": "Select a heat sink from the sink table and the project specification. The workspace holds the project documents. Write /app/design.json with load_w, sink, r_k_per_w, rise_k and mass_g.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "design.json"
+  ],
+  "grading": "design"
+}
