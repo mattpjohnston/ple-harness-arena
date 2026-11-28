@@ -11,8 +11,10 @@ import zipfile
 import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Literal
+from xml.etree import ElementTree
 
 from sympy import N, SympifyError, sympify
 
@@ -29,16 +31,16 @@ _UNIT_TOKEN = r"[A-Za-z][A-Za-z0-9]*"
 _EXPR_CHARS = re.compile(r"^[0-9A-Za-z_+\-*/().,\s^]+$")
 _DELIVERABLE = re.compile(r"(?m)^deliverable:\s*(\S+)\s*$")
 _TICK_PATH = re.compile(r"`(/[^`\s]+)`")
-_PROSE_PATH = re.compile(r"(/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+\.(?:md|txt|pdf|xlsx|docx|pptx|ifc|json|csv))\b")
 _INPUT_DIR = re.compile(r"/(?:in|input|inputs|data|brief)(?:/|$)")
 _OUTPUT_DIR = re.compile(r"/(?:out|output|deliverables)(?:/|$)")
 _INPUT_CUE = re.compile(
     r"(?i)\b(?:based\s+on|is\s+the\s+input|reading|read|input|source|given|attached|provided|"
-    r"consult|inspect|using|use|see|review|open|load|check|from|contains|has|holds|lists|defines)\b"
+    r"consult|inspect|using|use|see|review|open|load|check|from|contains|has|holds|lists|defines|"
+    r"provides|specifies|describes|gives|stores)\b"
 )
-_OUTPUT_CUE = re.compile(r"(?i)\b(?:is\s+the\s+(?:deliverable|output)|write|deliver|save|produce|output|create|put)\b")
-_TAG_TOKEN = re.compile(r"<(/?)([A-Za-z!][\w:.-]*)([^>]*)>")
-_CELL_LINE = re.compile(r"(?i)^(equation:|objective:)")
+_OUTPUT_CUE = re.compile(
+    r"(?i)\b(?:is\s+the\s+(?:deliverable|output)|deliverable|write|deliver|save|produce|output|create|put)\b"
+)
 _ROW_TAGS = frozenset({"row", "tr"})
 _CELL_TAGS = frozenset({"c", "td", "th", "tc"})
 _BREAK_TAGS = frozenset({"p", "br", "div", "li"})
@@ -61,6 +63,9 @@ _SCORED_SUFFIX = frozenset(
         ".conf",
         ".log",
         ".sh",
+        ".js",
+        ".ts",
+        ".rs",
         ".pdf",
         ".xlsx",
         ".docx",
@@ -74,6 +79,14 @@ _SCORED_SUFFIX = frozenset(
         ".svg",
     }
 )
+_PROSE_PATH = re.compile(
+    r"(/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+\.(?:"
+    + "|".join(sorted((item[1:] for item in _SCORED_SUFFIX), key=len, reverse=True))
+    + r"))\b",
+    re.IGNORECASE,
+)
+_ABBREV = ("e.g.", "i.e.", "etc.")
+_PREFIX = re.compile(r"</?([A-Za-z_][\w.-]*):")
 _PUNCT_TAIL = re.compile(r"[\s`'\".,;:()\[\]{}]*$")
 _MAX_POW = 12
 _EVAL_SEC = 1.0
@@ -173,10 +186,11 @@ def parse_obligations(instruction: str, workdir: str) -> Obligations:
     for raw in _DELIVERABLE.findall(instruction):
         _add_path(paths, raw, workdir)
     if not paths:
+        doc = _index(instruction)
         for raw in _TICK_PATH.findall(instruction):
-            _add_loose_path(paths, instruction, raw, workdir)
+            _add_loose_path(paths, doc, raw, workdir)
         for raw in _PROSE_PATH.findall(instruction):
-            _add_loose_path(paths, instruction, raw, workdir)
+            _add_loose_path(paths, doc, raw, workdir)
     if not paths:
         fallback = _resolve("out/draft.md", workdir)
         paths.append(fallback or f"{workdir.rstrip('/')}/out/draft.md")
@@ -270,8 +284,7 @@ def deliverable_text(path: str, data: bytes) -> str:
         members = _zip_members(data)
         if members is None:
             return ""
-        raw = "\n".join(item.decode("utf-8", errors="replace") for item in members.values())
-        return _markup_text(raw)
+        return "\n".join(_markup_text(item.decode("utf-8", errors="replace"), xml=True) for item in members.values())
     if suffix == ".pdf":
         return _pdf_visible(_pdf_text(data))
     try:
@@ -279,105 +292,179 @@ def deliverable_text(path: str, data: bytes) -> str:
     except UnicodeDecodeError:
         raw = data.decode("latin-1", errors="replace")
     if suffix in _MARKUP:
-        return _markup_text(raw)
+        return _markup_text(raw, xml=suffix not in {".html", ".htm"})
     return raw
 
 
-class _Mark:
+class _HtmlCells(HTMLParser):
     def __init__(self) -> None:
-        self.lines: list[str] = []
-        self.table: list[str] = []
-        self.seen: list[str] = []
+        super().__init__(convert_charrefs=True)
+        self.rows: list[list[str]] = []
+        self.loose: list[str] = []
         self.row: list[str] | None = None
-        self.raw: list[str] = []
+        self.row_text: list[str] = []
         self.cell: list[str] | None = None
 
-    def render(self, text: str) -> str:
-        cursor = 0
-        for match in _TAG_TOKEN.finditer(text):
-            self.take(text[cursor : match.start()])
-            cursor = match.end()
-            name = match.group(2).rsplit(":", 1)[-1].lower()
-            empty = match.group(3).rstrip().endswith("/")
-            self.tag(bool(match.group(1)), name, empty)
-        self.take(text[cursor:])
-        if self.row is not None:
-            self.finish_row()
-        self.flush()
-        self.lines.extend(self.seen)
-        return "\n".join(self.lines)
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        del attrs
+        self._open(_local(tag), empty=False)
 
-    def flush(self) -> None:
-        if self.table:
-            self.lines.extend(self.table)
-            self.table.clear()
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        del attrs
+        self._open(_local(tag), empty=True)
 
-    def take(self, chunk: str) -> None:
+    def handle_endtag(self, tag: str) -> None:
+        name = _local(tag)
+        if name in _CELL_TAGS:
+            self._close_cell()
+        elif name in _ROW_TAGS:
+            self._close_row()
+
+    def handle_data(self, data: str) -> None:
         if self.cell is not None:
-            self.cell.append(chunk)
+            self.cell.append(data)
         elif self.row is not None:
-            self.raw.append(chunk)
-        else:
-            self.loose(chunk)
+            self.row_text.append(data)
+        elif data.strip():
+            self.loose.append(data)
 
-    def loose(self, chunk: str) -> None:
-        self.flush()
-        self.lines.extend(line.strip() for line in chunk.splitlines() if line.strip())
+    def close(self) -> None:
+        super().close()
+        self._close_row()
 
-    def finish_row(self) -> None:
-        if self.cell is not None and self.row is not None:
-            self.row.append("".join(self.cell))
-            self.cell = None
-        if self.row:
-            csv_line = _plain_row(self.row)
-            if csv_line is not None:
-                self.table.append(csv_line)
-            for item in self.row:
-                self.seen.extend(line.strip() for line in item.splitlines() if line.strip())
-        else:
-            self.loose("".join(self.raw))
-        self.row = None
-        self.raw = []
-
-    def tag(self, closing: bool, name: str, empty: bool) -> None:
+    def _open(self, name: str, *, empty: bool) -> None:
         if name in _BREAK_TAGS:
-            self.take("\n")
-        if empty and name in _CELL_TAGS and self.row is not None:
             if self.cell is not None:
-                self.row.append("".join(self.cell))
-                self.cell = None
-            self.row.append("")
+                self.cell.append("\n")
             return
-        if name in _ROW_TAGS and not closing and not empty:
-            if self.row is not None:
-                self.finish_row()
+        if name in _ROW_TAGS:
+            self._close_row()
+            if not empty:
+                self.row = []
+                self.row_text = []
+            return
+        if name not in _CELL_TAGS:
+            return
+        if self.row is None:
             self.row = []
-            self.raw = []
-        elif name in _ROW_TAGS and closing and self.row is not None:
-            self.finish_row()
-        elif name in _CELL_TAGS and not closing and self.row is not None:
-            if self.cell is not None:
-                self.row.append("".join(self.cell))
+        self._close_cell()
+        if empty:
+            self.row.append("")
+        else:
             self.cell = []
-        elif name in _CELL_TAGS and closing and self.cell is not None and self.row is not None:
-            self.row.append("".join(self.cell))
-            self.cell = None
+
+    def _close_cell(self) -> None:
+        if self.cell is None or self.row is None:
+            return
+        self.row.append("".join(self.cell))
+        self.cell = None
+
+    def _close_row(self) -> None:
+        self._close_cell()
+        if self.row is not None:
+            if self.row:
+                self.rows.append(self.row)
+            elif any(chunk.strip() for chunk in self.row_text):
+                self.loose.append("".join(self.row_text))
+        self.row = None
+        self.row_text = []
 
 
-def _markup_text(text: str) -> str:
-    return _Mark().render(text)
+def _markup_text(text: str, *, xml: bool) -> str:
+    if xml:
+        try:
+            root = ElementTree.fromstring(_xml_fragment(text))
+        except ElementTree.ParseError:
+            rows, loose = _html_rows(text)
+        else:
+            rows, loose = _xml_rows(root)
+    else:
+        rows, loose = _html_rows(text)
+    return _join_cells(rows, loose)
 
 
-def _plain_row(cells: list[str]) -> str | None:
-    flat: list[str] = []
-    for item in cells:
-        bits = [line.strip() for line in item.splitlines() if line.strip()]
-        if len(bits) > 1 or (bits and _CELL_LINE.match(bits[0])):
-            return None
-        flat.append(bits[0] if bits else "")
-    if len(flat) < 2:
-        return None
-    return ",".join(flat)
+def _html_rows(text: str) -> tuple[list[list[str]], str]:
+    parser = _HtmlCells()
+    parser.feed(text)
+    parser.close()
+    return parser.rows, "".join(parser.loose)
+
+
+def _xml_fragment(text: str) -> str:
+    prefixes = sorted(set(_PREFIX.findall(text)))
+    decls = " ".join(f'xmlns:{name}="urn:{name}"' for name in prefixes)
+    return f"<root {decls}>{text}</root>"
+
+
+def _xml_rows(root: ElementTree.Element) -> tuple[list[list[str]], str]:
+    rows: list[list[str]] = []
+    loose: list[str] = []
+    if root.text and root.text.strip():
+        loose.append(root.text)
+    for child in list(root):
+        _xml_walk(child, rows, loose)
+    return rows, "\n".join(loose)
+
+
+def _xml_walk(node: ElementTree.Element, rows: list[list[str]], loose: list[str]) -> None:
+    name = _local(node.tag)
+    if name in _ROW_TAGS:
+        cells = [_element_text(child) for child in list(node) if _local(child.tag) in _CELL_TAGS]
+        if cells:
+            rows.append(cells)
+        elif node.text and node.text.strip():
+            loose.append(node.text)
+        if node.tail and node.tail.strip():
+            loose.append(node.tail)
+        return
+    if node.text and node.text.strip():
+        loose.append(node.text)
+    for child in list(node):
+        _xml_walk(child, rows, loose)
+    if node.tail and node.tail.strip():
+        loose.append(node.tail)
+
+
+def _element_text(node: ElementTree.Element) -> str:
+    parts: list[str] = []
+
+    def walk(element: ElementTree.Element) -> None:
+        if _local(element.tag) in _BREAK_TAGS | {"p"} and parts and not parts[-1].endswith("\n"):
+            parts.append("\n")
+        if element.text:
+            parts.append(element.text)
+        for child in list(element):
+            walk(child)
+            if child.tail:
+                parts.append(child.tail)
+
+    if node.text:
+        parts.append(node.text)
+    for child in list(node):
+        walk(child)
+        if child.tail:
+            parts.append(child.tail)
+    return "".join(parts)
+
+
+def _local(tag: str) -> str:
+    if "}" in tag:
+        tag = tag.rsplit("}", 1)[-1]
+    return tag.rsplit(":", 1)[-1].lower()
+
+
+def _join_cells(rows: list[list[str]], loose: str) -> str:
+    written = io.StringIO()
+    writer = csv.writer(written, lineterminator="\n", quoting=csv.QUOTE_ALL)
+    seen: list[str] = []
+    for row in rows:
+        if len(row) >= 2:
+            flat = [" ".join(line.strip() for line in cell.splitlines() if line.strip()) for cell in row]
+            writer.writerow(flat)
+        for cell in row:
+            seen.extend(line.strip() for line in cell.splitlines() if line.strip())
+    chunks = [written.getvalue().strip("\n"), "\n".join(seen), loose.strip()]
+    return "\n".join(chunk for chunk in chunks if chunk)
 
 
 def _pdf_visible(text: str) -> str:
@@ -397,6 +484,10 @@ def _pdf_operands(text: str) -> list[str]:
         line = _tj_line(text, match.start())
         if line:
             found.append(line)
+    for match in re.finditer(r"\)\s*['\"]", text):
+        literal = _string_ending_at(text, match.start())
+        if literal is not None:
+            found.append(literal)
     return found
 
 
@@ -542,84 +633,137 @@ def _one_pdf_string(chunk: str, start: int) -> tuple[str | None, int]:
     return "".join(chars), index
 
 
-def _add_loose_path(paths: list[str], instruction: str, raw: str, workdir: str) -> None:
-    if not Path(raw).suffix or _input_path(instruction, raw):
+@dataclass(frozen=True)
+class _Index:
+    instruction: str
+    spans: tuple[tuple[int, int], ...]
+    breaks: tuple[int, ...]
+    roles: dict[int, str | None]
+
+
+def _index(instruction: str) -> _Index:
+    spans = _path_spans(instruction)
+    breaks = _breaks(instruction, spans)
+    return _Index(instruction, tuple(spans), breaks, _bind_roles(instruction, spans, breaks))
+
+
+def _add_loose_path(paths: list[str], doc: _Index, raw: str, workdir: str) -> None:
+    if not Path(raw).suffix or _input_path(doc, raw):
         return
     _add_path(paths, raw, workdir)
 
 
-def _input_path(instruction: str, raw: str) -> bool:
+def _input_path(doc: _Index, raw: str) -> bool:
     normalized = raw.replace("\\", "/")
     if _OUTPUT_DIR.search(normalized):
         return False
     if _INPUT_DIR.search(normalized):
         return True
-    index = instruction.find(raw)
+    index = doc.instruction.find(raw)
     if index < 0:
         return False
-    if _governing_role(instruction, index, len(raw)) == "input":
+    role = doc.roles.get(index)
+    if role == "output":
+        return False
+    if role == "input":
         return True
     return Path(normalized).suffix.lower() not in _SCORED_SUFFIX
 
 
-def _governing_role(instruction: str, index: int, length: int) -> str | None:
-    start, end = _clause_span(instruction, index)
-    before = _closest_role(instruction[start:index], side="before")
-    if before is not None:
-        return before
-    nxt = _next_path(instruction, index, length)
-    stop = end if nxt is None or nxt > end else nxt
-    gap = instruction[index + length : stop]
-    if nxt is None or nxt > end:
-        return _closest_role(gap, side="after")
-    return _closest_role(_drop_introducer(gap), side="after")
-
-
-def _clause_span(instruction: str, index: int) -> tuple[int, int]:
-    spans = _path_spans(instruction)
-
-    def inside(pos: int) -> bool:
-        return any(start <= pos < end for start, end in spans)
-
-    start = 0
-    for pos, char in enumerate(instruction):
-        if pos >= index:
-            break
-        if not inside(pos) and _clause_break(instruction, pos, char):
-            start = pos + 1
-    end = len(instruction)
-    for pos in range(index, len(instruction)):
-        char = instruction[pos]
-        if not inside(pos) and _clause_break(instruction, pos, char):
-            end = pos
-            break
-    return start, end
-
-
-def _clause_break(instruction: str, pos: int, char: str) -> bool:
-    if char in ";\n":
-        return True
-    if char != ".":
-        return False
-    nxt = instruction[pos + 1] if pos + 1 < len(instruction) else ""
-    prev = instruction[pos - 1] if pos else ""
-    if prev.isdigit() and nxt.isdigit():
-        return False
-    return nxt == "" or nxt.isspace()
-
-
-def _next_path(instruction: str, index: int, length: int) -> int | None:
-    for start, _end in _path_spans(instruction):
-        if start >= index + length:
-            return start
-    return None
+def _bind_roles(instruction: str, spans: list[tuple[int, int]], breaks: tuple[int, ...]) -> dict[int, str | None]:
+    roles: dict[int, str | None] = {}
+    previous: tuple[int, int] | None = None
+    clause = -1
+    for start, end in spans:
+        origin, limit = _clause_for(breaks, start)
+        if origin != clause:
+            previous = None
+            clause = origin
+        role: str | None = None
+        if previous is not None:
+            role = _closest_role(_strip_parens(instruction[previous[1] : start]), side="before")
+            if role is None:
+                role = roles.get(previous[0])
+        else:
+            role = _closest_role(instruction[origin:start], side="before")
+            if role is None:
+                nxt = _next_in_clause(spans, end, limit)
+                stop = limit if nxt is None else nxt
+                gap = instruction[end:stop]
+                role = _closest_role(gap if nxt is None else _drop_introducer(gap), side="after")
+        roles[start] = role
+        previous = (start, end)
+    return roles
 
 
 def _path_spans(instruction: str) -> list[tuple[int, int]]:
     spans = [(match.start(1), match.end(1)) for match in _TICK_PATH.finditer(instruction)]
     spans.extend((match.start(), match.end()) for match in _PROSE_PATH.finditer(instruction))
     spans.sort()
-    return spans
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if merged and start < merged[-1][1]:
+            continue
+        merged.append((start, end))
+    return merged
+
+
+def _breaks(instruction: str, spans: list[tuple[int, int]]) -> tuple[int, ...]:
+    points = [0]
+    cursor = 0
+    span_at = 0
+    limit = len(instruction)
+    while cursor < limit:
+        while span_at < len(spans) and spans[span_at][1] <= cursor:
+            span_at += 1
+        if span_at < len(spans) and spans[span_at][0] <= cursor:
+            cursor = spans[span_at][1]
+            continue
+        if _clause_break(instruction, cursor):
+            points.append(cursor + 1)
+        cursor += 1
+    points.append(limit)
+    return tuple(points)
+
+
+def _clause_break(instruction: str, pos: int) -> bool:
+    char = instruction[pos]
+    if char in ";\n":
+        return True
+    nxt = instruction[pos + 1] if pos + 1 < len(instruction) else ""
+    if char == ":":
+        return nxt == "" or nxt.isspace()
+    if char not in ".!?":
+        return False
+    if char == "." and instruction[max(0, pos - 4) : pos + 1].lower().endswith(_ABBREV):
+        return False
+    prev = instruction[pos - 1] if pos else ""
+    if char == "." and prev.isdigit() and nxt.isdigit():
+        return False
+    return nxt == "" or nxt.isspace()
+
+
+def _clause_for(breaks: tuple[int, ...], index: int) -> tuple[int, int]:
+    lo = 0
+    hi = len(breaks) - 1
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if breaks[mid] <= index:
+            lo = mid
+        else:
+            hi = mid
+    return breaks[lo], breaks[hi]
+
+
+def _next_in_clause(spans: list[tuple[int, int]], end: int, limit: int) -> int | None:
+    for start, _span_end in spans:
+        if start >= end and start < limit:
+            return start
+    return None
+
+
+def _strip_parens(text: str) -> str:
+    return re.sub(r"\([^)]*\)", " ", text)
 
 
 def _drop_introducer(text: str) -> str:
@@ -837,21 +981,23 @@ def _column_values(path: str, rows: list[list[str]], need: CodeNeed) -> Failure 
 
 
 def _table(text: str, column: str) -> list[list[str]] | None:
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        cells = [cell.strip() for cell in line.split(",")]
+    try:
+        parsed = list(csv.reader(io.StringIO(text)))
+    except csv.Error:
+        return None
+    rows = [[cell.strip() for cell in row] for row in parsed]
+    for index, cells in enumerate(rows):
         if column not in cells or len(cells) < 2:
             continue
-        rows = [cells]
+        found = [cells]
         width = len(cells)
-        for nxt in lines[index + 1 :]:
-            if not nxt.strip():
+        for nxt in rows[index + 1 :]:
+            if not any(nxt):
                 break
-            got = [cell.strip() for cell in nxt.split(",")]
-            if len(got) != width:
+            if len(nxt) != width:
                 break
-            rows.append(got)
-        return rows
+            found.append(nxt)
+        return found
     return None
 
 

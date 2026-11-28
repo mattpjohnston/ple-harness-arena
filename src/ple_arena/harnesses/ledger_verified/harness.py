@@ -5,6 +5,7 @@ import binascii
 import contextlib
 import json
 import math
+import shlex
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -347,7 +348,7 @@ def _wheel_bytes(wheel: Path) -> bytes | None:
 async def _stage_wheels(bridge: Bridge, source: Path, limit: int, logical: str) -> bool:
     ok = True
     for path, data in _wheel_payloads(source):
-        if _dest_is_symlink(bridge, path, logical):
+        if await _dest_is_symlink(bridge, path, logical):
             continue
         if not await _put(bridge, path, data, limit=limit, logical=logical):
             ok = False
@@ -380,7 +381,7 @@ def _placeholder(path: str) -> bytes:
 
 
 async def _put(bridge: Bridge, path: str, content: bytes, *, limit: int, logical: str | None = None) -> bool:
-    if "\x00" in path or _dest_is_symlink(bridge, path, logical):
+    if "\x00" in path or await _dest_is_symlink(bridge, path, logical):
         return False
     try:
         current = await bridge.read_file(path)
@@ -469,151 +470,39 @@ def _safe_command(command: str) -> str | None:
     return command
 
 
-def _dest_is_symlink(bridge: Bridge, path: str, logical: str | None = None) -> bool:
-    mapped = _mapped_dest(bridge, path, logical)
-    if mapped is None:
-        return _host_redirects(path)
-    leaf, root = mapped
-    return _chain_redirects(leaf, root)
-
-
-def _host_redirects(path: str) -> bool:
-    raw = path.replace("\\", "/")
-    if not raw.startswith("/"):
-        return False
-    cursor = Path("/")
-    for part in raw.split("/"):
+async def _dest_is_symlink(bridge: Bridge, path: str, logical: str | None = None) -> bool:
+    relative = _bridge_relative(path, logical or "/app")
+    cursor = ""
+    for part in relative.split("/"):
         if part in ("", "."):
             continue
         if part == "..":
             return True
-        cursor = cursor / part
-        try:
-            if cursor.is_symlink():
-                return True
-        except OSError:
+        cursor = f"{cursor}/{part}" if cursor else part
+        if await _bridge_link(bridge, cursor):
             return True
-        if not cursor.exists():
-            break
     return False
 
 
-def _bridge_root(bridge: Bridge) -> Path | None:
-    named = _named_root(bridge)
-    if named is not None:
-        return named
-    for value in _attr_values(bridge):
-        if isinstance(value, Path) and value.is_dir():
-            return value
-    for value in _attr_values(bridge):
-        nested = _named_root(value)
-        if nested is not None:
-            return nested
-    return _string_storage(bridge)
-
-
-def _string_storage(bridge: Bridge) -> Path | None:
-    values: list[object] = [bridge]
-    values.extend(_attr_values(bridge))
-    for value in values:
-        for name in ("storage", "store", "root", "scratch", "directory", "folder", "base"):
-            raw = getattr(value, name, None)
-            if not isinstance(raw, str) or not raw.startswith("/"):
-                continue
-            candidate = Path(raw)
-            if candidate.is_dir():
-                return candidate
-    return None
-
-
-def _named_root(obj: object) -> Path | None:
-    for name in ("workdir", "root", "scratch", "directory", "folder", "base"):
-        value = getattr(obj, name, None)
-        if isinstance(value, Path):
-            return value
-    return None
-
-
-def _attr_values(obj: object) -> list[object]:
-    try:
-        return list(vars(obj).values())
-    except TypeError:
-        return []
-
-
-def _logical_prefix(bridge: Bridge, path: str, hint: str | None) -> str:
-    task = getattr(bridge, "task", None)
-    if task is not None:
-        return _clean_workdir(getattr(task, "workdir", None)) or _clean_workdir(hint) or "/app"
-    best = ""
-    for item in _string_workdirs(bridge):
-        if _prefixes(item, path) and len(item) > len(best):
-            best = item
-    if best:
-        return best
-    hinted = _clean_workdir(hint)
-    if hinted and _prefixes(hinted, path):
-        return hinted
-    return "/app"
-
-
-def _string_workdirs(bridge: Bridge) -> list[str]:
-    found: list[str] = []
-    values: list[object] = [bridge]
-    values.extend(_attr_values(bridge))
-    for value in values:
-        for name in ("workdir", "logical_workdir", "task_workdir", "prefix"):
-            raw = getattr(value, name, None)
-            if isinstance(raw, str) and raw.startswith("/"):
-                cleaned = raw.rstrip("/") or "/"
-                found.append(cleaned)
-    return found
-
-
-def _clean_workdir(value: object) -> str | None:
-    if not isinstance(value, str) or not value.startswith("/"):
-        return None
-    return value.rstrip("/") or "/"
-
-
-def _prefixes(root: str, path: str) -> bool:
-    return path == root or path.startswith(f"{root}/")
-
-
-def _mapped_dest(bridge: Bridge, path: str, hint: str | None = None) -> tuple[Path, Path] | None:
-    root = _bridge_root(bridge)
-    if root is None:
-        return None
-    logical = _logical_prefix(bridge, path, hint)
+def _bridge_relative(path: str, logical: str) -> str:
     raw = path.replace("\\", "/")
-    if raw == logical or raw.startswith(f"{logical}/"):
-        relative = raw[len(logical) :].lstrip("/")
-    elif raw.startswith("/"):
-        relative = raw.lstrip("/")
-    else:
-        relative = raw
-    parts = [part for part in relative.split("/") if part not in ("", ".")]
-    return root.joinpath(*parts), root
+    root = logical.rstrip("/") or "/"
+    if raw == root or raw.startswith(f"{root}/"):
+        return raw[len(root) :].lstrip("/")
+    return raw.lstrip("/")
 
 
-def _chain_redirects(leaf: Path, root: Path) -> bool:
+async def _bridge_link(bridge: Bridge, relative: str) -> bool:
+    command = f"test -L {shlex.quote(relative)}"
     try:
-        home = root.resolve()
-        parts = leaf.relative_to(root).parts
-    except (OSError, ValueError):
+        result = await bridge.exec(command)
+    except (OSError, RuntimeError):
+        return False
+    if "LINK" in result.output:
         return True
-    cursor = root
-    for part in parts:
-        cursor = cursor / part
-        try:
-            if cursor.is_symlink():
-                target = cursor.resolve()
-                return not target.is_relative_to(home) or target != cursor
-        except OSError:
-            return True
-        if not cursor.exists():
-            break
-    return False
+    if "FILE" in result.output:
+        return False
+    return result.exit_code == 0
 
 
 async def _write(world: _World, args: dict[str, Any]) -> None:
