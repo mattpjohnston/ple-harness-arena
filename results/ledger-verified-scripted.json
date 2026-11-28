@@ -1,0 +1,24 @@
+{
+  "run_id": "2026-11-28T0644Z-ledger_verified-scripted",
+  "harness": "ledger_verified",
+  "commit": "33e9cd0bc29acd23101f59b60e50c63ed9cb264b",
+  "model": "scripted",
+  "tasks": [
+    {
+      "id": "ledger-verified-proof",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.0,
+      "first_valid_deliverable_sec": 0.0,
+      "input_tokens": 330,
+      "output_tokens": 125,
+      "model_turns": 1,
+      "model_turn_cap": 3,
+      "tool_bytes": 793,
+      "verifier_passes": 4,
+      "verifier_per_turn": 4.0,
+      "error": null
+    }
+  ],
+  "mean_score": 1.0
+}
