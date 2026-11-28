@@ -758,6 +758,31 @@ def test_growth_spellings_are_residual_and_bounded(tmp_path: Path) -> None:
     assert _finish(tmp_path, "y=factorial(4)\nWrite /app/report.pdf.", "y = 24\n").error is None
 
 
+def test_uncapped_calls_in_cap_position_stay_residual() -> None:
+    for instruction in (
+        "y=2**andre(8000)\n",
+        "y=factorial(andre(8000))\n",
+        "y=2**tribonacci(10**8)\n",
+        "y=2**andre(2000)\n",
+    ):
+        started = time.perf_counter()
+        _assert_sympy(instruction, "y = 1\n", passed=False, detail="residual")
+        assert time.perf_counter() - started < 1
+
+
+def test_small_nested_calls_seal(tmp_path: Path) -> None:
+    _assert_sympy("y=gamma(factorial(3))\n", "y = 120\n", passed=True)
+    _assert_sympy("y=factorial(factorial(3))\n", "y = 720\n", passed=True)
+    _assert_sympy("y=factorial(gamma(4))\n", "y = 720\n", passed=True)
+    _assert_sympy("y=gamma(gamma(4))\n", "y = 120\n", passed=True)
+    _assert_sympy("y=gamma(sqrt(16))\n", "y = 6\n", passed=True)
+    _assert_sympy("y=factorial(2+2)\n", "y = 24\n", passed=True)
+    started = time.perf_counter()
+    _assert_sympy("y=factorial(andre(8000))\n", "y = 1\n", passed=False, detail="residual")
+    assert time.perf_counter() - started < 1
+    assert _finish(tmp_path, "y=gamma(factorial(3))\nWrite /app/report.pdf.", "y = 120\n").error is None
+
+
 def test_flat_functions_accept_large_arguments(tmp_path: Path) -> None:
     accepted = (
         ("y=log(100000)\n", "y = 11.512925\n"),
