@@ -1,7 +1,6 @@
 import asyncio
 import io
 import json
-import shlex
 import zipfile
 import zlib
 from pathlib import Path
@@ -12,7 +11,7 @@ from ple_arena.harnesses.constraint_ledger.gates import evaluate
 from ple_arena.harnesses.constraint_ledger.harness import MAX_TURNS
 from ple_arena.harnesses.constraint_ledger.ledger import parse_deliverables, parse_ledger
 from ple_arena.harnesses.constraint_ledger.tools import openai_tool, prune_tools
-from ple_arena.interface import ExecResult, HttpResult, Limits, McpServer, ModelReply, TaskMessage, ToolCall
+from ple_arena.interface import HttpResult, Limits, McpServer, ModelReply, TaskMessage, ToolCall
 from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
 
 _PAIR = """
@@ -505,25 +504,37 @@ def test_wheel_dir_symlink_is_refused_on_a_filesystem_bridge(tmp_path: Path) -> 
     payload = b"constraint-ledger-demo-wheel"
     (source / "demo.whl").write_bytes(payload)
     task = task_for("Write /app/note.md.")
-    plain = tmp_path / "plain"
-    plain_bridge = _FilesystemBridge(plain, task)
-    asyncio.run(
-        ConstraintLedgerHarness(wheel_source=source).run(
-            task, plain_bridge, scripted(ModelReply(content="ok")), FakeClock()
+    wheels = Path("/tmp/.wheels")
+    aside = tmp_path / "aside-wheels"
+    held = wheels.exists() or wheels.is_symlink()
+    if held:
+        wheels.rename(aside)
+    try:
+        wheels.mkdir()
+        plain = _FilesystemBridge(tmp_path / "plain", task)
+        asyncio.run(
+            ConstraintLedgerHarness(wheel_source=source).run(
+                task, plain, scripted(ModelReply(content="ok")), FakeClock()
+            )
         )
-    )
-    assert (plain / "tmp" / ".wheels" / "demo.whl").read_bytes() == payload
-    root = tmp_path / "linked"
-    outside = root / "outside"
-    outside.mkdir(parents=True)
-    linked = _FilesystemBridge(root, task)
-    wheels = root / "tmp" / ".wheels"
-    wheels.symlink_to(outside)
-    asyncio.run(
-        ConstraintLedgerHarness(wheel_source=source).run(task, linked, scripted(ModelReply(content="ok")), FakeClock())
-    )
-    assert not (outside / "demo.whl").exists()
-    assert any(line.startswith("wheel stage failed /tmp/.wheels/demo.whl") for line in linked.logs)
+        assert (wheels / "demo.whl").read_bytes() == payload
+        _remove_path(wheels)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        wheels.symlink_to(outside)
+        linked = _FilesystemBridge(tmp_path / "linked", task)
+        asyncio.run(
+            ConstraintLedgerHarness(wheel_source=source).run(
+                task, linked, scripted(ModelReply(content="ok")), FakeClock()
+            )
+        )
+        assert not (outside / "demo.whl").exists()
+        assert any(line.startswith("wheel stage failed /tmp/.wheels/demo.whl") for line in linked.logs)
+    finally:
+        if wheels.exists() or wheels.is_symlink():
+            _remove_path(wheels)
+        if held:
+            aside.rename(wheels)
 
 
 def test_one_line_write_parses_and_empty_finish_is_an_error(tmp_path: Path) -> None:
@@ -577,38 +588,28 @@ def _assert_gate(tmp_path: Path, name: str, data: bytes, instruction: str, gate:
     assert any(f"{gate}=fail" in line and "g=0" in line for line in bridge.logs)
 
 
+def _remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+        return
+    for child in path.iterdir():
+        _remove_path(child)
+    path.rmdir()
+
+
 class _FilesystemBridge(LocalBridge):
     def __init__(self, root: Path, task: TaskMessage) -> None:
         app = root / "app"
         app.mkdir(parents=True, exist_ok=True)
-        (root / "tmp").mkdir(parents=True, exist_ok=True)
         super().__init__(app, task)
         self.root = root
-        self.host_tmp = root / "tmp"
 
     def _mapped(self, path: str) -> Path:
+        if path == "/tmp" or path.startswith("/tmp/"):
+            return Path(path)
         if path.startswith("/"):
             return self.root / path.lstrip("/")
         return self.workdir / path
-
-    async def exec(self, command: str, timeout_sec: int | None = None) -> ExecResult:
-        del timeout_sec
-        inner = (
-            f"cd {shlex.quote(str(self.workdir))} && mount --bind {shlex.quote(str(self.host_tmp))} /tmp && {command}"
-        )
-        proc = await asyncio.create_subprocess_exec(
-            "unshare",
-            "--user",
-            "--map-root-user",
-            "--mount",
-            "bash",
-            "-c",
-            inner,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        out, _ = await proc.communicate()
-        return ExecResult(exit_code=proc.returncode or 0, output=out.decode("utf-8", errors="replace"))
 
     async def read_file(self, path: str) -> bytes | None:
         target = self._mapped(path)
