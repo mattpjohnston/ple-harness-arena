@@ -40,7 +40,7 @@ from ple_arena.serve.protocol import (
     MAX_IN_FLIGHT,
     ProtocolError,
 )
-from ple_arena.serve.server import listen, main
+from ple_arena.serve.server import _stop, listen, main
 from ple_arena.testing import ScriptedModel
 
 Reply = Callable[[dict[str, object]], Awaitable[dict[str, object] | None]]
@@ -1113,6 +1113,213 @@ async def _cleanup_does_not_swallow_a_second_cancel() -> None:
     assert [body.get("text") for body in bodies if body.get("type") == "log"] == ["kept"]
     usage = [body for body in bodies if body.get("type") == "usage"]
     assert [body.get("input_tokens") for body in usage] == [3]
+
+
+def test_timeout_during_log_cancels() -> None:
+    asyncio.run(_timeout_during_log())
+
+
+async def _timeout_during_log() -> None:
+    gate = _BlockingGate()
+    bridge = ProtocolBridge(gate, _NoClock(), Limits())
+
+    async def work() -> str:
+        try:
+            async with asyncio.timeout(0.05):
+                await bridge.log("hello-timeout")
+            return "normal"
+        except TimeoutError:
+            return "timeout"
+
+    job = asyncio.create_task(work())
+    await asyncio.wait_for(gate.entered.wait(), 1)
+    await asyncio.sleep(0.1)
+    gate.release.set()
+    assert await job == "timeout"
+    assert [json.loads(raw).get("text") for raw in gate.frames] == ["hello-timeout"]
+
+
+def test_second_cancel_during_log_is_not_dropped() -> None:
+    asyncio.run(_second_cancel_during_log())
+
+
+async def _second_cancel_during_log() -> None:
+    gate = _BlockingGate()
+    bridge = ProtocolBridge(gate, _NoClock(), Limits())
+
+    async def work() -> str:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await bridge.log("second")
+            return "dropped"
+        raise AssertionError("sleep finished")
+
+    job = asyncio.create_task(work())
+    await asyncio.sleep(0)
+    job.cancel()
+    await asyncio.wait_for(gate.entered.wait(), 1)
+    job.cancel()
+    await asyncio.sleep(0)
+    gate.release.set()
+    try:
+        await job
+    except asyncio.CancelledError:
+        pass
+    else:
+        raise AssertionError("the second cancel was dropped")
+    assert [json.loads(raw).get("text") for raw in gate.frames] == ["second"]
+
+
+def test_cancel_during_send_outcome_propagates() -> None:
+    asyncio.run(_cancel_during_send_outcome())
+
+
+async def _cancel_during_send_outcome() -> None:
+    gate = _BlockingGate()
+    bridge = ProtocolBridge(gate, _NoClock(), Limits())
+
+    async def work() -> str:
+        await bridge.send_outcome("intended", None)
+        return "normal"
+
+    job = asyncio.create_task(work())
+    await asyncio.wait_for(gate.entered.wait(), 1)
+    job.cancel()
+    await asyncio.sleep(0)
+    gate.release.set()
+    try:
+        await job
+    except asyncio.CancelledError:
+        pass
+    else:
+        raise AssertionError("send_outcome swallowed the cancel")
+    bodies = [json.loads(raw) for raw in gate.frames]
+    assert [body.get("final_message") for body in bodies] == ["intended"]
+
+
+def test_stop_during_log_sends_usage_and_the_final_message() -> None:
+    asyncio.run(_stop_during_log())
+
+
+async def _stop_during_log() -> None:
+    gate = _BlockingGate()
+    bridge = ProtocolBridge(gate, _NoClock(), Limits())
+    saw_finally: list[str] = []
+
+    async def body() -> Outcome:
+        try:
+            await bridge.log("L" * 200_000)
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            saw_finally.append("finally")
+            await bridge.usage("claude-opus-5-5", 7, 8)
+        return Outcome(final_message="intended")
+
+    runner = asyncio.create_task(body())
+    await asyncio.wait_for(gate.entered.wait(), 1)
+
+    async def release_soon() -> None:
+        await asyncio.sleep(0.05)
+        gate.release.set()
+
+    releaser = asyncio.create_task(release_soon())
+    started = time.monotonic()
+    outcome = await _stop(runner, bridge)
+    await releaser
+    elapsed = time.monotonic() - started
+    bodies = [json.loads(raw) for raw in gate.frames]
+    assert outcome.final_message == "intended", outcome.final_message[:24]
+    assert saw_finally == ["finally"]
+    assert [body.get("input_tokens") for body in bodies if body.get("type") == "usage"] == [7]
+    assert elapsed < 0.4, elapsed
+
+
+def test_cancel_during_a_large_log_does_not_stall() -> None:
+    asyncio.run(_cancel_during_a_large_log())
+
+
+async def _cancel_during_a_large_log() -> None:
+    text = "L" * 8_000_000
+    runner_box: list[asyncio.Task[Outcome]] = []
+
+    async def body(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        del task, model, clock
+        current = asyncio.current_task()
+        if current is None:
+            raise AssertionError("no runner")
+        runner_box.append(current)
+        try:
+            await bridge.log(text)
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            await bridge.usage("claude-opus-5-5", 7, 8)
+        return Outcome(final_message="intended")
+
+    server, port = await _serve(_Harness(body))
+    socket = await websockets.connect(
+        f"ws://127.0.0.1:{port}",
+        max_size=None,
+        ping_interval=None,
+        compression=None,
+    )
+    try:
+        await socket.send(json.dumps(_task()))
+        pause, resume = _pause_resume(socket)
+        pause()
+        for _ in range(200):
+            if runner_box:
+                break
+            await asyncio.sleep(0)
+        if not runner_box:
+            raise AssertionError("runner never started")
+        await asyncio.sleep(0.2)
+        if runner_box[0].done():
+            raise AssertionError("log finished before the cancel")
+        started = time.monotonic()
+        await socket.send(json.dumps({"type": "cancel", "reason": "timeout"}))
+        runner_box[0].cancel()
+        await asyncio.sleep(0)
+        resume()
+        frames = await _read_until_terminal(socket)
+        elapsed = time.monotonic() - started
+        assert [frame.get("type") for frame in frames] == ["log", "usage", "done"]
+        assert frames[0].get("text") == text
+        assert frames[1].get("input_tokens") == 7
+        assert frames[2].get("final_message") == "intended"
+        assert elapsed < 2, elapsed
+    finally:
+        _abort_client(socket)
+        await _close(server)
+
+
+async def _read_until_terminal(socket: ClientConnection) -> list[dict[str, object]]:
+    frames: list[dict[str, object]] = []
+    while True:
+        frames.append(_object(await _recv_text(socket, 12)))
+        if frames[-1].get("type") in {"done", "error"}:
+            return frames
+
+
+class _BlockingGate:
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.frames: list[str] = []
+
+    async def send(self, message: str) -> None:
+        self.frames.append(message)
+        self.entered.set()
+        await self.release.wait()
+
+
+class _NoClock:
+    def cancel(self) -> None:
+        return
 
 
 async def _cancel_blocked_exec(command: str, *, ping: bool = False) -> dict[str, object]:
