@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ple_arena.arena.types import ArenaReport
+from ple_arena.arena.types import ArenaReport, JudgeVote
 
 
 def render_report(report: ArenaReport) -> str:
@@ -29,10 +29,11 @@ def render_report(report: ArenaReport) -> str:
         close = ", ".join(panel.close)
         lines.append(f"Margin {panel.margin:.4f}. Close calls: {close}.")
         lines.append(f"Winner: {panel.winner}.")
-        lines.extend(["", "| Judge | Vote | Rationale |", "| --- | --- | --- |"])
-        for vote in panel.votes:
-            rationale = vote.rationale.replace("|", "/").replace("\n", " ")
-            lines.append(f"| {vote.judge} | {vote.harness} | {rationale} |")
+        lines.extend(_vote_rows(panel.votes))
+    elif panel.ran:
+        gap = 0 if panel.winning_margin is None else panel.winning_margin
+        lines.append(f"No clear winner. Vote margin {gap} is below the judge margin {panel.margin:.4f}.")
+        lines.extend(_vote_rows(panel.votes))
     elif len(panel.close) >= 2:
         close = ", ".join(panel.close)
         lines.append(f"Close calls: {close}. No judge panel was injected.")
@@ -40,3 +41,11 @@ def render_report(report: ArenaReport) -> str:
         lines.append("No close call. The panel did not vote.")
     lines.append("")
     return "\n".join(lines)
+
+
+def _vote_rows(votes: tuple[JudgeVote, ...]) -> list[str]:
+    rows = ["", "| Judge | Vote | Rationale |", "| --- | --- | --- |"]
+    for vote in votes:
+        rationale = vote.rationale.replace("|", "/").replace("\n", " ")
+        rows.append(f"| {vote.judge} | {vote.harness} | {rationale} |")
+    return rows

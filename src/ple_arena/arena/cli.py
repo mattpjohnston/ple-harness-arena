@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import random
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -9,6 +10,8 @@ from pathlib import Path
 from ple_arena.arena import models
 from ple_arena.arena.judge import Judge
 from ple_arena.arena.load import load_harness, load_tasks
+from ple_arena.arena.manifest import ResolvedConfig, write_run
+from ple_arena.arena.models import ModelSpec
 from ple_arena.arena.report import render_report
 from ple_arena.arena.runner import ModelFactory, run_arena
 from ple_arena.arena.types import ArenaTask, CostRates
@@ -30,11 +33,12 @@ def main(
     parser = _parser()
     args = parser.parse_args(argv)
     try:
-        factory = _factory(args.model_factory, model_factory, transport)
+        random.seed(args.seed)
+        model_spec, factory = _factory(args.model_factory, model_factory, transport)
         loaded_harnesses = _harnesses(args.harnesses, harness_loader or load_harness)
         root = _bind_suite(args.suite, suite_root)
         loaded_tasks = list(tasks) if tasks is not None else load_tasks(root)
-        panel = _judges(args.judges, judges, transport)
+        judge_specs, panel = _judges(args.judges, judges, transport)
         if not loaded_tasks:
             raise ValueError("suite has no tasks")
         report = asyncio.run(
@@ -47,6 +51,21 @@ def main(
                 judge_margin=args.judge_margin,
             )
         )
+        if args.out is not None:
+            write_run(
+                args.out,
+                ResolvedConfig(
+                    seed=args.seed,
+                    judge_margin=args.judge_margin,
+                    per_turn=args.per_turn,
+                    per_tool_call=args.per_tool_call,
+                    harnesses=tuple(harness.name for harness in loaded_harnesses),
+                    task_ids=tuple(task.id for task in loaded_tasks),
+                    model=model_spec,
+                    judges=judge_specs,
+                ),
+                report,
+            )
     except (ImportError, AttributeError, TypeError, ValueError, OSError) as exc:
         sys.stderr.write(f"{exc}\n")
         return 2
@@ -68,6 +87,8 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--model-factory", default=None, help="JSON config for the candidate model.")
     run.add_argument("--judges", default=None, help="JSON config listing the judge models.")
     run.add_argument("--suite", default=None, help="Suite root. Defaults to ./suite.")
+    run.add_argument("--out", type=Path, default=None, help="Directory for manifest.json and report.md.")
+    run.add_argument("--seed", type=int, default=0)
     return parser
 
 
@@ -75,12 +96,13 @@ def _factory(
     spec: str | None,
     injected: ModelFactory | None,
     transport: models.Transport | None,
-) -> ModelFactory:
+) -> tuple[ModelSpec | None, ModelFactory]:
     if injected is not None:
-        return injected
+        return None, injected
     if spec is None:
         raise ValueError("pass a model factory. arena run does not call a model service")
-    return models.model_factory(models.load_model_spec(Path(spec)), transport)
+    loaded = models.load_model_spec(Path(spec))
+    return loaded, models.model_factory(loaded, transport)
 
 
 def _harnesses(raw: str, loader: HarnessLoader) -> list[Harness]:
@@ -94,12 +116,13 @@ def _judges(
     spec: str | None,
     injected: Sequence[Judge] | None,
     transport: models.Transport | None,
-) -> Sequence[Judge]:
+) -> tuple[tuple[ModelSpec, ...], Sequence[Judge]]:
     if injected is not None:
-        return injected
+        return (), injected
     if spec is None:
-        return ()
-    return models.build_judge_panel(models.load_judge_specs(Path(spec)), transport)
+        return (), ()
+    loaded = models.load_judge_specs(Path(spec))
+    return loaded, models.build_judge_panel(loaded, transport)
 
 
 def _bind_suite(parser_suite: str | None, suite_root: Path | None) -> Path:

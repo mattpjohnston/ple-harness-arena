@@ -80,6 +80,7 @@ class PanelVerdict:
     winner: str | None
     votes: tuple[JudgeVote, ...]
     ran: bool
+    winning_margin: int | None = None
 
 
 @dataclass(frozen=True)

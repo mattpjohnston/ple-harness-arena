@@ -44,14 +44,27 @@ def build_case(scores: Sequence[HarnessScore], cells: Sequence[Cell]) -> str:
 
 
 def pick_winner(close: Sequence[HarnessScore], votes: Sequence[JudgeVote]) -> str:
-    counts = {score.harness: 0 for score in close}
-    for vote in votes:
-        if vote.harness in counts:
-            counts[vote.harness] += 1
+    counts = _counts(close, votes)
     best = max(counts.values())
     leaders = [score for score in close if counts[score.harness] == best]
     leaders.sort(key=lambda score: (-score.quality, score.mean_cost, score.harness))
     return leaders[0].harness
+
+
+def _counts(close: Sequence[HarnessScore], votes: Sequence[JudgeVote]) -> dict[str, int]:
+    counts = {score.harness: 0 for score in close}
+    for vote in votes:
+        if vote.harness in counts:
+            counts[vote.harness] += 1
+    return counts
+
+
+def _vote_gap(close: Sequence[HarnessScore], votes: Sequence[JudgeVote]) -> int:
+    ordered = sorted(_counts(close, votes).values(), reverse=True)
+    if not ordered:
+        return 0
+    second = ordered[1] if len(ordered) > 1 else 0
+    return ordered[0] - second
 
 
 async def collect_votes(
@@ -69,10 +82,13 @@ async def collect_votes(
     for judge in judges:
         ballot = await judge.vote(case)
         votes.append(JudgeVote(judge=judge.name, harness=ballot.harness, rationale=ballot.rationale))
+    gap = _vote_gap(close, votes)
+    winner = None if gap < margin else pick_winner(close, votes)
     return PanelVerdict(
         margin=margin,
         close=names,
-        winner=pick_winner(close, votes),
+        winner=winner,
         votes=tuple(votes),
         ran=True,
+        winning_margin=gap,
     )
