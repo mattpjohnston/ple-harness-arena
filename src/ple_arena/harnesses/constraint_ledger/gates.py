@@ -2,21 +2,23 @@
 
 from __future__ import annotations
 
+import importlib
 import io
 import itertools
 import math
 import re
+import signal
+import threading
 import warnings
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
-from tokenize import NAME, NUMBER, OP, TokenError
+from tokenize import NAME, OP, TokenError
 from typing import NamedTuple, cast
 
-import sympy
-from sympy import Expr, Float, Function, Symbol
+from sympy import Add, Basic, Expr, Float, Function, Integer, Mul, Pow, Rational, Symbol
 from sympy.core.function import FunctionClass, UndefinedFunction
 from sympy.parsing.sympy_parser import (
     convert_xor,
@@ -44,30 +46,41 @@ _NOT_MATH = {
     "Equivalent",
     "ITE",
 }
-_HELPERS = {"Integer", "Float", "Rational", "Symbol", "Function", "Pow", "Number"}
+_HELPERS = {"Add", "Mul", "Pow", "Integer", "Float", "Rational", "Symbol", "Function", "Number"}
 _KEYWORDS = {"True", "False", "None"}
-_TOO_BIG = "\x00too_big"
-_EXPONENT_CAP = 10_000
+_MAGNITUDE_CAP = 10_000
+_EVAL_BUDGET_S = 0.5
 
 
 def _math_functions() -> dict[str, Callable[..., Expr]]:
+    module = importlib.import_module("sympy")
     found: dict[str, Callable[..., Expr]] = {}
-    exported = cast(tuple[str, ...], getattr(sympy, "__all__"))  # noqa: B009
+    exported = cast(tuple[str, ...], getattr(module, "__all__"))  # noqa: B009
     for name in exported:
         if name in _NOT_MATH or name.endswith("Transform"):
             continue
-        obj = getattr(sympy, name, None)
+        obj = getattr(module, name, None)
         if isinstance(obj, FunctionClass):
             found[name] = obj
-    found["sqrt"] = cast(Callable[..., Expr], getattr(sympy, "sqrt"))  # noqa: B009
-    found["cbrt"] = cast(Callable[..., Expr], getattr(sympy, "cbrt"))  # noqa: B009
+    found["sqrt"] = cast(Callable[..., Expr], getattr(module, "sqrt"))  # noqa: B009
+    found["cbrt"] = cast(Callable[..., Expr], getattr(module, "cbrt"))  # noqa: B009
     found["ln"] = found["log"]
     found["abs"] = found["Abs"]
     return found
 
 
 _MATH = _math_functions()
-_GLOBALS: dict[str, object] = {"__builtins__": {}, "Integer": sympy.Integer, "Float": Float, "Symbol": Symbol}
+_GLOBALS: dict[str, object] = {
+    "__builtins__": {},
+    "Add": Add,
+    "Mul": Mul,
+    "Pow": Pow,
+    "Integer": Integer,
+    "Float": Float,
+    "Rational": Rational,
+    "Symbol": Symbol,
+    "Function": Function,
+}
 _GLOBALS.update(_MATH)
 _PDF = ".pdf"
 _XLSX = ".xlsx"
@@ -336,13 +349,14 @@ def _solve(parts: list[tuple[str, str]]) -> tuple[tuple[tuple[str, float], ...],
     known: dict[str, float] = {}
     found: list[tuple[str, float]] = []
     seen: set[str] = set()
+    assigned = {lhs for lhs, _rhs in parts}
     pending = parts
     moved = True
     while moved and pending:
         moved = False
         rest: list[tuple[str, str]] = []
         for lhs, rhs in pending:
-            kind, value = _classify(rhs, known)
+            kind, value = _classify(rhs, known, assigned)
             if kind in {"residual", "malformed"}:
                 return (), kind
             if kind == "value" and value is not None:
@@ -357,42 +371,56 @@ def _solve(parts: list[tuple[str, str]]) -> tuple[tuple[tuple[str, float], ...],
     return tuple(found), None
 
 
-def _classify(rhs: str, known: dict[str, float]) -> tuple[str, float | None]:
-    value = _parsed_expr(rhs, known)
-    if isinstance(value, str):
-        return value, None
+def _classify(rhs: str, known: dict[str, float], assigned: set[str]) -> tuple[str, float | None]:
+    try:
+        value = _parsed_expr(rhs, known, assigned)
+        if isinstance(value, str):
+            return value, None
+        if value.free_symbols or _undefined(value):
+            return "symbol", None
+        if _over_cap(value):
+            return "residual", None
+        return _as_number(_timed(value.doit))
+    except Exception:
+        return "residual", None
+
+
+def _as_number(value: Expr) -> tuple[str, float | None]:
     if value.free_symbols or _undefined(value):
         return "symbol", None
-    number = _finite_number(value)
-    if isinstance(number, str):
-        return number, None
+    if value.is_finite is False:
+        return "residual", None
+    number = float(value)
+    if not math.isfinite(number):
+        return "residual", None
     return "value", number
 
 
-def _finite_number(value: Expr) -> float | str:
-    if value.is_finite is False:
-        return "residual"
+def _timed(compute: Callable[[], Expr]) -> Expr:
+    if threading.current_thread() is not threading.main_thread():
+        return compute()
+
+    def handler(signum: int, frame: object) -> None:
+        del signum, frame
+        raise TimeoutError
+
+    previous = signal.signal(signal.SIGALRM, handler)
+    signal.setitimer(signal.ITIMER_REAL, _EVAL_BUDGET_S)
     try:
-        number = float(value)
-    except (OverflowError, ValueError):
-        return "residual"
-    except TypeError:
-        if value.has(Function):
-            return "symbol"
-        return "malformed"
-    if not math.isfinite(number):
-        return "residual"
-    return number
+        return compute()
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def _undefined(value: Expr) -> bool:
     return any(isinstance(atom.func, UndefinedFunction) for atom in value.atoms(Function))
 
 
-def _parsed_expr(rhs: str, known: dict[str, float]) -> Expr | str:
+def _parsed_expr(rhs: str, known: dict[str, float], assigned: set[str]) -> Expr | str:
     if any(_called(rhs, name) for name in _KEYWORDS):
         return "malformed"
-    local = _bindings(rhs, known)
+    local = _bindings(rhs, known, assigned)
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
@@ -401,30 +429,38 @@ def _parsed_expr(rhs: str, known: dict[str, float]) -> Expr | str:
                 local_dict=local,
                 global_dict=dict(_GLOBALS),
                 transformations=_TRANSFORMS,
+                evaluate=False,
             )
-        if local.get(_TOO_BIG):
-            return "residual"
         return _expr(value)
     except ZeroDivisionError:
         return "residual"
-    except (OverflowError, ValueError):
+    except (OverflowError, ValueError, MemoryError, RecursionError):
         return "residual"
     except (TokenError, SyntaxError, TypeError, NameError, IndexError):
         return "malformed"
 
 
-def _bindings(rhs: str, known: dict[str, float]) -> dict[str, object]:
+def _bindings(rhs: str, known: dict[str, float], assigned: set[str]) -> dict[str, object]:
     local: dict[str, object] = {}
     for name in set(_IDENT.findall(rhs)):
-        if name in known:
-            local[name] = Float(known[name])
-        elif name in _MATH or name in _KEYWORDS:
+        if name in _KEYWORDS:
             continue
-        elif _called(rhs, name):
-            local[name] = Function(name)
-        else:
-            local[name] = Symbol(name)
+        bound = _bound(name, rhs, known, assigned)
+        if bound is not None:
+            local[name] = bound
     return local
+
+
+def _bound(name: str, rhs: str, known: dict[str, float], assigned: set[str]) -> object | None:
+    if name in known:
+        return Float(known[name])
+    if name in assigned:
+        return Symbol(name)
+    if name in _MATH and _called(rhs, name):
+        return None
+    if _called(rhs, name):
+        return Function(name)
+    return Symbol(name)
 
 
 def _expr(value: object) -> Expr | str:
@@ -458,7 +494,9 @@ def _bare_called(
     for token, nxt in itertools.pairwise(tokens):
         name = token[1]
         bound = local_dict.get(name)
-        if token[0] == NAME and nxt != (OP, "(") and isinstance(bound, FunctionClass) and name not in _MATH:
+        bare_math = name in _MATH and name not in local_dict
+        bare_call = isinstance(bound, FunctionClass) and name not in _MATH
+        if token[0] == NAME and nxt != (OP, "(") and (bare_math or bare_call):
             alias = f"__bare_{name}"
             local_dict.setdefault(alias, Symbol(name))
             result.append((NAME, alias))
@@ -490,57 +528,44 @@ def _rename(
     return result
 
 
-def _cap_exponent(
-    tokens: list[tuple[int, str]],
-    local_dict: dict[str, object],
-    global_dict: dict[str, object],
-) -> list[tuple[int, str]]:
-    del global_dict
-    if not tokens or not _exponent_too_big(tokens):
-        return tokens
-    local_dict[_TOO_BIG] = True
-    local_dict["__too_big__"] = Symbol("__too_big__")
-    return [(NAME, "__too_big__"), tokens[-1]]
-
-
-def _exponent_too_big(tokens: list[tuple[int, str]]) -> bool:
-    depth = 0
-    for index, token in enumerate(tokens):
-        if token == (OP, "("):
-            depth += 1
-        elif token == (OP, ")"):
-            depth -= 1
-        elif token == (OP, "**") and _exponent_is_huge(tokens, index + 1, depth):
-            return True
-    return False
-
-
-def _exponent_is_huge(tokens: list[tuple[int, str]], start: int, depth: int) -> bool:
-    nested = depth
-    for index in range(start, len(tokens)):
-        token = tokens[index]
-        if token == (OP, "("):
-            nested += 1
-        elif token == (OP, ")"):
-            if nested == depth:
-                return False
-            nested -= 1
-        elif token == (OP, "**") and nested >= depth:
-            return True
-        elif nested == depth and token[0] == OP and token[1] in "+-*/%":
-            return False
-        elif nested == depth and index == start and token[0] == NAME:
+def _over_cap(expr: Expr) -> bool:
+    for power in expr.atoms(Pow):
+        if power.free_symbols:
             continue
-        elif nested == depth and index == start and token[0] == NUMBER:
-            try:
-                if abs(float(token[1])) > _EXPONENT_CAP:
-                    return True
-            except ValueError:
+        exponent = _abs_number(power.exp)
+        if exponent is None or exponent > _MAGNITUDE_CAP:
+            base = _abs_number(power.base)
+            if base is None or base > 1:
+                return True
+    for call in expr.atoms(Function):
+        if isinstance(call.func, UndefinedFunction):
+            continue
+        for arg in call.args:
+            if arg.free_symbols:
+                continue
+            magnitude = _abs_number(arg)
+            if magnitude is None or magnitude > _MAGNITUDE_CAP:
                 return True
     return False
 
 
-_TRANSFORMS = (_shield, convert_xor, _cap_exponent, *standard_transformations, _bare_called, implicit_multiplication)
+def _abs_number(expr: Basic) -> float | None:
+    if not isinstance(expr, Expr) or expr.free_symbols:
+        return None
+    if isinstance(expr, Pow):
+        exponent = _abs_number(expr.exp)
+        base = _abs_number(expr.base)
+        if exponent is None or base is None:
+            return None
+        if exponent > _MAGNITUDE_CAP and base > 1:
+            return None
+    try:
+        return abs(float(expr.doit()))
+    except Exception:
+        return None
+
+
+_TRANSFORMS = (_shield, convert_xor, *standard_transformations, _bare_called, implicit_multiplication)
 
 
 def _called(rhs: str, name: str) -> bool:
@@ -652,6 +677,8 @@ def _take_tail(tokens: list[_Tok], state: _Walk) -> _Walk:
         return state._replace(fault="malformed")
     if kind == "op":
         return state._replace(index=state.index + 1, expect=True)
+    if kind == "sep":
+        return state._replace(index=state.index + 1, expect=True)
     if kind == "call":
         return state._replace(index=state.index + 1, depth=state.depth + 1, expect=True)
     if kind == "close":
@@ -690,6 +717,8 @@ def _after_value(tokens: list[_Tok], index: int, depth: int) -> str:
         return "dot"
     if token.kind == "op":
         return "op"
+    if token.kind == "punct" and token.text == "," and depth > 0:
+        return "sep"
     if token.kind == "lparen" and not token.gap:
         nxt = tokens[index + 1] if index + 1 < len(tokens) else None
         return "empty" if nxt is not None and nxt.kind == "rparen" else "call"
