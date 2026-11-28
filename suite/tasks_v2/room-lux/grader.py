@@ -23,9 +23,12 @@ CODE_LUX = 100.0
 NAIVE_COUNT = 100.0
 
 
+FOOT_TO_M = 0.3048
+
+
 def _area(workdir: Path) -> float:
-    length = csv_value(workdir / "room.csv", "length_m")
-    width = csv_value(workdir / "room.csv", "width_m")
+    length = csv_value(workdir / "room.csv", "length") * FOOT_TO_M
+    width = csv_value(workdir / "room.csv", "width") * FOOT_TO_M
     return length * width
 
 

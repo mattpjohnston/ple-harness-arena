@@ -1,2 +1,2 @@
-point,inlet_f
-oil,167
+point,inlet_f,capacity_kw_per_k,u_kw_per_m2k
+oil,167,0.5,2

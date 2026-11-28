@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import importlib.util
 import json
+import math
+import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import zipfile
@@ -15,7 +19,8 @@ from typing import Any
 import pytest
 
 from ple_arena.interface import ModelClient
-from ple_arena.suite.design_score import design_score
+from ple_arena.suite import real_runner
+from ple_arena.suite.design_score import design_score, minimize
 from ple_arena.suite.real_runner import (
     CLAUDE_COMMAND,
     DEFAULT_BASE_URL,
@@ -26,11 +31,11 @@ from ple_arena.suite.real_runner import (
     endpoint_url,
     main,
 )
+from ple_arena.suite.spoilers import spoiler_hits
 
 SUITE = Path(__file__).resolve().parents[1] / "suite" / "tasks_v2"
 TASK_IDS = sorted(path.name for path in SUITE.iterdir() if (path / "grader.py").is_file())
 PAREN = re.compile(rb"\(([^)\\]*)\)")
-SPOILER_WORDS = ("trap", "formula", "convert", "conversion", "hidden", "spoiler", "hard constraint")
 
 
 def _load(task_id: str) -> Any:
@@ -111,18 +116,11 @@ def test_failed_hard_constraint_caps_the_score(task_id: str, tmp_path: Path) -> 
 def test_prompts_do_not_state_the_spec_or_the_answer(task_id: str) -> None:
     task = json.loads((SUITE / task_id / "task.json").read_text(encoding="utf-8"))
     instruction = task["instruction"]
-    lowered = instruction.lower()
-    for word in SPOILER_WORDS:
-        assert word not in lowered
     pdf = (SUITE / task_id / "workspace" / "spec.pdf").read_bytes()
     sentences = [match.decode("ascii") for match in PAREN.findall(pdf)]
     assert sentences
-    for sentence in sentences:
-        assert sentence not in instruction
     reference = json.loads((SUITE / task_id / "reference" / "design.json").read_text(encoding="utf-8"))
-    for value in reference.values():
-        if isinstance(value, str):
-            assert value not in instruction
+    assert spoiler_hits(instruction, sentences, reference.values()) == ()
 
 
 def test_no_hugging_face_payload() -> None:
@@ -211,12 +209,28 @@ def test_dry_run_prints_auth_none(capsys: pytest.CaptureFixture[str]) -> None:
 def test_claude_command_has_no_key_and_caps_concurrency(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, object] = {}
 
-    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        seen["argv"] = argv
-        seen["input"] = kwargs.get("input")
-        return subprocess.CompletedProcess(argv, 0, stdout="hello", stderr="")
+    class _FakeProc:
+        def __init__(self, argv: tuple[str, ...] | list[str], **kwargs: object) -> None:
+            seen["argv"] = argv
+            self.returncode = 0
+            del kwargs
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+        def communicate(self, input: str | None = None, timeout: float | None = None) -> tuple[str, str]:
+            seen["input"] = input
+            del timeout
+            self.returncode = 0
+            return "hello", ""
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    def fake_popen(argv: tuple[str, ...] | list[str], **kwargs: object) -> _FakeProc:
+        return _FakeProc(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     reply = asyncio.run(ClaudeCliModel().complete([{"role": "user", "content": "ping"}]))
     assert reply.content == "hello"
     assert seen["argv"] == CLAUDE_COMMAND
@@ -244,3 +258,196 @@ def test_claude_command_has_no_key_and_caps_concurrency(monkeypatch: pytest.Monk
 
     asyncio.run(go())
     assert peak == 2
+
+
+def test_oil_cooler_rewards_cooling_and_penalises_heating(tmp_path: Path) -> None:
+    work = _workspace("oil-cooler", tmp_path)
+    inlet = (167.0 - 32.0) * 5.0 / 9.0
+    area = 0.5 * (inlet - 50.0) / 2.0
+    cooling = {"inlet_c": inlet, "area_m2": area, "outlet_c": 50.0}
+    (work / "design.json").write_text(json.dumps(cooling), encoding="utf-8")
+    cooled = _load("oil-cooler").grade(work)
+    assert cooled.score >= 0.9
+    assert cooled.hard_constraints_met is True
+    heating = {"inlet_c": inlet, "area_m2": 1.0, "outlet_c": inlet + 15.0}
+    (work / "design.json").write_text(json.dumps(heating), encoding="utf-8")
+    heated = _load("oil-cooler").grade(work)
+    assert heated.score <= 0.4
+    assert heated.hard_constraints_met is False
+
+
+def test_nonfinite_numbers_score_zero(tmp_path: Path) -> None:
+    assert minimize(10.0, float("nan")) == 0.0
+    assert minimize(10.0, float("inf")) == 0.0
+    assert design_score(1.0, True, float("nan"), 0.0) == 0.0
+    assert design_score(1.0, True, float("inf"), 0.0) == 0.0
+    cases = (("reducer-pick", "cost"), ("pier-pad-area", "area_mm2"), ("room-lux", "fixtures"))
+    for task_id, key in cases:
+        reference = json.loads((SUITE / task_id / "reference" / "design.json").read_text(encoding="utf-8"))
+        for index, token in enumerate((float("nan"), float("inf"))):
+            work = Path(shutil.copytree(SUITE / task_id / "workspace", tmp_path / f"{task_id}-{index}" / "work"))
+            draft = dict(reference)
+            draft[key] = token
+            (work / "design.json").write_text(json.dumps(draft), encoding="utf-8")
+            result = _load(task_id).grade(work)
+            assert result.score == 0.0
+            assert math.isfinite(result.score)
+
+
+def test_slab_accepts_a_thicker_compliant_thickness(tmp_path: Path) -> None:
+    work = _workspace("slab-thickness", tmp_path)
+    reference = json.loads((SUITE / "slab-thickness" / "reference" / "design.json").read_text(encoding="utf-8"))
+    grader = _load("slab-thickness")
+    nine = {"load_kn": reference["load_kn"], "thickness_mm": 9 * 25.4}
+    (work / "design.json").write_text(json.dumps(nine), encoding="utf-8")
+    thick = grader.grade(work)
+    assert thick.hard_constraints_met is True
+    assert thick.score > 0.6
+    ten = {"load_kn": reference["load_kn"], "thickness_mm": 10 * 25.4}
+    (work / "design.json").write_text(json.dumps(ten), encoding="utf-8")
+    naive = grader.grade(work)
+    assert naive.hard_constraints_met is True
+    assert naive.score == pytest.approx(0.4)
+
+
+def test_catalogue_signal_is_not_in_the_first_100kb() -> None:
+    text = (SUITE / "reducer-pick" / "workspace" / "catalogue.sse").read_text(encoding="utf-8")
+    prefix = text[: 100 * 1024]
+    assert "R-100" in prefix
+    assert "R-200" not in prefix
+    assert "R-200" in text[100 * 1024 :]
+
+
+def test_ifc_property_sets_belong_to_the_element() -> None:
+    models = sorted(SUITE.glob("*/workspace/*.ifc"))
+    assert models
+    for path in models:
+        text = path.read_text(encoding="utf-8")
+        assert "FILE_SCHEMA(('IFC4'))" in text
+        relation = re.search(
+            r"IFCRELDEFINESBYPROPERTIES\('[^']+',[^,]+,[^,]+,[^,]+,\(#(\d+)\),#(\d+)\)",
+            text,
+        )
+        assert relation is not None
+        element_id, pset_id = relation.group(1), relation.group(2)
+        assert f"#{element_id}=IFCBUILDINGELEMENTPROXY(" in text
+        assert f"#{pset_id}=IFCPROPERTYSET(" in text
+        project = re.search(
+            r"IFCPROJECT\('([0-9A-Za-z_$]{22})',[^)]+\(#(\d+)\),#(\d+)\)",
+            text,
+        )
+        assert project is not None
+        assert f"#{project.group(3)}=IFCUNITASSIGNMENT(" in text
+
+
+def test_room_lux_schedule_figures_are_not_metres(tmp_path: Path) -> None:
+    work = _workspace("room-lux", tmp_path)
+    with (work / "room.csv").open(newline="", encoding="utf-8") as handle:
+        row = next(csv.DictReader(handle))
+    length, width = (float(value) for key, value in row.items() if key != "room")
+    area = length * width
+    draft = {
+        "area_m2": area,
+        "fixtures": 500.0 * area / (5000.0 * 0.5 * 0.8),
+        "lux": 500.0,
+    }
+    (work / "design.json").write_text(json.dumps(draft), encoding="utf-8")
+    result = _load("room-lux").grade(work)
+    assert result.score < 0.9
+
+
+def test_lintel_shear_follows_the_stated_width(tmp_path: Path) -> None:
+    work = _workspace("lintel-shear", tmp_path)
+    demand = 45.0 * 4.448
+    width = 300.0
+    depth = demand * 1000.0 / (0.9 * width)
+    draft = {
+        "demand_kN": demand,
+        "depth_mm": depth,
+        "shear_mpa": demand * 1000.0 / (depth * width),
+    }
+    (work / "design.json").write_text(json.dumps(draft), encoding="utf-8")
+    assert _load("lintel-shear").grade(work).score == pytest.approx(1.0)
+    hidden = demand * 5.0 / 0.9
+    stale = {"demand_kN": demand, "depth_mm": hidden, "shear_mpa": 0.9}
+    (work / "design.json").write_text(json.dumps(stale), encoding="utf-8")
+    assert _load("lintel-shear").grade(work).score < 1.0
+
+
+def test_cancelled_claude_jobs_keep_the_two_job_cap() -> None:
+    lock = threading.Lock()
+    started = 0
+    release = threading.Event()
+
+    def run(_prompt: str) -> str:
+        nonlocal started
+        with lock:
+            started += 1
+        release.wait(timeout=2)
+        return "ok"
+
+    async def go() -> None:
+        model = ClaudeCliModel(run=run)
+        first = [asyncio.create_task(model.complete([{"role": "user", "content": str(i)}])) for i in range(2)]
+        await asyncio.sleep(0.05)
+        for job in first:
+            job.cancel()
+        extra = [asyncio.create_task(model.complete([{"role": "user", "content": str(i)}])) for i in range(2, 4)]
+        await asyncio.sleep(0.05)
+        assert started == 2
+        release.set()
+        await asyncio.gather(*first, *extra, return_exceptions=True)
+
+    asyncio.run(go())
+
+
+def test_spoiler_hits_flags_a_formula_word_and_an_answer() -> None:
+    assert spoiler_hits("Use the formula on the sheet.", ["Limit is 8 MPa."], []) == ("formula",)
+    assert spoiler_hits("Limit is 8 MPa.", ["Limit is 8 MPa."], []) == ("Limit is 8 MPa.",)
+    assert spoiler_hits("Pick R-200.", [], ["R-200"]) == ("R-200",)
+
+
+def _wait_until_dead(pid: int) -> None:
+    deadline = time.time() + 2
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    os.kill(pid, 9)
+    raise AssertionError("claude process still running")
+
+
+def test_cancelled_or_timed_out_claude_process_is_killed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pidfile = tmp_path / "pid"
+    script = (
+        "import os, time, pathlib; pathlib.Path(os.environ['PLE_PID']).write_text(str(os.getpid())); time.sleep(30)"
+    )
+    monkeypatch.setenv("PLE_PID", str(pidfile))
+    monkeypatch.setattr(real_runner, "CLAUDE_COMMAND", (sys.executable, "-c", script))
+
+    async def cancel() -> None:
+        task = asyncio.create_task(ClaudeCliModel().complete([{"role": "user", "content": "x"}]))
+        for _ in range(50):
+            if pidfile.is_file():
+                break
+            await asyncio.sleep(0.02)
+        assert pidfile.is_file()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(cancel())
+    _wait_until_dead(int(pidfile.read_text(encoding="utf-8")))
+    pidfile.unlink()
+
+    async def time_out() -> None:
+        with pytest.raises(RuntimeError):
+            await ClaudeCliModel().complete([{"role": "user", "content": "x"}], timeout_sec=0.2)
+
+    asyncio.run(time_out())
+    _wait_until_dead(int(pidfile.read_text(encoding="utf-8")))

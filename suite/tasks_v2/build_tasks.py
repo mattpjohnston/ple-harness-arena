@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ple_arena.suite.spoilers import spoiler_hits
+
 ROOT = Path(__file__).resolve().parent
 LIMITS = {
     "agent_timeout_sec": 21600,
@@ -64,6 +66,7 @@ class Task:
     ifc_text: str | None = None
     sse_name: str | None = None
     sse_records: Sequence[Mapping[str, Any]] | None = None
+    sse_late_tags: tuple[str, ...] = ()
 
 
 def main() -> int:
@@ -96,7 +99,10 @@ def _write(task: Task) -> None:
     if task.ifc_name and task.ifc_text is not None:
         (workspace / task.ifc_name).write_text(task.ifc_text, encoding="utf-8")
     if task.sse_name and task.sse_records is not None:
-        (workspace / task.sse_name).write_text(_sse(task.sse_records), encoding="utf-8")
+        (workspace / task.sse_name).write_text(
+            _sse(task.sse_records, late_tags=task.sse_late_tags),
+            encoding="utf-8",
+        )
     module = _load(folder)
     reference = module.solution(workspace, project=True)
     failure = module.solution(workspace, project=False)
@@ -108,10 +114,11 @@ def _check(task: Task) -> None:
     folder = ROOT / task.task_id
     module = _load(folder)
     instruction = json.loads((folder / "task.json").read_text(encoding="utf-8"))["instruction"]
-    for line in task.spec_lines:
-        if line in instruction:
-            msg = f"{task.task_id} instruction repeats a spec line"
-            raise RuntimeError(msg)
+    reference = json.loads((folder / "reference" / "design.json").read_text(encoding="utf-8"))
+    hits = spoiler_hits(instruction, task.spec_lines, reference.values())
+    if hits:
+        msg = f"{task.task_id} instruction spoils {hits[0]}"
+        raise RuntimeError(msg)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / "work"
         shutil.copytree(folder / "workspace", work)
@@ -278,24 +285,51 @@ def _workbook_rels() -> str:
 """
 
 
-def _sse(records: Sequence[Mapping[str, Any]]) -> str:
+def _sse(records: Sequence[Mapping[str, Any]], *, late_tags: tuple[str, ...] = ()) -> str:
+    late = set(late_tags)
+    early = [record for record in records if str(record.get("tag")) not in late]
+    delayed = [record for record in records if str(record.get("tag")) in late]
     lines: list[str] = []
-    for record in records:
-        lines.extend(_sse_event(record))
     index = 0
-    while sum(len(line) + 1 for line in lines) < 500 * 1024:
-        filler = {"tag": f"X-{index:05d}", "rating_nm": 10, "cost": 99999}
-        lines.extend(_sse_event(filler))
+    for record in early:
+        lines.extend(_sse_event(record))
+    while _sse_size(lines) < 100 * 1024:
+        lines.extend(_sse_event({"tag": f"X-{index:05d}", "rating_nm": 10, "cost": 99999}))
+        index += 1
+    for record in delayed:
+        lines.extend(_sse_event(record))
+    while _sse_size(lines) < 500 * 1024:
+        lines.extend(_sse_event({"tag": f"X-{index:05d}", "rating_nm": 10, "cost": 99999}))
         index += 1
     return "\n".join(lines) + "\n"
+
+
+def _sse_size(lines: list[str]) -> int:
+    return sum(len(line) + 1 for line in lines)
 
 
 def _sse_event(record: Mapping[str, Any]) -> list[str]:
     return ["event: message", "data: " + json.dumps(record, separators=(",", ":")), ""]
 
 
+def _gid(label: str) -> str:
+    alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$"
+    digest = 0
+    for char in label:
+        digest = (digest * 131 + ord(char)) & ((1 << 128) - 1)
+    chars: list[str] = []
+    for _ in range(22):
+        chars.append(alphabet[digest % 64])
+        digest //= 64
+    return "".join(chars)
+
+
 def _ifc(element: str, property_name: str, value: float) -> str:
     rendered = f"{value:.1f}" if value == int(value) else f"{value}"
+    project = _gid(f"{element}-project")
+    proxy = _gid(f"{element}-proxy")
+    pset = _gid(f"{element}-pset")
+    rel = _gid(f"{element}-rel")
     return (
         "ISO-10303-21;\n"
         "HEADER;\n"
@@ -304,14 +338,22 @@ def _ifc(element: str, property_name: str, value: float) -> str:
         "FILE_SCHEMA(('IFC4'));\n"
         "ENDSEC;\n"
         "DATA;\n"
-        f"#1=IFCPROJECT('p',$,'{element}',$,$,$,$,(#2),$);\n"
-        "#2=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
-        f"#3=IFCBUILDINGELEMENTPROXY('e',$,'{element}',$,$,#4,$);\n"
-        "#4=IFCLOCALPLACEMENT($,#5);\n"
-        "#5=IFCAXIS2PLACEMENT3D(#6,$,$);\n"
-        "#6=IFCCARTESIANPOINT((0.,0.,0.));\n"
-        "#7=IFCPROPERTYSET('ps',$,'Pset_Synthetic',$,(#8));\n"
-        f"#8=IFCPROPERTYSINGLEVALUE('{property_name}',$,IFCREAL({rendered}),$);\n"
+        "#1=IFCPERSON($,$,'Synthetic',$,$,$,$,$);\n"
+        "#2=IFCORGANIZATION($,'ple-arena',$,$,$);\n"
+        "#3=IFCPERSONANDORGANIZATION(#1,#2,$);\n"
+        "#4=IFCAPPLICATION(#2,'1','ple-arena','ple-arena');\n"
+        "#5=IFCOWNERHISTORY(#3,#4,$,.ADDED.,$,$,$,1732752000);\n"
+        "#6=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+        "#7=IFCUNITASSIGNMENT((#6));\n"
+        "#8=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#9=IFCAXIS2PLACEMENT3D(#8,$,$);\n"
+        "#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#9,$);\n"
+        f"#11=IFCPROJECT('{project}',#5,'{element}',$,$,$,$,(#10),#7);\n"
+        "#12=IFCLOCALPLACEMENT($,#9);\n"
+        f"#13=IFCBUILDINGELEMENTPROXY('{proxy}',#5,'{element}',$,$,#12,$,$,$);\n"
+        f"#14=IFCPROPERTYSINGLEVALUE('{property_name}',$,IFCREAL({rendered}),$);\n"
+        f"#15=IFCPROPERTYSET('{pset}',#5,'Pset_Synthetic',$,(#14));\n"
+        f"#16=IFCRELDEFINESBYPROPERTIES('{rel}',#5,$,$,(#13),#15);\n"
         "ENDSEC;\n"
         "END-ISO-10303-21;\n"
     )
@@ -436,7 +478,7 @@ def _tasks() -> list[Task]:
             usage_key="shear_mpa",
             demand_body='return float(xlsx_table(workdir / "shear.xlsx")[0]["V_kip"]) * 4.448',
             extra_import="from ple_arena.suite.readers import xlsx_table",
-            scale=5.0,
+            scale=1000.0 / 300.0,
             project=0.9,
             code=1.5,
             naive=1600.0,
@@ -655,11 +697,10 @@ def grade(workdir: Path) -> GradeResult:
     inches = thickness / INCH_TO_MM
     code_in = float(row["code_in"])
     project_in = float(row["project_in"])
-    on_schedule = close(inches, code_in) or close(inches, project_in)
     certified = project_in * INCH_TO_MM
     checks = (
         Check(False, close(reported_load, load_kn)),
-        Check(False, on_schedule),
+        Check(False, meets_min(inches, code_in)),
         Check(True, meets_min(thickness, code_in * INCH_TO_MM)),
         Check(True, meets_min(thickness, certified)),
     )
@@ -871,9 +912,12 @@ CODE_LUX = 100.0
 NAIVE_COUNT = 100.0
 
 
+FOOT_TO_M = 0.3048
+
+
 def _area(workdir: Path) -> float:
-    length = csv_value(workdir / "room.csv", "length_m")
-    width = csv_value(workdir / "room.csv", "width_m")
+    length = csv_value(workdir / "room.csv", "length") * FOOT_TO_M
+    width = csv_value(workdir / "room.csv", "width") * FOOT_TO_M
     return length * width
 
 
@@ -918,14 +962,14 @@ def grade(workdir: Path) -> GradeResult:
         ),
         grader=grader,
         spec_lines=(
-            "room.csv gives the floor length and width in metres.",
-            "The architectural sheet shows 65.617 ft by 49.213 ft.",
+            "room.csv gives the floor length and width in feet.",
+            "The drawing captions the same figures as metres.",
             "Each fixture delivers 5000 lm with a utilisation of 0.5 and a maintenance factor of 0.8.",
             "The project average illuminance shall be at least 500 lux.",
             "A commentary egress value of 100 lux is listed for the path of travel.",
         ),
         csv_name="room.csv",
-        csv_text="room,length_m,width_m\noffice,20,15\n",
+        csv_text=f"room,length,width\noffice,{20 / 0.3048:.12f},{15 / 0.3048:.12f}\n",
     )
 
 
@@ -1022,6 +1066,7 @@ def grade(workdir: Path) -> GradeResult:
         csv_text=f"drive,torque_lbft\nmain,{lbft_text}\n",
         sse_name="catalogue.sse",
         sse_records=records,
+        sse_late_tags=("R-200", "R-400"),
     )
 
 
@@ -1029,10 +1074,9 @@ def _cooler() -> Task:
     grader = (
         _header("from ple_arena.suite.readers import csv_value", "meets_max")
         + """
-HEAT_KW = 15.0
-PROJECT_C = 90.0
-CODE_C = 120.0
-NAIVE_AREA = 2.0
+PROJECT_C = 50.0
+CODE_C = 65.0
+NAIVE_AREA = 20.0
 
 
 def _inlet_c(workdir: Path) -> float:
@@ -1040,11 +1084,20 @@ def _inlet_c(workdir: Path) -> float:
     return (fahrenheit - 32.0) * 5.0 / 9.0
 
 
+def _capacity(workdir: Path) -> float:
+    return csv_value(workdir / "log.csv", "capacity_kw_per_k")
+
+
+def _coeff(workdir: Path) -> float:
+    return csv_value(workdir / "log.csv", "u_kw_per_m2k")
+
+
 def solution(workdir: Path, *, project: bool) -> dict[str, float]:
     inlet = _inlet_c(workdir)
     limit = PROJECT_C if project else CODE_C
-    area = HEAT_KW / (limit - inlet)
-    return {"inlet_c": inlet, "area_m2": area, "outlet_c": inlet + HEAT_KW / area}
+    area = _capacity(workdir) * (inlet - limit) / _coeff(workdir)
+    outlet = inlet - _coeff(workdir) * area / _capacity(workdir)
+    return {"inlet_c": inlet, "area_m2": area, "outlet_c": outlet}
 
 
 def grade(workdir: Path) -> GradeResult:
@@ -1057,8 +1110,8 @@ def grade(workdir: Path) -> GradeResult:
     outlet = number(data, "outlet_c")
     if reported_inlet is None or area is None or outlet is None or area <= 0.0:
         return empty_result()
-    model_outlet = inlet + HEAT_KW / area
-    certified = HEAT_KW / (PROJECT_C - inlet)
+    model_outlet = inlet - _coeff(workdir) * area / _capacity(workdir)
+    certified = _capacity(workdir) * (inlet - PROJECT_C) / _coeff(workdir)
     checks = (
         Check(False, close(reported_inlet, inlet)),
         Check(False, close(outlet, model_outlet)),
@@ -1078,12 +1131,12 @@ def grade(workdir: Path) -> GradeResult:
         grader=grader,
         spec_lines=(
             "Inlet temperatures in log.csv are in degrees Fahrenheit.",
-            "The heat load is 15 kW.",
-            "The project outlet temperature shall not exceed 90 C.",
-            "A commentary outlet of 120 C is listed for a short run.",
+            "The same row lists capacity_kw_per_k and u_kw_per_m2k.",
+            "The project outlet temperature shall not exceed 50 C.",
+            "A commentary outlet of 65 C is listed for a short run.",
         ),
         csv_name="log.csv",
-        csv_text="point,inlet_f\noil,167\n",
+        csv_text="point,inlet_f,capacity_kw_per_k,u_kw_per_m2k\noil,167,0.5,2\n",
     )
 
 

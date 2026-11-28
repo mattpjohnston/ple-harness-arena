@@ -9,14 +9,14 @@ endobj
 << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
 endobj
 4 0 obj
-<< /Length 412 >>
+<< /Length 405 >>
 stream
 BT
 /F1 11 Tf
 72 740 Td
-(room.csv gives the floor length and width in metres.) Tj
+(room.csv gives the floor length and width in feet.) Tj
 0 -16 Td
-(The architectural sheet shows 65.617 ft by 49.213 ft.) Tj
+(The drawing captions the same figures as metres.) Tj
 0 -16 Td
 (Each fixture delivers 5000 lm with a utilisation of 0.5 and a maintenance factor of 0.8.) Tj
 0 -16 Td
@@ -36,8 +36,8 @@ xref
 0000000058 00000 n 
 0000000115 00000 n 
 0000000241 00000 n 
-0000000704 00000 n 
+0000000697 00000 n 
 trailer << /Size 6 /Root 1 0 R >>
 startxref
-774
+767
 %%EOF

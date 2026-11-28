@@ -15,7 +15,7 @@ from ple_arena.suite.design_score import (
 )
 from ple_arena.suite.readers import xlsx_table
 
-SCALE = 5.0
+SCALE = 3.3333333333333335
 PROJECT = 0.9
 CODE = 1.5
 NAIVE = 1600.0

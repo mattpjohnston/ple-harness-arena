@@ -5,6 +5,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -92,42 +93,72 @@ class LocalQwenModel:
         return _parse_reply(body, self.model)
 
 
-def _claude_run(prompt: str) -> str:
-    completed = subprocess.run(
+class _Child:
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen[str] | None = None
+        self._lock = threading.Lock()
+        self._drop = False
+
+    def attach(self, proc: subprocess.Popen[str]) -> None:
+        with self._lock:
+            self._proc = proc
+            drop = self._drop
+        if drop:
+            proc.kill()
+
+    def kill(self) -> None:
+        with self._lock:
+            self._drop = True
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._proc = None
+
+
+def _spawn(prompt: str, timeout: float, child: _Child) -> str:
+    proc = subprocess.Popen(
         CLAUDE_COMMAND,
-        input=prompt,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        capture_output=True,
-        check=False,
     )
-    if completed.returncode != 0:
-        detail = completed.stderr.strip() or "claude exited"
+    child.attach(proc)
+    try:
+        stdout, stderr = proc.communicate(input=prompt, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        _stdout, _stderr = proc.communicate()
+        msg = "claude timed out"
+        raise RuntimeError(msg) from None
+    finally:
+        child.clear()
+    if proc.returncode != 0:
+        detail = stderr.strip() or "claude exited"
         msg = f"claude failed: {detail}"
         raise RuntimeError(msg)
-    return completed.stdout
+    return stdout
 
 
-class _JobGate:
-    def __init__(self) -> None:
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._slots: asyncio.Semaphore | None = None
-
-    def slots(self) -> asyncio.Semaphore:
-        loop = asyncio.get_running_loop()
-        if self._slots is None or self._loop is not loop:
-            self._slots = asyncio.Semaphore(MAX_CLAUDE_JOBS)
-            self._loop = loop
-        return self._slots
+_JOBS = threading.Semaphore(MAX_CLAUDE_JOBS)
 
 
-_GATE = _JobGate()
+def _limited(func: Callable[[], str]) -> str:
+    _JOBS.acquire()
+    try:
+        return func()
+    finally:
+        _JOBS.release()
 
 
 class ClaudeCliModel:
     """One `claude -p` job per completion, at most two at a time."""
 
     def __init__(self, run: CliRun | None = None) -> None:
-        self._run = run or _claude_run
+        self._run = run
 
     async def complete(
         self,
@@ -135,10 +166,23 @@ class ClaudeCliModel:
         tools: list[dict[str, Any]] | None = None,
         **options: Any,
     ) -> ModelReply:
-        del tools, options
+        del tools
+        timeout = float(options.get("timeout_sec", 120))
         prompt = transcript(messages)
-        async with _GATE.slots():
-            text = await asyncio.to_thread(self._run, prompt)
+        runner = self._run
+        child = _Child()
+
+        def work() -> str:
+            if runner is None:
+                return _spawn(prompt, timeout, child)
+            return runner(prompt)
+
+        task = asyncio.ensure_future(asyncio.to_thread(_limited, work))
+        try:
+            text = await task
+        except asyncio.CancelledError:
+            child.kill()
+            raise
         return ModelReply(content=text, model="claude-cli")
 
 

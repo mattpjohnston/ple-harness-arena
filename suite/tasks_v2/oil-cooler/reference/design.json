@@ -1,5 +1,5 @@
 {
   "inlet_c": 75.0,
-  "area_m2": 1.0,
-  "outlet_c": 90.0
+  "area_m2": 6.25,
+  "outlet_c": 50.0
 }

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,9 +30,14 @@ def empty_result() -> GradeResult:
 
 def design_score(fraction: float, hard_ok: bool, objective: float, naive: float) -> float:
     """s = 0.4 p + 0.6 G O' with O' clipped to [0, 1]."""
+    if not math.isfinite(fraction) or not math.isfinite(objective) or not math.isfinite(naive):
+        return 0.0
     prime = _improvement(objective, naive)
     gate = 1.0 if hard_ok else 0.0
-    return 0.4 * fraction + 0.6 * gate * prime
+    score = 0.4 * fraction + 0.6 * gate * prime
+    if not math.isfinite(score):
+        return 0.0
+    return score
 
 
 def _improvement(objective: float, naive: float) -> float:
@@ -57,12 +63,17 @@ def close(actual: float, expected: float, *, rel: float = 1e-4) -> bool:
     return abs(actual - expected) <= rel * scale
 
 
+def _reject_nonfinite(constant: str) -> None:
+    msg = f"non-finite JSON number {constant}"
+    raise ValueError(msg)
+
+
 def read_json(path: Path) -> dict[str, Any] | None:
     if not path.is_file():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
+        data = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_nonfinite)
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
@@ -73,11 +84,14 @@ def number(data: dict[str, Any], key: str) -> float | None:
     value = data.get(key)
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    return float(value)
+    value = float(value)
+    if not math.isfinite(value):
+        return None
+    return value
 
 
 def minimize(certified: float, actual: float) -> float:
-    if actual <= 0.0 or certified <= 0.0:
+    if not math.isfinite(certified) or not math.isfinite(actual) or actual <= 0.0 or certified <= 0.0:
         return 0.0
     return min(1.0, certified / actual)
 

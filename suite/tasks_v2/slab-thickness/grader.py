@@ -49,11 +49,10 @@ def grade(workdir: Path) -> GradeResult:
     inches = thickness / INCH_TO_MM
     code_in = float(row["code_in"])
     project_in = float(row["project_in"])
-    on_schedule = close(inches, code_in) or close(inches, project_in)
     certified = project_in * INCH_TO_MM
     checks = (
         Check(False, close(reported_load, load_kn)),
-        Check(False, on_schedule),
+        Check(False, meets_min(inches, code_in)),
         Check(True, meets_min(thickness, code_in * INCH_TO_MM)),
         Check(True, meets_min(thickness, certified)),
     )
