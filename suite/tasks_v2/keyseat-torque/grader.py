@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from pathlib import Path
 
 from ple_arena.suite.design_score import (
@@ -19,6 +20,7 @@ from ple_arena.suite.readers import csv_value
 LBFT_TO_NM = 1.355817948
 PROJECT_MPA = 40.0
 CODE_MPA = 80.0
+_MAX_CUBABLE_DIAMETER_MM = sys.float_info.max ** (1.0 / 3.0)
 
 
 def _torque_nm(workdir: Path) -> float:
@@ -51,6 +53,8 @@ def grade(workdir: Path) -> GradeResult:
     diameter = number(data, "diameter_mm")
     shear = number(data, "shear_mpa")
     if reported_torque is None or diameter is None or shear is None or diameter <= 0.0:
+        return empty_result()
+    if diameter > _MAX_CUBABLE_DIAMETER_MM or math.pi * diameter**3 == 0.0:
         return empty_result()
     model_shear = _shear(torque_nm, diameter)
     certified = _diameter(torque_nm, PROJECT_MPA)

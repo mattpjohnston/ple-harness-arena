@@ -53,7 +53,7 @@ def grade(workdir: Path) -> GradeResult:
     certified = _frame(shaft_kw, PROJECT_SPARE)
     checks = (
         Check(False, close(reported_shaft, shaft_kw)),
-        Check(False, on_list),
+        Check(True, on_list),
         Check(True, meets_min(frame, shaft_kw * CODE_SPARE)),
         Check(True, meets_min(frame, shaft_kw * PROJECT_SPARE)),
     )
