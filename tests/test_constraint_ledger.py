@@ -5,7 +5,17 @@ from typing import Any
 
 from ple_arena.harnesses.constraint_ledger import HARNESS, ConstraintLedgerHarness
 from ple_arena.harnesses.constraint_ledger.harness import MAX_TURNS
-from ple_arena.interface import Harness, HttpResult, Limits, McpServer, ModelReply, TaskMessage, ToolCall
+from ple_arena.harnesses.constraint_ledger.tools import TOOL_BUDGET, openai_tool, prune_tools
+from ple_arena.interface import (
+    Harness,
+    HttpResult,
+    Limits,
+    McpServer,
+    ModelReply,
+    Outcome,
+    TaskMessage,
+    ToolCall,
+)
 from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
 
 _ACCEPT = "application/json, text/event-stream"
@@ -190,6 +200,93 @@ def test_unit_token_must_appear_in_the_deliverable(tmp_path: Path) -> None:
     assert outcome.error == "G=0; refused done"
     assert any("pdf=pass" in line and "units=fail" in line for line in bridge.logs)
     assert all(not line.startswith("sealed ") for line in bridge.logs)
+
+
+def test_failed_gate_and_rollback_reach_the_next_turn(tmp_path: Path) -> None:
+    task = make_task(PDF_INSTRUCTION)
+    bridge = LocalBridge(tmp_path, task)
+    good = valid_pdf("0.70").decode("ascii")
+    replies = (
+        ModelReply(content=None, tool_calls=(write_pdf(good),)),
+        ModelReply(content=None, tool_calls=(write_pdf("not a pdf"), finish_call())),
+        ModelReply(content=None, tool_calls=(finish_call(),)),
+    )
+    model = ScriptedModel(replies)
+    outcome = asyncio.run(HARNESS.run(task, bridge, model, FakeClock()))
+    assert outcome.error is None
+    seen = "\n".join(str(message.get("content") or "") for message in model.calls[2] if message.get("role") == "tool")
+    assert "g=0" in seen
+    assert "pdf=fail" in seen
+    assert "rollback" in seen
+    assert "refused done" in seen
+
+
+def test_large_catalogue_is_trimmed_below_the_budget() -> None:
+    tools: list[dict[str, Any]] = []
+    while len(json.dumps(tools).encode()) < 500_000:
+        tools.append(openai_tool(f"t{len(tools)}", "x" * 400, {"type": "object", "properties": {}}))
+    raw = len(json.dumps(tools).encode())
+    kept = prune_tools(tools)
+    size = len(json.dumps(kept).encode())
+    assert raw >= 500_000
+    assert TOOL_BUDGET <= 500_000 // 4
+    assert size <= TOOL_BUDGET
+    assert size * 4 <= raw
+
+
+def test_raised_model_complete_does_not_crash_the_run(tmp_path: Path) -> None:
+    task = make_task(PDF_INSTRUCTION)
+    good = valid_pdf("0.40").decode("ascii")
+
+    class RetryThenFinish:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            **options: Any,
+        ) -> ModelReply:
+            del messages, tools, options
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("provider down")
+            if self.calls == 2:
+                return ModelReply(content=None, tool_calls=(write_pdf(good),))
+            return ModelReply(content=None, tool_calls=(finish_call(),))
+
+    retry_dir = tmp_path / "retry"
+    retry_dir.mkdir()
+    retry = RetryThenFinish()
+    retried = asyncio.run(HARNESS.run(task, LocalBridge(retry_dir, task), retry, FakeClock()))
+    assert isinstance(retried, Outcome)
+    assert retried.error is None
+    assert (tmp_path / "retry" / "report.pdf").read_bytes() == valid_pdf("0.40")
+
+    class SealThenFail:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            **options: Any,
+        ) -> ModelReply:
+            del messages, tools, options
+            self.calls += 1
+            if self.calls == 1:
+                return ModelReply(content=None, tool_calls=(write_pdf(good),))
+            raise RuntimeError("provider down")
+
+    kept_dir = tmp_path / "kept"
+    kept_dir.mkdir()
+    sealed = SealThenFail()
+    kept = asyncio.run(HARNESS.run(task, LocalBridge(kept_dir, task), sealed, FakeClock()))
+    assert isinstance(kept, Outcome)
+    assert kept.error is None
+    assert (tmp_path / "kept" / "report.pdf").read_bytes() == valid_pdf("0.40")
 
 
 def test_sympy_rejects_a_value_outside_tolerance(tmp_path: Path) -> None:
