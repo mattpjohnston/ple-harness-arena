@@ -302,9 +302,14 @@ async def _call_remote(bridge: Bridge, spec: _Remote, name: str, args: dict[str,
 
 async def _read_text(bridge: Bridge, args: dict[str, Any]) -> str:
     path = args.get("path")
-    if not isinstance(path, str):
-        return "missing"
-    data = await bridge.read_file(path)
+    if not isinstance(path, str) or not _text_ok(path):
+        await bridge.log("cost rejected read")
+        return "rejected"
+    try:
+        data = await bridge.read_file(path)
+    except (OSError, UnicodeError, ValueError):
+        await bridge.log("cost rejected read")
+        return "rejected"
     if data is None:
         return "missing"
     return data.decode("utf-8", errors="replace")
@@ -312,9 +317,14 @@ async def _read_text(bridge: Bridge, args: dict[str, Any]) -> str:
 
 async def _exec_text(bridge: Bridge, args: dict[str, Any]) -> str:
     command = args.get("command")
-    if not isinstance(command, str):
-        return "missing"
-    result = await bridge.exec(command)
+    if not isinstance(command, str) or not _text_ok(command):
+        await bridge.log("cost rejected exec")
+        return "rejected"
+    try:
+        result = await bridge.exec(command)
+    except (OSError, UnicodeError, ValueError):
+        await bridge.log("cost rejected exec")
+        return "rejected"
     return result.output
 
 

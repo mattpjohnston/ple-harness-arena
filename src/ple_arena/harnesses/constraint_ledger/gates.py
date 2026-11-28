@@ -10,12 +10,16 @@ import zlib
 from dataclasses import dataclass
 from tokenize import TokenError
 
+from sympy import Symbol
 from sympy.parsing.sympy_parser import parse_expr
 
 from ple_arena.harnesses.constraint_ledger.ledger import Ledger
 
 _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
-_EQUATION = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*((?:[^\n.]|\.(?=\d))+)")
+_ATOM = rf"(?:{_NUMBER}|[A-Za-z_][A-Za-z0-9_]*)"
+_OP = r"(?://|\*\*|[%+\-*/])"
+_EQUATION = re.compile(rf"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*({_ATOM}(?:\s*{_OP}\s*{_ATOM})*)")
+_ZERO_DIV = re.compile(r"(?://|%)\s*[+-]?0+(?:\.0+)?(?!\d)")
 _PDF = ".pdf"
 _XLSX = ".xlsx"
 _DOCX = ".docx"
@@ -57,7 +61,7 @@ def evaluate(
         units(files, required, ledger),
         sympy(files, required, ledger, instruction),
     )
-    g = 1 if all(item.passed for item in verdicts) else 0
+    g = 1 if required and all(item.passed for item in verdicts) else 0
     return GateReport(verdicts=verdicts, g=g)
 
 
@@ -147,7 +151,9 @@ def sympy(
     ledger: Ledger,
     instruction: str,
 ) -> GateVerdict:
-    equations = _equations(instruction)
+    equations, residual = _equations(instruction)
+    if residual:
+        return GateVerdict("sympy", False, "residual")
     if not equations:
         return GateVerdict("sympy", True, "none")
     tolerance = _tolerance(ledger)
@@ -265,23 +271,30 @@ def _has_token(text: str, token: str) -> bool:
     return re.search(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", text) is not None
 
 
-def _equations(instruction: str) -> tuple[tuple[str, float], ...]:
+def _equations(instruction: str) -> tuple[tuple[tuple[str, float], ...], bool]:
     found: list[tuple[str, float]] = []
     seen: set[str] = set()
     for match in _EQUATION.finditer(instruction):
         lhs = match.group(1)
         rhs = match.group(2).strip().rstrip(";,")
-        value = _number(rhs)
+        if _ZERO_DIV.search(rhs):
+            return (), True
+        try:
+            value = _number(rhs)
+        except ZeroDivisionError:
+            return (), True
         if value is None or lhs in seen:
             continue
         seen.add(lhs)
         found.append((lhs, value))
-    return tuple(found)
+    return tuple(found), False
 
 
 def _number(rhs: str) -> float | None:
+    names = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", rhs)
+    local = {name: Symbol(name) for name in names}
     try:
-        value = parse_expr(rhs)
+        value = parse_expr(rhs, local_dict=local)
         return float(value)
     except (TokenError, SyntaxError, TypeError, ValueError):
         return None

@@ -412,6 +412,76 @@ def test_objectiveless_task_can_finish_and_bullets_parse(tmp_path: Path) -> None
     assert (tmp_path / "note.md").read_text() == "hello"
 
 
+def test_equation_stops_before_trailing_words_and_zero_division_is_a_failure() -> None:
+    trailed = "sigma = 1000/2 MPa, then keep going.\n"
+    ledger = parse_ledger(trailed, Limits())
+    wrong = evaluate(
+        {"/app/report.pdf": pdf_bytes("sigma = 1\n")},
+        ("/app/report.pdf",),
+        ledger,
+        trailed,
+    )
+    assert any(item.name == "sympy" and not item.passed for item in wrong.verdicts)
+    scoped = "E_eff=0.5*E\n"
+    euler = evaluate(
+        {"/app/report.pdf": pdf_bytes("E_eff = 1\n")},
+        ("/app/report.pdf",),
+        parse_ledger(scoped, Limits()),
+        scoped,
+    )
+    assert any(item.name == "sympy" and item.passed for item in euler.verdicts)
+    for bad in ("sigma = 1//0\n", "sigma = 1%0\n"):
+        report = evaluate(
+            {"/app/report.pdf": pdf_bytes("sigma = 0\n")},
+            ("/app/report.pdf",),
+            parse_ledger(bad, Limits()),
+            bad,
+        )
+        assert any(item.name == "sympy" and not item.passed and item.detail == "residual" for item in report.verdicts)
+
+
+def test_one_line_write_parses_and_empty_finish_is_an_error(tmp_path: Path) -> None:
+    assert parse_deliverables("Compute sigma = 1000/2. Write /app/report.pdf.", "/app") == ("/app/report.pdf",)
+    assert parse_deliverables("Please write /app/report.pdf.", "/app") == ("/app/report.pdf",)
+    assert parse_deliverables("- Write:\n- /app/note.md\n", "/app") == ("/app/note.md",)
+    task = TaskMessage(instruction="Do the work.", limits=Limits(agent_timeout_sec=21600))
+    bridge = LocalBridge(tmp_path, task)
+    outcome = asyncio.run(HARNESS.run(task, bridge, scripted(ModelReply(None, (finish_call(),))), FakeClock()))
+    assert outcome.error == "G=0; refused done"
+    assert all(not line.startswith("sealed ") for line in bridge.logs)
+
+
+def test_bad_read_and_exec_paths_do_not_crash(tmp_path: Path) -> None:
+    task = task_for("Write /app/note.md.")
+    scratch = tmp_path / "work"
+    scratch.mkdir()
+    calls = (
+        ToolCall("r", "read_file", json.dumps({"path": "/app/a\x00.md"})),
+        ToolCall("e", "exec", json.dumps({"command": "cat a\x00.md"})),
+        ToolCall("s", "read_file", '{"path": "/app/\ud800.md"}'),
+        ToolCall("x", "exec", '{"command": "echo \ud800"}'),
+    )
+    bridge = LocalBridge(scratch, task)
+    outcome = asyncio.run(HARNESS.run(task, bridge, scripted(ModelReply(None, calls)), FakeClock()))
+    assert outcome.error == "G=0; refused done"
+    assert "cost rejected read" in bridge.logs
+    assert "cost rejected exec" in bridge.logs
+
+
+def test_nested_parent_symlink_cannot_escape(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "link").symlink_to(outside)
+    task = task_for("Write /app/link/nested/note.md.")
+    bridge = _FollowSymlink(scratch, task)
+    reply = ModelReply(None, (write_call("/app/link/nested/note.md", "escaped"), finish_call()))
+    asyncio.run(HARNESS.run(task, bridge, scripted(reply), FakeClock()))
+    assert not (outside / "nested" / "note.md").exists()
+    assert list(outside.rglob("*")) == []
+
+
 def _assert_gate(tmp_path: Path, name: str, data: bytes, instruction: str, gate: str) -> None:
     task = TaskMessage(instruction=instruction, limits=Limits(agent_timeout_sec=21600))
     bridge = LocalBridge(tmp_path / name, task)
@@ -419,6 +489,16 @@ def _assert_gate(tmp_path: Path, name: str, data: bytes, instruction: str, gate:
     outcome = asyncio.run(HARNESS.run(task, bridge, scripted(ModelReply(None, (finish_call(),))), FakeClock()))
     assert outcome.error == "G=0; refused done"
     assert any(f"{gate}=fail" in line and "g=0" in line for line in bridge.logs)
+
+
+class _FollowSymlink(LocalBridge):
+    async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
+        relative = path.removeprefix("/app").lstrip("/")
+        target = self.workdir / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("ab" if append else "wb") as handle:
+            handle.write(content)
+        return True
 
 
 class _LieRestore(LocalBridge):

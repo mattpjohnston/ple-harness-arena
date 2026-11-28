@@ -53,7 +53,7 @@ _BUDGET = re.compile(
     re.IGNORECASE,
 )
 _WRITE_LINE = re.compile(
-    r"(?i)^[ \t]*(?:[-*+][ \t]*)?(?:write|deliver|save|produce|output|submit|create)\b[ \t]*:?[ \t]*(.*)$"
+    r"(?i)(?<![\w])(?:[-*+][ \t]*)?(?:write|deliver|save|produce|output|submit|create)\b[ \t]*:?[ \t]*(.*)$"
 )
 _BULLET = re.compile(r"^[ \t]*[-*+][ \t]+\S")
 _PATH = re.compile(r"(?i)(?<![\w])((?:/)?(?:[\w.-]+/)*[\w.-]+\.(?:pdf|xlsx|docx|ifc|pptx|md|csv|json|txt))(?![\w])")
@@ -136,7 +136,7 @@ def parse_deliverables(instruction: str, workdir: str) -> tuple[str, ...]:
     found: list[str] = []
     index = 0
     while index < len(lines):
-        match = _WRITE_LINE.match(lines[index])
+        match = _WRITE_LINE.search(lines[index])
         if match is None:
             index += 1
             continue

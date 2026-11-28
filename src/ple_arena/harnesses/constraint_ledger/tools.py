@@ -137,13 +137,17 @@ async def destination_confined(bridge: Bridge, path: str, *, workdir: str | None
         "reject() { echo no; exit 0; }; "
         f"p={shlex.quote(absolute)}; r={shlex.quote(relative)}; "
         'if test -L "$p" || test -L "$r"; then reject; fi; '
-        'root=$(readlink -f .); dir=$(dirname -- "$r"); '
+        'root=$(readlink -f .); dir="$r"; '
+        'while [ "$dir" != "." ] && [ "$dir" != "/" ]; do '
         'if test -L "$dir"; then reject; fi; '
-        'if test -d "$dir"; then '
-        'real=$(readlink -f -- "$dir"); '
-        'case "$real" in "$root"|"$root"/*) ;; *) reject ;; esac; '
-        "fi; "
-        "echo yes"
+        'next=$(dirname -- "$dir"); '
+        'if [ "$next" = "$dir" ]; then break; fi; '
+        "dir=$next; done; "
+        'probe="$r"; '
+        'while [ ! -e "$probe" ] && [ "$probe" != "." ] && [ "$probe" != "/" ]; do '
+        'probe=$(dirname -- "$probe"); done; '
+        'real=$(readlink -f -- "$probe"); '
+        'case "$real" in "$root"|"$root"/*) echo yes ;; *) echo no ;; esac'
     )
     result = await bridge.exec(command)
     return result.exit_code == 0 and result.output.strip() == "yes"
