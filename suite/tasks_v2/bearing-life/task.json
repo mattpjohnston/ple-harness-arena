@@ -1,0 +1,15 @@
+{
+  "id": "bearing-life",
+  "discipline": "mechanical",
+  "instruction": "Select a bearing from the bearing table and the project specification. The workspace holds the project documents. Write /app/design.json with load_n, bearing, rating_n and cost.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "design.json"
+  ],
+  "grading": "design"
+}

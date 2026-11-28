@@ -52,15 +52,15 @@ def _workspace(task_id: str, tmp_path: Path) -> Path:
     return Path(shutil.copytree(SUITE / task_id / "workspace", tmp_path / "work"))
 
 
-def test_sixteen_tasks_four_per_discipline() -> None:
-    assert len(TASK_IDS) == 16
+def test_task_counts_by_discipline() -> None:
+    assert len(TASK_IDS) == 21
     counts: dict[str, int] = {}
     for task_id in TASK_IDS:
         payload = json.loads((SUITE / task_id / "task.json").read_text(encoding="utf-8"))
         assert payload["id"] == task_id
         assert payload["grading"] == "design"
         counts[payload["discipline"]] = counts.get(payload["discipline"], 0) + 1
-    assert counts == {"civil": 4, "electrical": 4, "mechanical": 4, "structural": 4}
+    assert counts == {"civil": 5, "electrical": 5, "mechanical": 6, "structural": 5}
 
 
 def test_workspaces_include_pdf_xlsx_ifc_csv_and_a_500kb_sse() -> None:
@@ -553,7 +553,7 @@ def test_rounded_answers_and_underscore_names_leak(tmp_path: Path) -> None:
             _plant_leak(folder, "filename", token)
             assert any(hit.startswith("filename ") for hit in task_leaks(folder)), token
             seen += 1
-    assert seen == 47
+    assert seen == 66
 
 
 def test_leaked_answer_is_caught_in_a_file_name_comment_and_task_json(tmp_path: Path) -> None:
@@ -619,3 +619,43 @@ def test_cancelled_or_timed_out_claude_process_is_killed(
 
     asyncio.run(time_out())
     _wait_until_dead(int(pidfile.read_text(encoding="utf-8")))
+
+
+# Field edits for the five tasks added after the original sixteen.
+# stranger: a catalogue id that is not on the sheet, with the reference numbers left in place.
+# extreme: a finite value that overflows or underflows the task's arithmetic.
+_ADDED_CASES = {
+    "beam-section": ("section", "W999", "sx_mm3", 1e-308),
+    "pipe-head": ("diameter_mm", 175.0, "diameter_mm", 1e200),
+    "fit-clearance": ("fit", "LT9", "min_mm", 1e-308),
+    "service-amp": ("breaker_a", 55.0, "breaker_a", 1e-308),
+    "bearing-life": ("bearing", "R999", "rating_n", 1e200),
+}
+
+
+@pytest.mark.parametrize("task_id", sorted(_ADDED_CASES))
+def test_added_grader_passes_rejects_stranger_and_extreme(task_id: str, tmp_path: Path) -> None:
+    stranger_key, stranger_value, extreme_key, extreme_value = _ADDED_CASES[task_id]
+    work = _workspace(task_id, tmp_path)
+    grader = _load(task_id)
+    reference = json.loads((SUITE / task_id / "reference" / "design.json").read_text(encoding="utf-8"))
+
+    (work / "design.json").write_text(json.dumps(reference), encoding="utf-8")
+    passed = grader.grade(work)
+    assert passed.score == 1.0
+    assert passed.hard_constraints_met is True
+
+    stranger = dict(reference)
+    stranger[stranger_key] = stranger_value
+    (work / "design.json").write_text(json.dumps(stranger), encoding="utf-8")
+    rejected = grader.grade(work)
+    assert rejected.hard_constraints_met is False
+    assert rejected.score == pytest.approx(0.1)
+    assert rejected.score <= 0.4
+
+    extreme = dict(reference)
+    extreme[extreme_key] = extreme_value
+    (work / "design.json").write_text(json.dumps(extreme), encoding="utf-8")
+    survived = grader.grade(work)
+    assert survived.hard_constraints_met is False
+    assert survived.score == 0.0

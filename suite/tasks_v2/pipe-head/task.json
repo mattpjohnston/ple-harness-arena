@@ -1,0 +1,15 @@
+{
+  "id": "pipe-head",
+  "discipline": "civil",
+  "instruction": "Select a pipe from the pipe table and the project specification. The workspace holds the project documents. Write /app/design.json with flow_m3_s, diameter_mm and head_m.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "design.json"
+  ],
+  "grading": "design"
+}

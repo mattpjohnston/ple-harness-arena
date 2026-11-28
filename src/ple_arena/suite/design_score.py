@@ -109,3 +109,44 @@ def meets_max(actual: float, limit: float) -> bool:
 
 def meets_min(actual: float, minimum: float) -> bool:
     return actual + _pad(minimum) >= minimum
+
+
+def _finite(value: float) -> float | None:
+    if not math.isfinite(value):
+        return None
+    return value
+
+
+def safe_div(numerator: float, denominator: float) -> float | None:
+    """Divide, or return None when the result is undefined or not finite."""
+    if not math.isfinite(numerator) or not math.isfinite(denominator) or denominator == 0.0:
+        return None
+    try:
+        value = numerator / denominator
+    except (OverflowError, ZeroDivisionError, ArithmeticError, ValueError):
+        return None
+    return _finite(value)
+
+
+def safe_mul(left: float, right: float) -> float | None:
+    """Multiply, or return None when the result is not finite."""
+    if not math.isfinite(left) or not math.isfinite(right):
+        return None
+    try:
+        value = left * right
+    except (OverflowError, ArithmeticError, ValueError):
+        return None
+    return _finite(value)
+
+
+def safe_pow(base: float, exponent: float) -> float | None:
+    """Raise `base` to `exponent`, or return None when that is undefined or not finite."""
+    if not math.isfinite(base) or not math.isfinite(exponent) or base < 0.0:
+        return None
+    if base == 0.0 and exponent < 0.0:
+        return None
+    try:
+        value = base**exponent
+    except (OverflowError, ZeroDivisionError, ArithmeticError, ValueError):
+        return None
+    return _finite(value)
