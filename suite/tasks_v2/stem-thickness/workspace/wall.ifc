@@ -1,0 +1,17 @@
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('Synthetic wall'),'2;1');
+FILE_NAME('wall.ifc','2026-11-28T00:00:00',(''),(''),'ple-arena','','');
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#1=IFCPROJECT('p',$,'wall',$,$,$,$,(#2),$);
+#2=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#3=IFCBUILDINGELEMENTPROXY('e',$,'wall',$,$,#4,$);
+#4=IFCLOCALPLACEMENT($,#5);
+#5=IFCAXIS2PLACEMENT3D(#6,$,$);
+#6=IFCCARTESIANPOINT((0.,0.,0.));
+#7=IFCPROPERTYSET('ps',$,'Pset_Synthetic',$,(#8));
+#8=IFCPROPERTYSINGLEVALUE('StoreyHeightFt',$,IFCREAL(12.0),$);
+ENDSEC;
+END-ISO-10303-21;

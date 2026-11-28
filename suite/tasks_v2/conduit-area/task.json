@@ -1,0 +1,15 @@
+{
+  "id": "conduit-area",
+  "discipline": "electrical",
+  "instruction": "Size the conduit internal area from the cable schedule and the project specification. The workspace holds the project documents. Write /app/design.json with cable_mm2, conduit_mm2 and fill.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "design.json"
+  ],
+  "grading": "design"
+}
