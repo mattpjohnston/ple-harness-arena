@@ -1,0 +1,21 @@
+{
+  "run_id": "ledger_adaptive-scripted",
+  "harness": "ledger_adaptive",
+  "commit": "163d535c5e029b89c3577c1f92a6d5f5cfb87883",
+  "model": "scripted",
+  "tasks": [
+    {
+      "id": "ledger-adaptive-plateau",
+      "score": 0.5,
+      "hard_constraints_met": true,
+      "seconds": 0.0,
+      "first_valid_deliverable_sec": 0.0,
+      "input_tokens": 24,
+      "output_tokens": 12,
+      "error": null,
+      "turns_used": 3,
+      "tool_bytes_forwarded": 3045
+    }
+  ],
+  "mean_score": 0.5
+}
