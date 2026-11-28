@@ -4,17 +4,26 @@ from __future__ import annotations
 
 import io
 import itertools
+import math
 import re
+import warnings
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
-from tokenize import NUMBER, OP, TokenError
-from typing import NamedTuple
+from tokenize import NAME, NUMBER, OP, TokenError
+from typing import NamedTuple, cast
 
-from sympy import Abs, Expr, Float, Symbol, cos, exp, log, sin, sqrt, tan
-from sympy.parsing.sympy_parser import convert_xor, parse_expr
+import sympy
+from sympy import Expr, Float, Function, Symbol
+from sympy.core.function import FunctionClass, UndefinedFunction
+from sympy.parsing.sympy_parser import (
+    convert_xor,
+    implicit_multiplication,
+    parse_expr,
+    standard_transformations,
+)
 
 from ple_arena.harnesses.constraint_ledger.ledger import Ledger
 
@@ -22,15 +31,44 @@ _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 _UNUM = re.compile(r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 _LHS = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=")
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_MATH: dict[str, Callable[..., Expr]] = {
-    "sin": sin,
-    "cos": cos,
-    "tan": tan,
-    "exp": exp,
-    "log": log,
-    "sqrt": sqrt,
-    "Abs": Abs,
+_NOT_MATH = {
+    "Function",
+    "WildFunction",
+    "And",
+    "Or",
+    "Not",
+    "Xor",
+    "Nand",
+    "Nor",
+    "Implies",
+    "Equivalent",
+    "ITE",
 }
+_HELPERS = {"Integer", "Float", "Rational", "Symbol", "Function", "Pow", "Number"}
+_KEYWORDS = {"True", "False", "None"}
+_TOO_BIG = "\x00too_big"
+_EXPONENT_CAP = 10_000
+
+
+def _math_functions() -> dict[str, Callable[..., Expr]]:
+    found: dict[str, Callable[..., Expr]] = {}
+    exported = cast(tuple[str, ...], getattr(sympy, "__all__"))  # noqa: B009
+    for name in exported:
+        if name in _NOT_MATH or name.endswith("Transform"):
+            continue
+        obj = getattr(sympy, name, None)
+        if isinstance(obj, FunctionClass):
+            found[name] = obj
+    found["sqrt"] = cast(Callable[..., Expr], getattr(sympy, "sqrt"))  # noqa: B009
+    found["cbrt"] = cast(Callable[..., Expr], getattr(sympy, "cbrt"))  # noqa: B009
+    found["ln"] = found["log"]
+    found["abs"] = found["Abs"]
+    return found
+
+
+_MATH = _math_functions()
+_GLOBALS: dict[str, object] = {"__builtins__": {}, "Integer": sympy.Integer, "Float": Float, "Symbol": Symbol}
+_GLOBALS.update(_MATH)
 _PDF = ".pdf"
 _XLSX = ".xlsx"
 _DOCX = ".docx"
@@ -323,50 +361,70 @@ def _classify(rhs: str, known: dict[str, float]) -> tuple[str, float | None]:
     value = _parsed_expr(rhs, known)
     if isinstance(value, str):
         return value, None
-    if value.free_symbols:
+    if value.free_symbols or _undefined(value):
         return "symbol", None
-    if value.is_finite is not True:
-        return "residual", None
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return "malformed", None
+    number = _finite_number(value)
+    if isinstance(number, str):
+        return number, None
     return "value", number
 
 
-def _parsed_expr(rhs: str, known: dict[str, float]) -> Expr | str:
-    local: dict[str, object] = {}
-    for name in set(_IDENT.findall(rhs)):
-        local[name] = _binding(name, rhs, known)
+def _finite_number(value: Expr) -> float | str:
+    if value.is_finite is False:
+        return "residual"
     try:
-        value = parse_expr(
-            rhs,
-            local_dict=local,
-            global_dict={"__builtins__": {}},
-            transformations=_TRANSFORMS,
-        )
+        number = float(value)
+    except (OverflowError, ValueError):
+        return "residual"
+    except TypeError:
+        if value.has(Function):
+            return "symbol"
+        return "malformed"
+    if not math.isfinite(number):
+        return "residual"
+    return number
+
+
+def _undefined(value: Expr) -> bool:
+    return any(isinstance(atom.func, UndefinedFunction) for atom in value.atoms(Function))
+
+
+def _parsed_expr(rhs: str, known: dict[str, float]) -> Expr | str:
+    if any(_called(rhs, name) for name in _KEYWORDS):
+        return "malformed"
+    local = _bindings(rhs, known)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            value = parse_expr(
+                rhs,
+                local_dict=local,
+                global_dict=dict(_GLOBALS),
+                transformations=_TRANSFORMS,
+            )
+        if local.get(_TOO_BIG):
+            return "residual"
+        return _expr(value)
     except ZeroDivisionError:
         return "residual"
-    except (TokenError, SyntaxError, TypeError, ValueError, NameError, IndexError):
+    except (OverflowError, ValueError):
+        return "residual"
+    except (TokenError, SyntaxError, TypeError, NameError, IndexError):
         return "malformed"
-    return _expr(value)
 
 
-def _binding(name: str, rhs: str, known: dict[str, float]) -> object:
-    if name in known:
-        return Float(known[name])
-    if not _called(rhs, name):
-        return Symbol(name)
-    if name in _MATH:
-        return _MATH[name]
-    return _unknown(name)
-
-
-def _unknown(name: str) -> Callable[..., Symbol]:
-    def call(*_args: object) -> Symbol:
-        return Symbol(name)
-
-    return call
+def _bindings(rhs: str, known: dict[str, float]) -> dict[str, object]:
+    local: dict[str, object] = {}
+    for name in set(_IDENT.findall(rhs)):
+        if name in known:
+            local[name] = Float(known[name])
+        elif name in _MATH or name in _KEYWORDS:
+            continue
+        elif _called(rhs, name):
+            local[name] = Function(name)
+        else:
+            local[name] = Symbol(name)
+    return local
 
 
 def _expr(value: object) -> Expr | str:
@@ -379,23 +437,110 @@ def _expr(value: object) -> Expr | str:
     return value
 
 
-def _juxtapose(
+def _shield(
     tokens: list[tuple[int, str]],
     local_dict: dict[str, object],
     global_dict: dict[str, object],
 ) -> list[tuple[int, str]]:
-    del local_dict, global_dict
+    del global_dict
+    return _rename(tokens, local_dict, _HELPERS)
+
+
+def _bare_called(
+    tokens: list[tuple[int, str]],
+    local_dict: dict[str, object],
+    global_dict: dict[str, object],
+) -> list[tuple[int, str]]:
+    del global_dict
     result: list[tuple[int, str]] = []
+    if not tokens:
+        return tokens
     for token, nxt in itertools.pairwise(tokens):
-        result.append(token)
-        if nxt == (OP, "(") and (token[0] == NUMBER or token == (OP, ")")):
-            result.append((OP, "*"))
-    if tokens:
-        result.append(tokens[-1])
+        name = token[1]
+        bound = local_dict.get(name)
+        if token[0] == NAME and nxt != (OP, "(") and isinstance(bound, FunctionClass) and name not in _MATH:
+            alias = f"__bare_{name}"
+            local_dict.setdefault(alias, Symbol(name))
+            result.append((NAME, alias))
+        else:
+            result.append(token)
+    result.append(tokens[-1])
     return result
 
 
-_TRANSFORMS = (convert_xor, _juxtapose)
+def _rename(
+    tokens: list[tuple[int, str]],
+    local_dict: dict[str, object],
+    names: set[str],
+) -> list[tuple[int, str]]:
+    result: list[tuple[int, str]] = []
+    if not tokens:
+        return tokens
+    for token, nxt in itertools.pairwise(tokens):
+        if token[0] == NAME and token[1] in names:
+            alias = f"__call_{token[1]}" if nxt == (OP, "(") else f"__bare_{token[1]}"
+            if nxt == (OP, "("):
+                local_dict[alias] = Function(alias)
+            else:
+                local_dict.setdefault(alias, Symbol(token[1]))
+            result.append((NAME, alias))
+        else:
+            result.append(token)
+    result.append(tokens[-1])
+    return result
+
+
+def _cap_exponent(
+    tokens: list[tuple[int, str]],
+    local_dict: dict[str, object],
+    global_dict: dict[str, object],
+) -> list[tuple[int, str]]:
+    del global_dict
+    if not tokens or not _exponent_too_big(tokens):
+        return tokens
+    local_dict[_TOO_BIG] = True
+    local_dict["__too_big__"] = Symbol("__too_big__")
+    return [(NAME, "__too_big__"), tokens[-1]]
+
+
+def _exponent_too_big(tokens: list[tuple[int, str]]) -> bool:
+    depth = 0
+    for index, token in enumerate(tokens):
+        if token == (OP, "("):
+            depth += 1
+        elif token == (OP, ")"):
+            depth -= 1
+        elif token == (OP, "**") and _exponent_is_huge(tokens, index + 1, depth):
+            return True
+    return False
+
+
+def _exponent_is_huge(tokens: list[tuple[int, str]], start: int, depth: int) -> bool:
+    nested = depth
+    for index in range(start, len(tokens)):
+        token = tokens[index]
+        if token == (OP, "("):
+            nested += 1
+        elif token == (OP, ")"):
+            if nested == depth:
+                return False
+            nested -= 1
+        elif token == (OP, "**") and nested >= depth:
+            return True
+        elif nested == depth and token[0] == OP and token[1] in "+-*/%":
+            return False
+        elif nested == depth and index == start and token[0] == NAME:
+            continue
+        elif nested == depth and index == start and token[0] == NUMBER:
+            try:
+                if abs(float(token[1])) > _EXPONENT_CAP:
+                    return True
+            except ValueError:
+                return True
+    return False
+
+
+_TRANSFORMS = (_shield, convert_xor, _cap_exponent, *standard_transformations, _bare_called, implicit_multiplication)
 
 
 def _called(rhs: str, name: str) -> bool:
