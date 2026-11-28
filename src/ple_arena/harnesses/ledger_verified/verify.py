@@ -443,6 +443,7 @@ _CHARTSHEET_PART = re.compile(r"xl/chartsheets/(?:chart)?sheet\d+\.xml\Z")
 _NOTE_FILES = (("word/footnotes.xml", "footnote"), ("word/endnotes.xml", "endnote"))
 _SHAPE_TAGS = frozenset({"sp", "graphicframe"})
 _TITLE_TYPES = frozenset({"title", "ctrtitle"})
+_CONTENT_TYPES = frozenset({"obj", "body"})
 _HF_KINDS = frozenset({"dt", "ftr", "hdr", "sldnum"})
 _HF_OFF = frozenset({"0", "false", "off"})
 
@@ -646,22 +647,32 @@ def _static_shapes(
     return "\n".join(lines)
 
 
-def _hf_visible(master: bytes | None, layout: bytes | None, slide: bytes) -> dict[str, bool]:
-    visible = dict.fromkeys(_HF_KINDS, True)
-    for data in (master, layout, slide):
-        if data is None:
+def _hf_level(data: bytes | None) -> dict[str, bool] | None:
+    if data is None:
+        return None
+    root = _try_xml(data)
+    if root is None:
+        return None
+    found: dict[str, bool] | None = None
+    for node in root.iter():
+        if _local(node.tag) != "hf":
             continue
-        root = _try_xml(data)
-        if root is None:
-            continue
-        for node in root.iter():
-            if _local(node.tag) != "hf":
+        flags = dict.fromkeys(_HF_KINDS, True)
+        for kind in _HF_KINDS:
+            raw = _attr(node, kind)
+            if raw is None:
                 continue
-            for kind in _HF_KINDS:
-                raw = _attr(node, kind)
-                if raw is None:
-                    continue
-                visible[kind] = raw.strip().lower() not in _HF_OFF
+            flags[kind] = raw.strip().lower() not in _HF_OFF
+        found = flags
+    return found
+
+
+def _hf_visible(master: bytes | None, layout: bytes | None, slide: bytes) -> dict[str, bool]:
+    visible = dict.fromkeys(_HF_KINDS, False)
+    for data in (master, layout, slide):
+        flags = _hf_level(data)
+        if flags is not None:
+            visible = flags
     return visible
 
 
@@ -683,10 +694,10 @@ def _ph_identity(node: ElementTree.Element) -> tuple[str, str]:
     raw = (_attr(node, "type") or "").lower()
     if raw in _TITLE_TYPES:
         kind = "title"
-    elif raw:
-        kind = raw
-    else:
+    elif not raw or raw in _CONTENT_TYPES:
         kind = "obj"
+    else:
+        kind = raw
     return (kind, _canonical_idx(_attr(node, "idx")))
 
 
