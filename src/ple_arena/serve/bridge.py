@@ -118,7 +118,7 @@ class ProtocolBridge:
 
     async def log(self, text: str) -> None:
         self.logs.append(text)
-        await self._send(oneway_frame("log", {"text": text}), survive_cancel=True)
+        await self._emit(oneway_frame("log", {"text": text}), survive_cancel=True)
 
     async def usage(self, model: str | None, input_tokens: int, output_tokens: int, cache_read_tokens: int = 0) -> None:
         try:
@@ -133,13 +133,18 @@ class ProtocolBridge:
             )
         except ProtocolError:
             return
-        await self._send(frame, survive_cancel=True)
+        await self._emit(frame, survive_cancel=True)
 
     async def send_outcome(self, final_message: str, error: str | None) -> None:
         if error is not None:
-            await self._send(oneway_frame("error", {"message": error}))
+            await self._emit(oneway_frame("error", {"message": error}))
             return
-        await self._send(oneway_frame("done", {"final_message": final_message}))
+        await self._emit(oneway_frame("done", {"final_message": final_message}))
+
+    async def _emit(self, frame: str, *, survive_cancel: bool = False) -> None:
+        _delivered, caller_cancelled = await self._send(frame, survive_cancel=survive_cancel)
+        if caller_cancelled:
+            raise asyncio.CancelledError
 
     async def _request(self, kind: str, fields: dict[str, object]) -> dict[str, object]:
         if self.cancelled:
