@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import io
 import json
+import time
 import warnings
 import zipfile
 import zlib
@@ -9,7 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from ple_arena.harnesses.constraint_ledger import HARNESS, ConstraintLedgerHarness
-from ple_arena.harnesses.constraint_ledger.gates import evaluate
+from ple_arena.harnesses.constraint_ledger.gates import _math_functions, evaluate
+from ple_arena.harnesses.constraint_ledger.gates import sympy as sympy_gate
 from ple_arena.harnesses.constraint_ledger.harness import MAX_TURNS
 from ple_arena.harnesses.constraint_ledger.ledger import parse_deliverables, parse_ledger
 from ple_arena.harnesses.constraint_ledger.tools import openai_tool, prune_tools
@@ -656,6 +658,90 @@ def test_real_math_functions_gate_numerically(tmp_path: Path) -> None:
     assert not any(issubclass(item.category, SyntaxWarning) for item in caught)
     assert _finish(tmp_path / "right", "y=ln(1)\nWrite /app/report.pdf.", "y = 0\n").error is None
     assert _finish(tmp_path / "wrong", "y=ln(1)\nWrite /app/report.pdf.", "y = 99\n").error is not None
+
+
+def test_allowlisted_calls_cannot_crash(tmp_path: Path) -> None:
+    for instruction in ("y=lerchphi(1)\n", "y=lerchphi(1,2)\n", "y=lerchphi(1,2,3,4)\n"):
+        _assert_sympy(instruction, "y = 1\n", passed=False, detail="residual")
+    _assert_sympy("y=lerchphi(1,2,3)\n", "y = 0.394934\n", passed=True)
+    _assert_sympy("y=gamma(4)\n", "y = 6\n", passed=True)
+    assert _finish(tmp_path / "crash", "y=lerchphi(1)\nWrite /app/report.pdf.", "y = 1\n").error is not None
+    assert _finish(tmp_path / "ok", "y=gamma(4)\nWrite /app/report.pdf.", "y = 6\n").error is None
+
+
+def test_small_nested_powers_evaluate_and_huge_ones_do_not(tmp_path: Path) -> None:
+    _assert_sympy("x=2^3^2\n", "x = 512\n", passed=True)
+    _assert_sympy("x=2**3**2\n", "x = 512\n", passed=True)
+    _assert_sympy("x=10^2^2\n", "x = 10000\n", passed=True)
+    _assert_sympy("x=2^(3^2)\n", "x = 512\n", passed=True)
+    _assert_sympy("x=2^0.5^2\n", "x = 1.189207\n", passed=True)
+    _assert_sympy("x=2^3^2\n", "x = 64\n", passed=False)
+    _assert_sympy("x=9**9**9\n", "x = 1\n", passed=False, detail="residual")
+    assert _finish(tmp_path, "x=2^3^2\nWrite /app/report.pdf.", "x = 512\n").error is None
+
+
+def test_bare_allowlisted_names_are_variables(tmp_path: Path) -> None:
+    _assert_sympy("y=2*gamma\ngamma=9.81\n", "gamma = 9.81\ny = 19.62\n", passed=True)
+    _assert_sympy("y=2*gamma\ngamma=9.81\n", "gamma = 9.81\ny = 2\n", passed=False)
+    _assert_sympy("F=gamma*V\ngamma=9.81\nV=2\n", "gamma = 9.81\nV = 2\nF = 19.62\n", passed=True)
+    for name, value in (("beta", "2"), ("zeta", "3"), ("re", "4"), ("sign", "5")):
+        _assert_sympy(f"y=2*{name}\n{name}={value}\n", f"{name} = {value}\ny = {2 * float(value)}\n", passed=True)
+    _assert_sympy("y=gamma(4)\n", "y = 6\n", passed=True)
+    assert _finish(tmp_path, "y=2*gamma\ngamma=9.81\nWrite /app/report.pdf.", "gamma = 9.81\ny = 19.62\n").error is None
+
+
+def test_assigned_names_are_not_math_functions(tmp_path: Path) -> None:
+    _assert_sympy("y=gamma(3)\ngamma=9.81\n", "gamma = 9.81\ny = 2\n", passed=False)
+    _assert_sympy("y=gamma(3)\ngamma=9.81\n", "gamma = 9.81\ny = 29.43\n", passed=True)
+    _assert_sympy("y=sign(3)*2\nsign=4\n", "sign = 4\ny = 2\n", passed=False)
+    _assert_sympy("y=sign(3)*2\nsign=4\n", "sign = 4\ny = 24\n", passed=True)
+    _assert_sympy("y=gamma(4)\n", "y = 6\n", passed=True)
+    sealed = _finish(
+        tmp_path / "var",
+        "y=gamma(3)\ngamma=9.81\nWrite /app/report.pdf.",
+        "gamma = 9.81\ny = 29.43\n",
+    )
+    assert sealed.error is None
+    assert _finish(tmp_path / "fn", "y=gamma(4)\nWrite /app/report.pdf.", "y = 6\n").error is None
+
+
+def test_large_arguments_stay_residual_and_unit_bases_seal(tmp_path: Path) -> None:
+    huge = (
+        "y=7**(100000000)\n",
+        "y=factorial(10**7)\n",
+        "y=gamma(10**8)\n",
+        "y=fibonacci(10**9)\n",
+        "y=bell(10**5)\n",
+        "y=zeta(10**9)\n",
+        "y=bernoulli(1e10)\n",
+        "y=genocchi(1e10)\n",
+    )
+    worst = 0.0
+    for instruction in huge:
+        started = time.perf_counter()
+        _assert_sympy(instruction, "y = 1\n", passed=False, detail="residual")
+        worst = max(worst, time.perf_counter() - started)
+    assert worst < 2
+    _assert_sympy("y=1**100000\n", "y = 1\n", passed=True)
+    _assert_sympy("y=0.5**20000\n", "y = 0\n", passed=True)
+    _assert_sympy("y=factorial(4)\n", "y = 24\n", passed=True)
+    assert _finish(tmp_path / "one", "y=1**100000\nWrite /app/report.pdf.", "y = 1\n").error is None
+    assert _finish(tmp_path / "huge", "y=factorial(10**7)\nWrite /app/report.pdf.", "y = 1\n").error is not None
+
+
+def test_multi_argument_functions_gate(tmp_path: Path) -> None:
+    _assert_sympy("y=binomial(5,2)\n", "y = 10\n", passed=True)
+    _assert_sympy("y=binomial(5,2)\n", "y = 1\n", passed=False)
+    _assert_sympy("y=Max(1,2)\n", "y = 2\n", passed=True)
+    _assert_sympy("y=atan2(1,1)\n", "y = 0.785398\n", passed=True)
+    _assert_sympy("y=log(8,2)\n", "y = 3\n", passed=True)
+    assert _finish(tmp_path, "y=binomial(5,2)\nWrite /app/report.pdf.", "y = 10\n").error is None
+
+
+def test_math_table_ignores_the_gate_named_sympy() -> None:
+    assert sympy_gate.__name__ == "sympy"
+    assert float(_math_functions()["gamma"](4)) == 6
+    _assert_sympy("y=gamma(4)\n", "y = 6\n", passed=True)
 
 
 def test_boolean_rhs_is_refused_without_crashing(tmp_path: Path) -> None:
