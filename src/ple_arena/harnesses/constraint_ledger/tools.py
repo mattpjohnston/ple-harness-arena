@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -108,6 +109,9 @@ def mcp_tools_from_body(body: bytes) -> list[dict[str, Any]]:
 async def stage_wheels(bridge: Bridge, source: Path, dest: str = _WHEELS, chunk: int = 8_000_000) -> None:
     size = max(1, chunk)
     for target, data in _wheel_files(source, dest):
+        if not await destination_confined(bridge, target):
+            await bridge.log(f"wheel stage failed {target}")
+            continue
         current = await bridge.read_file(target)
         if current == data:
             continue
@@ -125,6 +129,33 @@ def _wheel_files(source: Path, dest: str) -> tuple[tuple[str, bytes], ...]:
             continue
         chosen.append((f"{root}/{wheel.name}", wheel.read_bytes()))
     return tuple(chosen)
+
+
+async def destination_confined(bridge: Bridge, path: str, *, workdir: str | None = None) -> bool:
+    absolute, relative = _probe_paths(path, workdir)
+    command = (
+        "reject() { echo no; exit 0; }; "
+        f"p={shlex.quote(absolute)}; r={shlex.quote(relative)}; "
+        'if test -L "$p" || test -L "$r"; then reject; fi; '
+        'root=$(readlink -f .); dir=$(dirname -- "$r"); '
+        'if test -L "$dir"; then reject; fi; '
+        'if test -d "$dir"; then '
+        'real=$(readlink -f -- "$dir"); '
+        'case "$real" in "$root"|"$root"/*) ;; *) reject ;; esac; '
+        "fi; "
+        "echo yes"
+    )
+    result = await bridge.exec(command)
+    return result.exit_code == 0 and result.output.strip() == "yes"
+
+
+def _probe_paths(path: str, workdir: str | None) -> tuple[str, str]:
+    root = (workdir or "").rstrip("/")
+    if root and (path == root or path.startswith(f"{root}/")):
+        relative = path[len(root) :].lstrip("/") or "."
+    else:
+        relative = path.lstrip("/") or "."
+    return path, relative
 
 
 async def _write_chunked(bridge: Bridge, path: str, data: bytes, chunk: int) -> bool:

@@ -8,11 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ple_arena.harnesses.constraint_ledger.checkpoint import Decision, Memory, objective_of, step
+from ple_arena.harnesses.constraint_ledger.checkpoint import Decision, Memory, Snapshot, objective_of, step
 from ple_arena.harnesses.constraint_ledger.gates import GateReport, evaluate
 from ple_arena.harnesses.constraint_ledger.ledger import parse_deliverables, parse_ledger
 from ple_arena.harnesses.constraint_ledger.tools import (
     builtin_tools,
+    destination_confined,
     json_payloads,
     mcp_tools_from_body,
     prune_tools,
@@ -91,6 +92,8 @@ class ConstraintLedgerHarness:
         files = await _read_required(bridge, required)
         report = evaluate(files, required, ledger, task.instruction)
         summary = _summary(required, memory)
+        if memory.best is not None and not await _matches_snapshot(bridge, memory.best):
+            return Outcome(final_message=summary, error="rollback failed")
         if report.g == 1 and memory.sealed is not None:
             return Outcome(final_message=summary, error=None)
         return Outcome(final_message=summary, error="G=0; refused done")
@@ -318,13 +321,28 @@ async def _exec_text(bridge: Bridge, args: dict[str, Any]) -> str:
 async def _write(task: TaskMessage, bridge: Bridge, args: dict[str, Any]) -> bool:
     path = args.get("path")
     content = args.get("content")
-    if not isinstance(path, str) or not isinstance(content, str):
+    if not isinstance(path, str) or not isinstance(content, str) or not _text_ok(path) or not _text_ok(content):
         return False
     workdir = task.workdir.rstrip("/") or "/"
     normalized = _normalize(path, workdir)
-    if not _write_allowed(normalized, workdir):
+    if not _write_allowed(normalized, workdir) or normalized == workdir:
         return False
-    return await bridge.write_file(normalized, content.encode("utf-8"))
+    try:
+        if not await destination_confined(bridge, normalized, workdir=workdir):
+            return False
+        return await bridge.write_file(normalized, content.encode("utf-8"))
+    except (IsADirectoryError, OSError, UnicodeError, ValueError):
+        return False
+
+
+def _text_ok(value: str) -> bool:
+    if "\x00" in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _normalize(path: str, workdir: str) -> str:
@@ -362,6 +380,13 @@ def _arguments(raw: str) -> dict[str, Any]:
     return {}
 
 
+async def _matches_snapshot(bridge: Bridge, snapshot: Snapshot) -> bool:
+    for path, content in snapshot.files:
+        if await bridge.read_file(path) != content:
+            return False
+    return True
+
+
 async def _read_required(bridge: Bridge, required: tuple[str, ...]) -> dict[str, bytes | None]:
     files: dict[str, bytes | None] = {}
     for path in required:
@@ -394,7 +419,9 @@ async def _record(
         if memory.best is None:
             return True
         for path, content in memory.best.files:
-            if not await bridge.write_file(path, content):
+            wrote = await bridge.write_file(path, content)
+            seen = await bridge.read_file(path)
+            if not wrote or seen != content:
                 await bridge.log("rollback failed")
                 return False
     return True

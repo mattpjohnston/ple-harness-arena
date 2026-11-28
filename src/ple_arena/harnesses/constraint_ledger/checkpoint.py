@@ -73,11 +73,9 @@ def _regresses(
     objective: float | None,
     files: tuple[tuple[str, bytes], ...],
 ) -> bool:
-    if g != 1 or objective is None:
+    if g != 1:
         return True
-    if objective < best.objective:
-        return True
-    return objective == best.objective and files != best.files
+    return files != best.files and (objective is None or objective <= best.objective)
 
 
 def _reject(memory: Memory) -> Memory:

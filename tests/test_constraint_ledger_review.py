@@ -312,6 +312,106 @@ def test_prune_keeps_small_tools_and_stays_inside_the_budget() -> None:
     assert len(json.dumps(protected).encode("utf-8")) <= 500_000
 
 
+def test_restore_must_match_the_saved_bytes(tmp_path: Path) -> None:
+    task = task_for(_ONE)
+    bridge = _LieRestore(tmp_path, task)
+    high = pdf_bytes("sigma = 500\nMPa\nobjective: 0.70\nHIGH\n").decode("ascii")
+    low = pdf_bytes("sigma = 500\nMPa\nobjective: 0.20\nLOW\n").decode("ascii")
+    replies = (
+        ModelReply(None, (write_call("/app/report.pdf", high),)),
+        ModelReply(None, (write_call("/app/report.pdf", low), finish_call())),
+    )
+    outcome = asyncio.run(HARNESS.run(task, bridge, scripted(*replies), FakeClock()))
+    assert outcome.error == "rollback failed"
+    assert b"LOW" in (tmp_path / "report.pdf").read_bytes()
+
+
+def test_corrupt_office_packages_score_zero(tmp_path: Path) -> None:
+    sheet = _deflated_office("xl/workbook.xml", b"<workbook>cell</workbook>", "spreadsheetml")
+    _assert_gate(tmp_path, "book.xlsx", _deflate_error(sheet), "Write /app/book.xlsx.", "xlsx")
+    malformed = xlsx_bytes("<workbook><cell>")
+    _assert_gate(tmp_path, "bad.xlsx", malformed, "Write /app/bad.xlsx.", "xlsx")
+    deck = _deflated_office("ppt/presentation.xml", b"<presentation>slide</presentation>", "presentationml")
+    _assert_gate(tmp_path, "deck.pptx", _deflate_error(deck), "Write /app/deck.pptx.", "pptx")
+    memo = _deflated_office("word/document.xml", b"<document>hello</document>", "wordprocessingml")
+    _assert_gate(tmp_path, "memo.docx", _deflate_error(memo), "Write /app/memo.docx.", "docx")
+    intact = evaluate({"/app/book.xlsx": sheet}, ("/app/book.xlsx",), parse_ledger("", Limits()), "")
+    assert any(item.name == "xlsx" and item.passed for item in intact.verdicts)
+    good = evaluate(
+        {"/app/deck.pptx": deck},
+        ("/app/deck.pptx",),
+        parse_ledger("", Limits()),
+        "",
+    )
+    assert any(item.name == "pptx" and item.passed for item in good.verdicts)
+
+
+def test_symbolic_equation_is_not_cut_at_the_first_number() -> None:
+    instruction = "M = 0.5 * w * L\n"
+    ledger = parse_ledger(instruction, Limits())
+    report = evaluate(
+        {"/app/report.pdf": pdf_bytes("M = 1\n")},
+        ("/app/report.pdf",),
+        ledger,
+        instruction,
+    )
+    assert any(item.name == "sympy" and item.passed for item in report.verdicts)
+
+
+def test_bad_write_paths_do_not_crash(tmp_path: Path) -> None:
+    task = task_for("Write /app/note.md.")
+    scratch = tmp_path / "work"
+    scratch.mkdir()
+    for path in ("", ".", "/app/a\x00.md", "/app/\ud800.md"):
+        bridge = LocalBridge(scratch, task)
+        raw = json.dumps({"path": path, "content": "hi"})
+        reply = ModelReply(None, (ToolCall("w", "write_file", raw), finish_call()))
+        outcome = asyncio.run(HARNESS.run(task, bridge, scripted(reply), FakeClock()))
+        assert outcome.error == "G=0; refused done"
+        assert scratch.is_dir()
+
+
+def test_symlink_destinations_are_not_followed(tmp_path: Path) -> None:
+    secret = tmp_path / "secret.txt"
+    secret.write_text("safe")
+    scratch = tmp_path / "scratch"
+    (scratch / "out").mkdir(parents=True)
+    (scratch / "out" / "link.pdf").symlink_to(secret)
+    task = task_for("Write /app/out/link.pdf.")
+    bridge = LocalBridge(scratch, task)
+    reply = ModelReply(None, (write_call("/app/out/link.pdf", "clobber"), finish_call()))
+    asyncio.run(HARNESS.run(task, bridge, scripted(reply), FakeClock()))
+    assert secret.read_text() == "safe"
+    wheels = scratch / "tmp" / ".wheels"
+    wheels.mkdir(parents=True)
+    (wheels / "demo.whl").symlink_to(secret)
+    source = tmp_path / "wheels"
+    source.mkdir()
+    (source / "demo.whl").write_bytes(b"wheel-bytes")
+    asyncio.run(
+        ConstraintLedgerHarness(wheel_source=source).run(task, bridge, scripted(ModelReply(content="ok")), FakeClock())
+    )
+    assert secret.read_text() == "safe"
+
+
+def test_objectiveless_task_can_finish_and_bullets_parse(tmp_path: Path) -> None:
+    assert parse_deliverables("- Write:\n- /app/note.md\n", "/app") == ("/app/note.md",)
+    assert parse_deliverables("Write:\n- /app/note.md\n", "/app") == ("/app/note.md",)
+    assert parse_deliverables("* Write:\n  * /app/out/Memo.md\n", "/app") == ("/app/out/Memo.md",)
+    instruction = "Read /app/inputs/beam.csv.\n- Write:\n- /app/out/Memo.MD\n"
+    assert parse_deliverables(instruction, "/app") == ("/app/out/Memo.MD",)
+    task = TaskMessage(instruction="Write /app/note.md.", limits=Limits(agent_timeout_sec=21600))
+    bridge = LocalBridge(tmp_path, task)
+    replies = (
+        ModelReply(None, (write_call("/app/note.md", "hello"),)),
+        ModelReply(None, (finish_call(),)),
+    )
+    outcome = asyncio.run(HARNESS.run(task, bridge, scripted(*replies), FakeClock()))
+    assert outcome.error is None
+    assert "refused done" not in bridge.logs
+    assert (tmp_path / "note.md").read_text() == "hello"
+
+
 def _assert_gate(tmp_path: Path, name: str, data: bytes, instruction: str, gate: str) -> None:
     task = TaskMessage(instruction=instruction, limits=Limits(agent_timeout_sec=21600))
     bridge = LocalBridge(tmp_path / name, task)
@@ -319,6 +419,48 @@ def _assert_gate(tmp_path: Path, name: str, data: bytes, instruction: str, gate:
     outcome = asyncio.run(HARNESS.run(task, bridge, scripted(ModelReply(None, (finish_call(),))), FakeClock()))
     assert outcome.error == "G=0; refused done"
     assert any(f"{gate}=fail" in line and "g=0" in line for line in bridge.logs)
+
+
+class _LieRestore(LocalBridge):
+    def __init__(self, workdir: Path, task: TaskMessage) -> None:
+        super().__init__(workdir, task)
+        self.writes = 0
+
+    async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
+        self.writes += 1
+        if self.writes >= 3:
+            return True
+        return await super().write_file(path, content, append=append)
+
+
+def _deflated_office(member: str, payload: bytes, marker: str) -> bytes:
+    content_types = (
+        '<?xml version="1.0"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        f'<Override PartName="/{member}" ContentType="application/vnd.openxmlformats-officedocument.{marker}"/>'
+        "</Types>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr(member, payload)
+    return buf.getvalue()
+
+
+def _deflate_error(data: bytes) -> bytes:
+    for index in range(len(data)):
+        trial = bytearray(data)
+        trial[index] ^= 0xFF
+        try:
+            with zipfile.ZipFile(io.BytesIO(trial)) as archive:
+                for name in archive.namelist():
+                    archive.read(name)
+        except zlib.error:
+            return bytes(trial)
+        except (zipfile.BadZipFile, ValueError, RuntimeError, KeyError, OSError):
+            continue
+    message = "no deflate corruption found"
+    raise AssertionError(message)
 
 
 class _FailRestore(LocalBridge):

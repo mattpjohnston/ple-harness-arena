@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import re
+import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from dataclasses import dataclass
@@ -14,15 +15,17 @@ from sympy.parsing.sympy_parser import parse_expr
 from ple_arena.harnesses.constraint_ledger.ledger import Ledger
 
 _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
-_EQUATION = re.compile(rf"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*({_NUMBER}(?:\s*[-+*/]\s*\(?{_NUMBER}\)?)*)")
+_EQUATION = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*((?:[^\n.]|\.(?=\d))+)")
 _PDF = ".pdf"
 _XLSX = ".xlsx"
 _DOCX = ".docx"
+_PPTX = ".pptx"
 _IFC = ".ifc"
-_PLAIN = (".md", ".csv", ".json", ".txt", ".pptx")
+_PLAIN = (".md", ".csv", ".json", ".txt")
 _MIN_PDF = 64
 _XLSX_MARKER = b"spreadsheetml"
 _DOCX_MARKER = b"wordprocessingml"
+_PPTX_MARKER = b"presentationml"
 
 
 @dataclass(frozen=True)
@@ -48,6 +51,7 @@ def evaluate(
         pdf(files, required),
         xlsx(files, required),
         docx(files, required),
+        pptx(files, required),
         ifc(files, required),
         plain(files, required),
         units(files, required, ledger),
@@ -94,6 +98,17 @@ def docx(files: dict[str, bytes | None], required: tuple[str, ...]) -> GateVerdi
         suffix=_DOCX,
         names=("[Content_Types].xml", "word/document.xml"),
         marker=_DOCX_MARKER,
+    )
+
+
+def pptx(files: dict[str, bytes | None], required: tuple[str, ...]) -> GateVerdict:
+    return _zip_gate(
+        "pptx",
+        files,
+        required,
+        suffix=_PPTX,
+        names=("[Content_Types].xml", "ppt/presentation.xml"),
+        marker=_PPTX_MARKER,
     )
 
 
@@ -199,9 +214,9 @@ def _zip_ok(data: bytes | None, names: tuple[str, ...], marker: bytes) -> bool:
                 return False
             content_types = archive.read("[Content_Types].xml")
             payload = archive.read(names[-1])
-    except (zipfile.BadZipFile, ValueError, KeyError, RuntimeError):
+    except (zipfile.BadZipFile, ValueError, KeyError, RuntimeError, zlib.error):
         return False
-    return marker in content_types and len(payload) > 0
+    return marker in content_types and len(payload) > 0 and _xml_ok(content_types) and _xml_ok(payload)
 
 
 def _text(files: dict[str, bytes | None], required: tuple[str, ...]) -> str:
@@ -233,9 +248,17 @@ def _office_text(data: bytes) -> str:
                     continue
                 raw = archive.read(name)
                 chunks.append(re.sub(r"<[^>]+>", " ", raw.decode("utf-8", errors="replace")))
-    except (zipfile.BadZipFile, ValueError, RuntimeError):
-        return data.decode("latin-1", errors="replace")
+    except (zipfile.BadZipFile, ValueError, RuntimeError, zlib.error):
+        return ""
     return "\n".join(chunks)
+
+
+def _xml_ok(data: bytes) -> bool:
+    try:
+        ET.fromstring(data)
+    except ET.ParseError:
+        return False
+    return True
 
 
 def _has_token(text: str, token: str) -> bool:
@@ -247,9 +270,7 @@ def _equations(instruction: str) -> tuple[tuple[str, float], ...]:
     seen: set[str] = set()
     for match in _EQUATION.finditer(instruction):
         lhs = match.group(1)
-        rhs = match.group(2).strip()
-        if rhs.endswith("."):
-            rhs = rhs[:-1].strip()
+        rhs = match.group(2).strip().rstrip(";,")
         value = _number(rhs)
         if value is None or lhs in seen:
             continue
