@@ -8,7 +8,7 @@ Private until Matt decides otherwise. Nothing here is submitted anywhere.
 
 - `src/ple_arena/interface.py`: the contract every harness implements. Read `docs/interface.md` first.
 - `src/ple_arena/testing.py`: offline doubles (a scratch-directory bridge, a scripted model, a fake clock).
-- `src/ple_arena/arena/`: ranks harnesses by quality and estimated cost. `python -m ple_arena.arena run --harnesses a,b` prints the report. Pass a model factory. The command does not call a model service on its own.
+- `src/ple_arena/arena/`: ranks harnesses by quality and estimated cost. `python -m ple_arena.arena run --harnesses a,b --model-factory model.json` prints the report. `--model-factory` is a JSON object with `family`, `model`, `params`, and either `endpoint` or `command`. `endpoint` is an http or https URL. `command` is an argv, for example the ws agentjob model command. `--judges` is a JSON object with a `judges` list of those same objects, one per family. `api_key_env` names the environment variable read when a request is sent. The key is not written to the report. Tests pass a transport and do not call a model service.
 - `src/ple_arena/harnesses/<name>/`: one package per harness.
 - `suite/`: the synthetic stress suite, ten tasks with deterministic graders.
 - `results/`: one results file per harness run.

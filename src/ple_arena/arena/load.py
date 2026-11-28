@@ -5,7 +5,6 @@ import importlib.util
 import json
 from collections.abc import Callable
 from pathlib import Path
-from typing import cast
 
 from ple_arena.arena.types import ArenaTask, TaskGrade
 from ple_arena.interface import Harness, Limits, TaskMessage
@@ -118,14 +117,3 @@ def adapt_grade(raw: object) -> TaskGrade:
 
 def _grade_fields(raw: object, sealed_name: str, objective_name: str) -> tuple[object, object]:
     return getattr(raw, sealed_name, None), getattr(raw, objective_name, None)
-
-
-def import_callable(spec: str) -> Callable[..., object]:
-    module_name, separator, attr = spec.partition(":")
-    if separator == "" or module_name == "" or attr == "":
-        raise ValueError("expected module:callable")
-    module = importlib.import_module(module_name)
-    factory = getattr(module, attr)
-    if not callable(factory):
-        raise TypeError(f"{spec} is not callable")
-    return cast("Callable[..., object]", factory)

@@ -5,10 +5,10 @@ import asyncio
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import cast
 
+from ple_arena.arena import models
 from ple_arena.arena.judge import Judge
-from ple_arena.arena.load import import_callable, load_harness, load_tasks
+from ple_arena.arena.load import load_harness, load_tasks
 from ple_arena.arena.report import render_report
 from ple_arena.arena.runner import ModelFactory, run_arena
 from ple_arena.arena.types import ArenaTask, CostRates
@@ -25,15 +25,16 @@ def main(
     tasks: Sequence[ArenaTask] | None = None,
     harness_loader: HarnessLoader | None = None,
     suite_root: Path | None = None,
+    transport: models.Transport | None = None,
 ) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     try:
-        factory = _factory(args.model_factory, model_factory)
+        factory = _factory(args.model_factory, model_factory, transport)
         loaded_harnesses = _harnesses(args.harnesses, harness_loader or load_harness)
         root = _bind_suite(args.suite, suite_root)
         loaded_tasks = list(tasks) if tasks is not None else load_tasks(root)
-        panel = _judges(args.judges, judges)
+        panel = _judges(args.judges, judges, transport)
         if not loaded_tasks:
             raise ValueError("suite has no tasks")
         report = asyncio.run(
@@ -64,18 +65,22 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--judge-margin", type=float, default=0.0)
     run.add_argument("--per-turn", type=float, default=1.0)
     run.add_argument("--per-tool-call", type=float, default=1.0)
-    run.add_argument("--model-factory", default=None, help="module:callable returning a ModelClient.")
-    run.add_argument("--judges", default=None, help="module:callable returning judge clients.")
+    run.add_argument("--model-factory", default=None, help="JSON config for the candidate model.")
+    run.add_argument("--judges", default=None, help="JSON config listing the judge models.")
     run.add_argument("--suite", default=None, help="Suite root. Defaults to ./suite.")
     return parser
 
 
-def _factory(spec: str | None, injected: ModelFactory | None) -> ModelFactory:
+def _factory(
+    spec: str | None,
+    injected: ModelFactory | None,
+    transport: models.Transport | None,
+) -> ModelFactory:
     if injected is not None:
         return injected
     if spec is None:
         raise ValueError("pass a model factory. arena run does not call a model service")
-    return cast(ModelFactory, import_callable(spec))
+    return models.model_factory(models.load_model_spec(Path(spec)), transport)
 
 
 def _harnesses(raw: str, loader: HarnessLoader) -> list[Harness]:
@@ -85,15 +90,16 @@ def _harnesses(raw: str, loader: HarnessLoader) -> list[Harness]:
     return [loader(name) for name in names]
 
 
-def _judges(spec: str | None, injected: Sequence[Judge] | None) -> Sequence[Judge]:
+def _judges(
+    spec: str | None,
+    injected: Sequence[Judge] | None,
+    transport: models.Transport | None,
+) -> Sequence[Judge]:
     if injected is not None:
         return injected
     if spec is None:
         return ()
-    loaded = import_callable(spec)()
-    if isinstance(loaded, str | bytes) or not isinstance(loaded, Sequence):
-        raise TypeError("--judges must return a sequence of judges")
-    return cast(Sequence[Judge], loaded)
+    return models.build_judge_panel(models.load_judge_specs(Path(spec)), transport)
 
 
 def _bind_suite(parser_suite: str | None, suite_root: Path | None) -> Path:
