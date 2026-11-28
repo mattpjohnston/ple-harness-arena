@@ -43,6 +43,7 @@ class ProtocolBridge:
         self._send_lock = asyncio.Lock()
         self._inflight: dict[str, _Flight] = {}
         self._next = 0
+        self._send_aborted = False
         self.cancelled = False
         self._stopped = asyncio.Event()
         self.logs: list[str] = []
@@ -186,7 +187,25 @@ class ProtocolBridge:
 
     async def _send(self, frame: str) -> None:
         async with self._send_lock:
-            await self._socket.send(frame)
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise asyncio.CancelledError
+            if self._send_aborted:
+                raise ConnectionError("send aborted")
+            try:
+                await self._socket.send(frame)
+            except asyncio.CancelledError:
+                # drain() runs after transport.write. Cancel does not take those
+                # bytes back, so drop the buffer before the slot is released.
+                self._abort_send()
+                raise
+
+    def _abort_send(self) -> None:
+        self._send_aborted = True
+        transport = getattr(self._socket, "transport", None)
+        abort = getattr(transport, "abort", None)
+        if abort is not None:
+            abort()
 
 
 def _exec_result(fields: dict[str, object]) -> ExecResult:

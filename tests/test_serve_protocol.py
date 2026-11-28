@@ -630,6 +630,110 @@ def _port_accepts(port: int) -> bool:
         return False
 
 
+def test_cancel_during_drain_drops_the_frame_and_stays_within_eight() -> None:
+    asyncio.run(_cancel_during_drain())
+
+
+async def _cancel_during_drain() -> None:
+    payload = b"x" * 8_000_000
+    go_big = asyncio.Event()
+    big_box: list[asyncio.Task[bool]] = []
+    received: list[dict[str, object]] = []
+
+    async def body(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        del task, model, clock
+        holds = [asyncio.create_task(bridge.exec(f"echo hold {index}", timeout_sec=30)) for index in range(4)]
+        await go_big.wait()
+        big = asyncio.create_task(bridge.write_file("/app/big.bin", payload, append=False))
+        big_box.append(big)
+        with contextlib.suppress(asyncio.CancelledError):
+            await big
+        extras = [
+            asyncio.create_task(bridge.exec(f"echo extra {index}", timeout_sec=30)) for index in range(MAX_IN_FLIGHT)
+        ]
+        await asyncio.wait_for(asyncio.gather(*holds, *extras, return_exceptions=True), 2)
+        return Outcome(final_message="stopped")
+
+    server, port = await _serve(_Harness(body))
+    socket = await websockets.connect(
+        f"ws://127.0.0.1:{port}",
+        max_size=None,
+        ping_interval=None,
+        compression=None,
+    )
+    try:
+        await _pause_and_cancel_the_write(socket, go_big, big_box, received)
+    finally:
+        _abort_client(socket)
+        await _close(server)
+
+
+async def _pause_and_cancel_the_write(
+    socket: ClientConnection,
+    go_big: asyncio.Event,
+    big_box: list[asyncio.Task[bool]],
+    received: list[dict[str, object]],
+) -> None:
+    await socket.send(json.dumps(_task()))
+    for _ in range(4):
+        received.append(_object(await _recv_text(socket, 2)))
+    pause, resume = _pause_resume(socket)
+    pause()
+    go_big.set()
+    for _ in range(200):
+        if big_box:
+            break
+        await asyncio.sleep(0)
+    if not big_box:
+        raise AssertionError("write never started")
+    await asyncio.sleep(0.2)
+    if big_box[0].done():
+        raise AssertionError("write finished before the buffer blocked")
+    big_box[0].cancel()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    resume()
+    await _collect_until_closed(socket, received)
+    requests = [frame for frame in received if frame.get("type") in {"exec", "write_file", "read_file", "http"}]
+    assert all(frame.get("type") != "write_file" for frame in requests)
+    assert len(requests) <= MAX_IN_FLIGHT
+    assert len(requests) == 4
+
+
+async def _recv_text(socket: ClientConnection, limit: float) -> str:
+    raw = await asyncio.wait_for(socket.recv(), limit)
+    if not isinstance(raw, str):
+        raise AssertionError("binary frame")
+    return raw
+
+
+def _pause_resume(socket: ClientConnection) -> tuple[Callable[[], None], Callable[[], None]]:
+    transport = getattr(socket, "transport", None)
+    pause = getattr(transport, "pause_reading", None)
+    resume = getattr(transport, "resume_reading", None)
+    if not callable(pause) or not callable(resume):
+        raise AssertionError("client transport cannot pause")
+    return pause, resume
+
+
+async def _collect_until_closed(socket: ClientConnection, received: list[dict[str, object]]) -> None:
+    while True:
+        try:
+            received.append(_object(await _recv_text(socket, 0.5)))
+        except TimeoutError:
+            return
+        except ConnectionClosed:
+            return
+
+
+def _abort_client(socket: ClientConnection) -> None:
+    transport = getattr(socket, "transport", None)
+    abort = getattr(transport, "abort", None)
+    if abort is not None:
+        with contextlib.suppress(Exception):
+            abort()
+
+
 def test_clean_close_unblocks_the_session() -> None:
     asyncio.run(_clean_close())
 
