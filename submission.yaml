@@ -8,4 +8,4 @@ install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python {src}
   && /opt/harness/venv/bin/python {src}/kit_entry/build_wheels.py
-serve: /opt/harness/venv/bin/python -m ple_arena.serve
+serve: PLE_HARNESS=grok_hybrid /opt/harness/venv/bin/python -m ple_arena.serve

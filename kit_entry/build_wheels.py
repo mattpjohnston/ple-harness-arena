@@ -5,12 +5,68 @@ import hashlib
 import hmac
 import json
 import platform
+import re
 import sys
 import urllib.request
 from pathlib import Path
+from typing import cast
 
 _PINS = Path(__file__).resolve().parent / "pins.json"
 _DEFAULT_DEST = Path("/opt/harness/wheels")
+_LEGACY_GLIBC = (
+    ("manylinux2014", (2, 17)),
+    ("manylinux2010", (2, 12)),
+    ("manylinux1", (2, 5)),
+)
+
+
+def required_glibc(filename: str) -> tuple[int, int] | None:
+    found: list[tuple[int, int]] = []
+    for match in re.finditer(r"manylinux_2_(\d+)", filename):
+        found.append((2, int(match.group(1))))
+    for name, version in _LEGACY_GLIBC:
+        if re.search(rf"{name}(?:_|\.)", filename):
+            found.append(version)
+    if not found:
+        return None
+    return max(found)
+
+
+def glibc_ceiling(value: object) -> tuple[int, int] | None:
+    if not isinstance(value, str):
+        return None
+    major, dot, minor = value.partition(".")
+    if not dot or not major.isdigit() or not minor.isdigit():
+        return None
+    return int(major), int(minor)
+
+
+def unfit_wheel(filename: str, ceiling: tuple[int, int]) -> str | None:
+    need = required_glibc(filename)
+    if need is None or need <= ceiling:
+        return None
+    have = f"{ceiling[0]}.{ceiling[1]}"
+    want = f"{need[0]}.{need[1]}"
+    return f"{filename} needs glibc {want}, pins allow {have}"
+
+
+def audit_pins(loaded: dict[str, object]) -> str | None:
+    ceiling = glibc_ceiling(loaded.get("glibc_max"))
+    if ceiling is None:
+        return "pins.json glibc_max must be major.minor"
+    wheels = loaded.get("wheels")
+    if not isinstance(wheels, list):
+        return "pins.json has no wheels list"
+    for item in wheels:
+        if not isinstance(item, dict):
+            return "pin entry is not an object"
+        filename = item.get("filename")
+        if not isinstance(filename, str):
+            return "pin entry needs a filename"
+        reason = unfit_wheel(filename, ceiling)
+        if reason is not None:
+            return reason
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -26,10 +82,11 @@ def main(argv: list[str] | None = None) -> int:
     if machine != expected:
         sys.stderr.write(f"refusing to build wheels on {machine}, pins require {expected}\n")
         return 1
-    wheels = loaded.get("wheels")
-    if not isinstance(wheels, list):
-        sys.stderr.write("pins.json has no wheels list\n")
+    reason = audit_pins(loaded)
+    if reason is not None:
+        sys.stderr.write(f"{reason}\n")
         return 1
+    wheels = cast(list[object], loaded.get("wheels"))
     dest: Path = args.dest
     dest.mkdir(parents=True, exist_ok=True)
     total = 0

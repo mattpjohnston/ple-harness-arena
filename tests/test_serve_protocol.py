@@ -3,22 +3,26 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import importlib.util
 import json
 import re
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from types import ModuleType
 from typing import cast
 
 import websockets
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 
-from ple_arena.interface import Bridge, Clock, HttpResult, ModelClient, Outcome, TaskMessage
+from ple_arena.interface import Bridge, Clock, HttpResult, ModelClient, ModelReply, Outcome, TaskMessage
 from ple_arena.serve.model import StreamingModel
 from ple_arena.serve.protocol import (
+    CANCEL_FLUSH_SEC,
     CANCELLED,
     DEFAULT_MAX_WRITE_BYTES,
+    EVALUATOR_CANCEL_WINDOW_SEC,
     MAX_FRAME_BYTES,
     MAX_IN_FLIGHT,
     ProtocolError,
@@ -109,6 +113,12 @@ class Evaluator:
         if socket is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(socket.close(), 2)
+
+    async def close(self, code: int = 1000) -> None:
+        socket = self._socket
+        if socket is None:
+            raise AssertionError("not connected")
+        await socket.close(code=code)
 
     async def send(self, payload: dict[str, object] | str) -> None:
         socket = self._socket
@@ -362,6 +372,11 @@ def test_cancel_flush_when_the_harness_sticks() -> None:
     asyncio.run(_cancel(sticky=True))
 
 
+def test_cancel_done_lands_before_the_evaluator_closes() -> None:
+    assert CANCEL_FLUSH_SEC < EVALUATOR_CANCEL_WINDOW_SEC
+    asyncio.run(_cancel_window())
+
+
 async def _cancel(*, sticky: bool) -> None:
     saw = asyncio.Event()
 
@@ -396,6 +411,124 @@ async def _cancel(*, sticky: bool) -> None:
         else:
             assert elapsed < 2.0, elapsed
             assert message == f"124:True:0.0:{CANCELLED}"
+    finally:
+        await _close(server)
+
+
+async def _cancel_window() -> None:
+    saw = asyncio.Event()
+
+    async def body(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        del task, model, clock
+        await bridge.exec("sleep 100", timeout_sec=30)
+        await asyncio.sleep(3600)
+        return Outcome(final_message="should not win")
+
+    async def reply(frame: dict[str, object]) -> dict[str, object] | None:
+        if frame.get("type") == "exec":
+            saw.set()
+            await asyncio.Event().wait()
+        return None
+
+    server, port = await _serve(_Harness(body))
+    try:
+        async with Evaluator(port, reply) as evaluator:
+            await evaluator.send(_task())
+            await asyncio.wait_for(saw.wait(), 5)
+            started = time.monotonic()
+            await evaluator.send({"type": "cancel", "reason": "timeout"})
+            terminal = await evaluator.finished(EVALUATOR_CANCEL_WINDOW_SEC)
+        elapsed = time.monotonic() - started
+        assert terminal.get("type") == "done"
+        assert elapsed < EVALUATOR_CANCEL_WINDOW_SEC, elapsed
+    finally:
+        await _close(server)
+
+
+def test_clean_close_unblocks_the_session() -> None:
+    asyncio.run(_clean_close())
+
+
+async def _clean_close() -> None:
+    finished = asyncio.Event()
+    saw = asyncio.Event()
+
+    async def body(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        del task, model, clock
+        result = await bridge.exec("sleep 30", timeout_sec=30)
+        finished.set()
+        return Outcome(final_message=result.output)
+
+    async def reply(frame: dict[str, object]) -> dict[str, object] | None:
+        saw.set()
+        await asyncio.Event().wait()
+        return None
+
+    server, port = await _serve(_Harness(body))
+    try:
+        async with Evaluator(port, reply) as evaluator:
+            await evaluator.send(_task())
+            await asyncio.wait_for(saw.wait(), 5)
+            await evaluator.close(1000)
+            await asyncio.wait_for(finished.wait(), 2)
+        for _ in range(50):
+            if not getattr(server, "connections", None):
+                break
+            await asyncio.sleep(0)
+        else:
+            raise AssertionError("session still running after a clean close")
+    finally:
+        await asyncio.wait_for(_close(server), 3)
+
+
+def test_cancelled_call_keeps_its_slot_until_the_evaluator_answers() -> None:
+    asyncio.run(_slot_held())
+
+
+async def _slot_held() -> None:
+    current = 0
+    high = 0
+    eight = asyncio.Event()
+    release = asyncio.Event()
+    extra_sent = asyncio.Event()
+    lock = asyncio.Lock()
+
+    async def body(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        del task, model, clock
+        calls = [asyncio.create_task(bridge.exec(f"echo {index}", timeout_sec=30)) for index in range(MAX_IN_FLIGHT)]
+        await asyncio.wait_for(eight.wait(), 5)
+        for call in calls:
+            call.cancel()
+        await asyncio.gather(*calls, return_exceptions=True)
+        extra = asyncio.create_task(bridge.exec("echo extra", timeout_sec=30))
+        await asyncio.sleep(0.3)
+        leaked = extra_sent.is_set()
+        release.set()
+        await extra
+        return Outcome(final_message="leaked" if leaked else "held")
+
+    async def reply(frame: dict[str, object]) -> dict[str, object]:
+        nonlocal current, high
+        async with lock:
+            current += 1
+            high = max(high, current)
+            if current >= MAX_IN_FLIGHT:
+                eight.set()
+            if frame.get("command") == "echo extra":
+                extra_sent.set()
+        await release.wait()
+        async with lock:
+            current -= 1
+        return await _ok_exec(frame)
+
+    server, port = await _serve(_Harness(body))
+    try:
+        async with Evaluator(port, reply) as evaluator:
+            await evaluator.send(_task())
+            terminal = await evaluator.finished(5)
+        assert terminal.get("final_message") == "held"
+        assert high == MAX_IN_FLIGHT
+        assert len(evaluator.of_type("exec")) == MAX_IN_FLIGHT + 1
     finally:
         await _close(server)
 
@@ -594,6 +727,106 @@ async def _stream() -> None:
     assert reply.tool_calls[0].arguments == '{"command":"ls"}'
 
 
+def test_model_stream_error_event_fails_the_call() -> None:
+    asyncio.run(_stream_error())
+
+
+async def _stream_error() -> None:
+    chunks = [
+        b'data: {"choices":[{"index":0,"delta":{"content":"hel"}}]}\n\n',
+        b'event: error\ndata: {"error":{"message":"overloaded"}}\n\n',
+        b'data: {"choices":[{"index":0,"delta":{"content":"lo"}}]}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+    request, outcome = await _drive_model(chunks)
+    assert request["stream"] is True
+    assert isinstance(outcome, RuntimeError)
+    assert "overloaded" in str(outcome)
+
+
+def test_model_stream_keeps_the_tool_call_id() -> None:
+    asyncio.run(_tool_id())
+
+
+async def _tool_id() -> None:
+    chunks = [
+        (
+            b'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1",'
+            b'"function":{"name":"exec","arguments":"{"}}]}}]}\n\n'
+        ),
+        (
+            b'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"",'
+            b'"function":{"arguments":"\\"command\\":\\"ls\\"}"}}]}}]}\n\n'
+        ),
+        b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+    _request, outcome = await _drive_model(chunks)
+    assert isinstance(outcome, ModelReply)
+    assert len(outcome.tool_calls) == 1
+    assert outcome.tool_calls[0].id == "call_1"
+    assert outcome.tool_calls[0].name == "exec"
+    assert outcome.tool_calls[0].arguments == '{"command":"ls"}'
+
+
+def test_model_stream_asks_for_usage() -> None:
+    asyncio.run(_usage_flag())
+
+
+async def _usage_flag() -> None:
+    chunks = [
+        b'data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}\n\n',
+        b'data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":1}}\n\n',
+        b"data: [DONE]\n\n",
+    ]
+    request, outcome = await _drive_model(chunks)
+    options = request.get("stream_options")
+    assert isinstance(options, dict)
+    assert options.get("include_usage") is True
+    assert isinstance(outcome, ModelReply)
+    assert outcome.input_tokens == 4
+    assert outcome.output_tokens == 1
+
+
+async def _drive_model(chunks: list[bytes]) -> tuple[dict[str, object], ModelReply | Exception]:
+    seen: list[bytes] = []
+
+    async def client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        header = await reader.readuntil(b"\r\n\r\n")
+        length = _content_length(header)
+        seen.append(await reader.readexactly(length))
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+        try:
+            for chunk in chunks:
+                await _chunk(writer, chunk)
+            await _chunk(writer, b"")
+            writer.close()
+        except (BrokenPipeError, ConnectionError, ConnectionResetError):
+            writer.close()
+
+    server = await asyncio.start_server(client, "127.0.0.1", 0)
+    sockets = server.sockets
+    if not sockets:
+        raise AssertionError("model server has no socket")
+    port = sockets[0].getsockname()[1]
+    model = StreamingModel(f"http://127.0.0.1:{port}/v1", "test-key", "claude-opus-5-5", timeout=5)
+    try:
+        try:
+            outcome: ModelReply | Exception = await model.complete([{"role": "user", "content": "hi"}])
+        except Exception as exc:
+            outcome = exc
+    finally:
+        server.close()
+        await server.wait_closed()
+    if not seen:
+        raise AssertionError("model request was not sent")
+    loaded: object = cast(object, json.loads(seen[0]))
+    if not isinstance(loaded, dict):
+        raise AssertionError("model request is not an object")
+    request = {key: value for key, value in loaded.items() if isinstance(key, str)}
+    return request, outcome
+
+
 def _content_length(header: bytes) -> int:
     for line in header.split(b"\r\n"):
         if line.lower().startswith(b"content-length:"):
@@ -625,6 +858,47 @@ _TWO_GIB = 2 * 1024**3
 
 def _norm(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def test_submission_serve_sets_ple_harness() -> None:
+    text = (Path(__file__).resolve().parents[1] / "submission.yaml").read_text(encoding="utf-8")
+    serve = ""
+    for line in text.splitlines():
+        if line.startswith("serve:"):
+            serve = line.split(":", 1)[1].strip()
+    assert serve.startswith("PLE_HARNESS=")
+    name = serve.removeprefix("PLE_HARNESS=").split(None, 1)[0]
+    assert name == "grok_hybrid"
+    assert re.fullmatch(r"[a-z][a-z0-9_]*", name)
+    assert serve.endswith("python -m ple_arena.serve")
+
+
+def test_wheelhouse_fits_glibc_2_31() -> None:
+    module = _build_wheels()
+    path = Path(__file__).resolve().parents[1] / "kit_entry" / "pins.json"
+    loaded: object = cast(object, json.loads(path.read_text(encoding="utf-8")))
+    assert isinstance(loaded, dict)
+    assert loaded.get("glibc_max") == "2.31"
+    pins = {key: value for key, value in loaded.items() if isinstance(key, str)}
+    assert module.audit_pins(pins) is None
+    wheels = pins.get("wheels")
+    assert isinstance(wheels, list)
+    names = [item.get("filename") for item in wheels if isinstance(item, dict) and item.get("dist") == "cryptography"]
+    assert names == ["cryptography-50.0.2-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"]
+    reason = module.unfit_wheel("cryptography-50.0.2-cp311-abi3-manylinux_2_34_x86_64.whl", (2, 31))
+    assert isinstance(reason, str)
+    assert "2.34" in reason
+    assert module.unfit_wheel(names[0], (2, 31)) is None
+
+
+def _build_wheels() -> ModuleType:
+    path = Path(__file__).resolve().parents[1] / "kit_entry" / "build_wheels.py"
+    spec = importlib.util.spec_from_file_location("kit_build_wheels", path)
+    if spec is None or spec.loader is None:
+        raise AssertionError("build_wheels.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_solver_pins_cover_both_abis_under_two_gib() -> None:

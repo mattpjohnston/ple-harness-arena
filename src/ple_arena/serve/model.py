@@ -42,7 +42,12 @@ class StreamingModel:
     ) -> ModelReply:
         if not self._base_url or not self._model:
             raise RuntimeError("MODEL_BASE_URL and MODEL_NAME are required")
-        payload: dict[str, object] = {"model": self._model, "messages": messages, "stream": True}
+        payload: dict[str, object] = {
+            "model": self._model,
+            "messages": messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
         if tools:
             payload["tools"] = tools
         for key in ("max_tokens", "reasoning_effort"):
@@ -70,16 +75,30 @@ class StreamingModel:
         except urllib.error.URLError as exc:
             raise RuntimeError(f"model connection failed: {exc.reason}") from exc
         with response:
+            event_name = b""
             while True:
                 line = response.readline()
                 if not line:
                     break
+                stripped = line.strip()
+                if not stripped:
+                    event_name = b""
+                    lines.append(line)
+                    continue
+                if stripped.startswith(b"event:"):
+                    event_name = stripped.split(b":", 1)[1].strip()
+                    lines.append(line)
+                    continue
+                failure = _stream_error(line, event_name)
+                if failure is not None:
+                    raise RuntimeError(failure)
                 lines.append(line)
                 text = _delta_text(line)
                 if text and self._on_delta is not None:
                     self._on_delta(text)
                 if _is_done(line):
                     break
+                event_name = b""
         return lines
 
 
@@ -179,7 +198,7 @@ def _take_tools(event: Mapping[str, object], tools: dict[int, dict[str, str]]) -
             continue
         slot = tools.setdefault(index, {"id": "", "name": "", "arguments": ""})
         ident = item.get("id")
-        if isinstance(ident, str):
+        if isinstance(ident, str) and ident and not slot["id"]:
             slot["id"] = ident
         function = item.get("function")
         if not isinstance(function, dict):
@@ -190,6 +209,36 @@ def _take_tools(event: Mapping[str, object], tools: dict[int, dict[str, str]]) -
             slot["name"] += name
         if isinstance(arguments, str):
             slot["arguments"] += arguments
+
+
+def _stream_error(line: bytes, event_name: bytes) -> str | None:
+    if event_name != b"error" and not _payload_error(line):
+        return None
+    detail = _error_detail(line)
+    return detail or "model stream error"
+
+
+def _payload_error(line: bytes) -> bool:
+    event = _event(line)
+    return event is not None and "error" in event
+
+
+def _error_detail(line: bytes) -> str:
+    event = _event(line)
+    if event is None:
+        data = _data(line)
+        if data is None:
+            return ""
+        return data.decode("utf-8", errors="replace").strip()
+    error = event.get("error", event.get("message"))
+    if isinstance(error, str):
+        return error
+    if isinstance(error, dict):
+        message = error.get("message")
+        if isinstance(message, str):
+            return message
+    message = event.get("message")
+    return message if isinstance(message, str) else ""
 
 
 def _event(line: bytes) -> dict[str, object] | None:

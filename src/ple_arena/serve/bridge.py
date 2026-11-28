@@ -27,6 +27,13 @@ class CancelClock(Protocol):
     def cancel(self) -> None: ...
 
 
+class _Flight:
+    def __init__(self) -> None:
+        loop = asyncio.get_running_loop()
+        self.ack: asyncio.Future[dict[str, object]] = loop.create_future()
+        self.harness: asyncio.Future[dict[str, object]] = loop.create_future()
+
+
 class ProtocolBridge:
     def __init__(self, socket: Sender, clock: CancelClock, limits: Limits) -> None:
         self._socket = socket
@@ -34,7 +41,7 @@ class ProtocolBridge:
         self._write_limit = limits.max_write_bytes
         self._slots = asyncio.Semaphore(MAX_IN_FLIGHT)
         self._send_lock = asyncio.Lock()
-        self._pending: dict[str, asyncio.Future[dict[str, object]]] = {}
+        self._inflight: dict[str, _Flight] = {}
         self._next = 0
         self.cancelled = False
         self._stopped = asyncio.Event()
@@ -49,17 +56,17 @@ class ProtocolBridge:
             self.fail_all(CANCELLED)
             return
         if isinstance(incoming, Result):
-            waiter = self._pending.get(incoming.id)
-            if waiter is not None and not waiter.done():
-                waiter.set_result(incoming.fields)
+            flight = self._inflight.get(incoming.id)
+            if flight is None:
+                return
+            self._fulfill(flight, incoming.fields)
 
     def fail_all(self, error: str) -> None:
         self.cancelled = True
         self._stopped.set()
         self._clock.cancel()
-        for waiter in self._pending.values():
-            if not waiter.done():
-                waiter.set_result({"ok": False, "error": error})
+        for flight in list(self._inflight.values()):
+            self._fulfill(flight, {"ok": False, "error": error})
 
     async def until_cancelled(self) -> None:
         await self._stopped.wait()
@@ -138,24 +145,44 @@ class ProtocolBridge:
         if self.cancelled:
             return {"ok": False, "error": CANCELLED}
         await self._slots.acquire()
-        try:
-            return await self._exchange(kind, fields)
-        finally:
-            self._slots.release()
-
-    async def _exchange(self, kind: str, fields: dict[str, object]) -> dict[str, object]:
         if self.cancelled:
+            self._slots.release()
             return {"ok": False, "error": CANCELLED}
         self._next += 1
         ident = str(self._next)
-        frame = request_frame(kind, ident, fields)
-        waiter: asyncio.Future[dict[str, object]] = asyncio.get_running_loop().create_future()
-        self._pending[ident] = waiter
         try:
+            frame = request_frame(kind, ident, fields)
+        except Exception:
+            self._slots.release()
+            raise
+        flight = _Flight()
+        self._inflight[ident] = flight
+        flight.ack.add_done_callback(lambda _done: self._release(ident))
+        sent = False
+        try:
+            if self.cancelled:
+                self._fulfill(flight, {"ok": False, "error": CANCELLED})
+                return await asyncio.shield(flight.harness)
+            sent = True
             await self._send(frame)
-            return await waiter
-        finally:
-            self._pending.pop(ident, None)
+            return await asyncio.shield(flight.harness)
+        except asyncio.CancelledError:
+            if not sent:
+                self._fulfill(flight, {"ok": False, "error": CANCELLED})
+            raise
+        except Exception:
+            self._fulfill(flight, {"ok": False, "error": "send failed"})
+            raise
+
+    def _fulfill(self, flight: _Flight, fields: dict[str, object]) -> None:
+        if not flight.harness.done():
+            flight.harness.set_result(fields)
+        if not flight.ack.done():
+            flight.ack.set_result(fields)
+
+    def _release(self, ident: str) -> None:
+        self._inflight.pop(ident, None)
+        self._slots.release()
 
     async def _send(self, frame: str) -> None:
         async with self._send_lock:

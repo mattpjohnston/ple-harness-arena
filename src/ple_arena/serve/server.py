@@ -1,5 +1,6 @@
 """On cancel the evaluator keeps the socket open for ten seconds
-(docs/upstream/protocol.md section 4).
+(docs/upstream/protocol.md section 4). The flush stops one second sooner
+so done is sent while that socket is still open.
 """
 
 from __future__ import annotations
@@ -144,6 +145,8 @@ async def _read(socket: ServerConnection, bridge: ProtocolBridge) -> None:
             if isinstance(raw, str):
                 bridge.feed(raw)
     except ConnectionClosed:
+        pass
+    finally:
         bridge.fail_all("connection closed")
 
 
