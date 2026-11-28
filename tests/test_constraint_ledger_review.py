@@ -758,6 +758,24 @@ def test_growth_spellings_are_residual_and_bounded(tmp_path: Path) -> None:
     assert _finish(tmp_path, "y=factorial(4)\nWrite /app/report.pdf.", "y = 24\n").error is None
 
 
+def test_computed_magnitude_stops_the_enclosing_op() -> None:
+    for instruction in (
+        "y=2**stieltjes(500)\n",
+        "y=2**stieltjes(2000)\n",
+        "y=factorial(stieltjes(2000))\n",
+    ):
+        started = time.perf_counter()
+        _assert_sympy(instruction, "y = 1\n", passed=False, detail="residual")
+        assert time.perf_counter() - started < 1
+    started = time.perf_counter()
+    _assert_sympy("y=stieltjes(2000)+1\n", "y = 1\n", passed=False, detail="residual")
+    assert time.perf_counter() - started < 2
+    _assert_sympy("y=2**(stieltjes(3)*0)\n", "y = 1\n", passed=True)
+    _assert_sympy("y=gamma(factorial(3))\n", "y = 120\n", passed=True)
+    _assert_sympy("y=factorial(factorial(3))\n", "y = 720\n", passed=True)
+    _assert_sympy("y=2**(2+3)\n", "y = 32\n", passed=True)
+
+
 def test_uncapped_calls_in_cap_position_stay_residual() -> None:
     for instruction in (
         "y=2**andre(8000)\n",
