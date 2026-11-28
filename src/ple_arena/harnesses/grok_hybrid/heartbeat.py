@@ -19,6 +19,9 @@ CANCEL_WINDOW_SEC = 10.0
 DONE_RESERVE_SEC = 4.0
 CANCEL_FLUSH_SEC = CANCEL_WINDOW_SEC - DONE_RESERVE_SEC
 ABANDON_SEC = 0.25
+# A model that awaits a few real milliseconds must finish before an idle sleep
+# advances a fake clock by HEARTBEAT_SEC.
+_CALL_GRACE_SEC = 0.02
 
 
 def cancelled(clock: Clock) -> bool:
@@ -47,7 +50,10 @@ async def complete_with_heartbeat(
                 break
             if cancelled(clock):
                 return await _finish_or_drop(call, clock)
-            step = _idle_step(clock)
+            await asyncio.wait({call}, timeout=_CALL_GRACE_SEC)
+            if call.done():
+                break
+            step = None if cancelled(clock) else _idle_step(clock)
             if step is None:
                 return await _finish_or_drop(call, clock)
             sleep_task = asyncio.create_task(clock.sleep(step))
@@ -60,9 +66,6 @@ async def complete_with_heartbeat(
                 return await _finish_or_drop(call, clock)
             await bridge.log("heartbeat")
         return await _result(call)
-    except asyncio.CancelledError:
-        await _abandon(call)
-        raise
     finally:
         await _abandon(call)
 

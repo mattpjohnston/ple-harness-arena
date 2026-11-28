@@ -63,7 +63,7 @@ def check_deliverable_bytes(suffix: str, data: bytes) -> Report:
 
 def draft_bytes(suffix: str) -> bytes | None:
     kind = suffix.lower()
-    if kind in _TEXT_SUFFIXES:
+    if kind in _TEXT_SUFFIXES and kind != ".ifc":
         return f"{_DRAFT_TEXT}\n".encode()
     if kind == ".csv":
         return b"item,value\npending,0\n"
@@ -108,16 +108,22 @@ def _is_json_placeholder(data: bytes) -> bool:
 
 
 def _is_docx_placeholder(data: bytes) -> bool:
-    root = ElementTree.fromstring(_zip_read(data, _DOCX_MAIN))
+    try:
+        root = ElementTree.fromstring(_zip_read(data, _DOCX_MAIN))
+    except (ValueError, zipfile.BadZipFile, ElementTree.ParseError):
+        return False
     text = "".join(node.text or "" for node in root.iter(f"{_DOCX_NS}t")).strip()
     return not text or text.lower() == _DRAFT_TEXT.lower()
 
 
 def _is_xlsx_placeholder(data: bytes) -> bool:
-    names = _worksheet_names(data)
-    if not names:
+    try:
+        names = _worksheet_names(data)
+        if not names:
+            return False
+        return all(_sheet_is_placeholder(_zip_read(data, name)) for name in names)
+    except (ValueError, zipfile.BadZipFile, ElementTree.ParseError):
         return False
-    return all(_sheet_is_placeholder(_zip_read(data, name)) for name in names)
 
 
 def _sheet_is_placeholder(sheet: bytes) -> bool:

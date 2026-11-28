@@ -12,7 +12,7 @@ from ple_arena.harnesses.grok_hybrid.catalogue import (
     SEARCH_NAME,
     CatalogueTool,
     prune_catalogue,
-    public_name,
+    public_names,
     search_hits,
 )
 from ple_arena.harnesses.grok_hybrid.checkpoint import (
@@ -23,7 +23,7 @@ from ple_arena.harnesses.grok_hybrid.checkpoint import (
     write_guarded,
 )
 from ple_arena.harnesses.grok_hybrid.heartbeat import cancelled, complete_with_heartbeat
-from ple_arena.harnesses.grok_hybrid.mcp_client import CatalogueSnapshot, call_tool, load_catalogue
+from ple_arena.harnesses.grok_hybrid.mcp_client import CatalogueSnapshot, McpClient, call_tool, load_catalogue
 from ple_arena.harnesses.grok_hybrid.office import render_deliverable
 from ple_arena.harnesses.grok_hybrid.plan import CheckKind, CheckSpec, normalize_path, parse_plan, with_check
 from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import check_deliverable_bytes, draft_bytes
@@ -35,7 +35,13 @@ from ple_arena.harnesses.grok_hybrid.ple_diag.stability import (
     parse_stability_limits,
 )
 from ple_arena.harnesses.grok_hybrid.ple_diag.units import check_units_data
-from ple_arena.harnesses.grok_hybrid.runtime import out_of_time, report_usage, task_shell, write_chunked
+from ple_arena.harnesses.grok_hybrid.runtime import (
+    PROTOCOL_READ_LIMIT,
+    out_of_time,
+    report_usage,
+    task_shell,
+    write_chunked,
+)
 from ple_arena.interface import Bridge, Clock, ModelClient, ModelReply, Outcome, TaskMessage, ToolCall
 
 _STOP_MARGIN_SEC = 90.0
@@ -142,10 +148,15 @@ _TOOLS: list[dict[str, Any]] = [
 ]
 
 
+async def write_initial_drafts(bridge: Bridge, task: TaskMessage) -> None:
+    plan = parse_plan(task.instruction, task.workdir)
+    await _draft(bridge, task, plan.checks)
+
+
 async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
     try:
         await _install(bridge, task)
-        plan = parse_plan(task.instruction)
+        plan = parse_plan(task.instruction, task.workdir)
         checks = plan.checks
         input_paths = frozenset(plan.inputs)
         trusted = await _capture_limits(bridge, checks)
@@ -157,7 +168,8 @@ async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient,
         baseline_deadline(clock, task.limits.agent_timeout_sec),
     )
     await capture_existing(bridge, checkpoint)
-    catalogue = await load_catalogue(bridge, task.mcp_servers)
+    client = McpClient()
+    catalogue = await load_catalogue(bridge, task.mcp_servers, client)
     pinned: set[str] = set()
     return await _run_turns(
         task,
@@ -170,6 +182,7 @@ async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient,
         checkpoint=checkpoint,
         catalogue=catalogue,
         pinned=pinned,
+        client=client,
     )
 
 
@@ -185,6 +198,7 @@ async def _run_turns(
     checkpoint: BaselineCheckpoint,
     catalogue: CatalogueSnapshot,
     pinned: set[str],
+    client: McpClient,
 ) -> Outcome:
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _SYSTEM},
@@ -216,6 +230,8 @@ async def _run_turns(
         ordinary = [call for call in reply.tool_calls if call.name != "finish"]
         finishes = [call for call in reply.tool_calls if call.name == "finish"]
         for call in ordinary:
+            if cancelled(clock):
+                return await _halt_outcome(bridge, task, checks, checkpoint, clock)
             text, checks = await _dispatch_tool(
                 bridge,
                 task,
@@ -226,10 +242,14 @@ async def _run_turns(
                 checkpoint=checkpoint,
                 catalogue=catalogue,
                 pinned=pinned,
+                client=client,
+                clock=clock,
             )
             messages.append(_tool_result(call.id, text))
         if not finishes:
             continue
+        if cancelled(clock):
+            return await _halt_outcome(bridge, task, checks, checkpoint, clock)
         summary = _finish_summary(finishes[-1], reply.content or "")
         passed, last_detail = await _finish_gate(bridge, checks, trusted, summary)
         if passed:
@@ -490,7 +510,7 @@ async def _evaluate_check(bridge: Bridge, spec: CheckSpec, trusted: TrustedLimit
     if raw is None:
         report = Report.from_findings((Finding("open", False, "file is missing"),))
     elif spec.kind == "deliverable":
-        report = check_deliverable_bytes(Path(spec.path).suffix, raw)
+        report = _deliverable_report(spec.path, raw)
     else:
         try:
             payload = _decode_json(spec.path, raw)
@@ -504,6 +524,23 @@ async def _evaluate_check(bridge: Bridge, spec: CheckSpec, trusted: TrustedLimit
             else:
                 report = check_stability_data(payload, limits=trusted.stability.get(spec.path, StabilityLimits()))
     return _prefix(spec.kind, spec.path, report)
+
+
+def _deliverable_report(path: str, raw: bytes) -> Report:
+    suffix = Path(path).suffix.lower()
+    if len(raw) >= PROTOCOL_READ_LIMIT and _capped_magic(suffix, raw):
+        return Report.from_findings((Finding("open", True, "read_file capped the file"),))
+    return check_deliverable_bytes(suffix, raw)
+
+
+def _capped_magic(suffix: str, raw: bytes) -> bool:
+    if suffix in {".xlsx", ".docx", ".pptx"}:
+        return raw.startswith(b"PK\x03\x04")
+    if suffix == ".pdf":
+        return raw.startswith(b"%PDF-")
+    if suffix == ".ifc":
+        return raw.startswith(b"ISO-10303-21")
+    return False
 
 
 def _decode_json(path: str, raw: bytes) -> object:
@@ -602,11 +639,13 @@ async def _dispatch_tool(
     checkpoint: BaselineCheckpoint,
     catalogue: CatalogueSnapshot,
     pinned: set[str],
+    client: McpClient,
+    clock: Clock,
 ) -> tuple[str, tuple[CheckSpec, ...]]:
     kind = _TOOL_KINDS.get(call.name)
     if kind is not None:
         return await _run_check_tool(bridge, checks, trusted, call, kind, input_paths=input_paths, workdir=task.workdir)
-    text = await _plain_tool(bridge, task, call, checkpoint, catalogue, pinned=pinned)
+    text = await _plain_tool(bridge, task, call, checkpoint, catalogue, pinned=pinned, client=client, clock=clock)
     return text, checks
 
 
@@ -618,13 +657,15 @@ async def _plain_tool(
     catalogue: CatalogueSnapshot,
     *,
     pinned: set[str],
+    client: McpClient,
+    clock: Clock,
 ) -> str:
     if call.name == "write_file":
         return await _write_tool(bridge, task, call, checkpoint)
     if call.name == "read_file":
         return await _read_tool(bridge, task, call)
     if call.name == "exec":
-        return await _exec_tool(bridge, task, call, checkpoint)
+        return await _exec_tool(bridge, task, call, checkpoint, clock)
     if call.name == SEARCH_NAME:
         query, offset = _search_args(call)
         text = search_hits(catalogue.tools, query, offset=offset)
@@ -632,8 +673,8 @@ async def _plain_tool(
         return text
     listed = _mcp_tool(catalogue, call.name)
     if listed is not None:
-        pinned.add(listed.name)
-        return await call_tool(bridge, listed, _object_args(call))
+        pinned.add(public_names(catalogue.tools)[id(listed)])
+        return await call_tool(bridge, listed, _object_args(call), client)
     return f"unknown tool {call.name}"
 
 
@@ -659,7 +700,7 @@ async def _run_check_tool(
         and not any(spec.kind == "deliverable" and spec.path == rel for spec in checks)
     ):
         return f"{rel} is a supplied input file, not a requested deliverable", checks
-    checks = with_check(checks, kind, rel)
+    checks = with_check(checks, kind, rel, workdir)
     report = await _evaluate_check(bridge, CheckSpec(kind, rel), trusted)
     return _finding_lines(json.dumps(report.to_json())), checks
 
@@ -674,13 +715,16 @@ def _search_args(call: ToolCall) -> tuple[str, int]:
 
 
 def _pin_search(text: str, pinned: set[str]) -> None:
-    for name in re.findall(r"\bname=([A-Za-z0-9_.-]+)", text):
+    if text.startswith("No keyword match"):
+        return
+    for name in re.findall(r"\bpublic=([A-Za-z0-9_]{1,64})\b", text):
         pinned.add(name)
 
 
 def _mcp_tool(catalogue: CatalogueSnapshot, call_name: str) -> CatalogueTool | None:
+    names = public_names(catalogue.tools)
     for tool in catalogue.tools:
-        if public_name(tool) == call_name:
+        if names[id(tool)] == call_name:
             return tool
     return None
 
@@ -722,12 +766,14 @@ async def _exec_tool(
     task: TaskMessage,
     call: ToolCall,
     checkpoint: BaselineCheckpoint,
+    clock: Clock,
 ) -> str:
     command = _object_args(call).get("command")
     if not isinstance(command, str) or not command.strip():
         return "exec needs a command"
     result = await bridge.exec(task_shell(command), timeout_sec=task.limits.exec_timeout_sec)
-    await capture_existing(bridge, checkpoint)
+    if not cancelled(clock):
+        await capture_existing(bridge, checkpoint)
     body = result.output
     if len(body) > _READ_CAP:
         body = body[:_READ_CAP] + "\ntruncated"

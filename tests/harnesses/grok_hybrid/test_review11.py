@@ -10,17 +10,21 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from ple_arena.harnesses.grok_hybrid import HARNESS, mcp_client
+from ple_arena.harnesses.grok_hybrid import HARNESS
 from ple_arena.harnesses.grok_hybrid.catalogue import CatalogueTool, prune_catalogue, search_hits
 from ple_arena.harnesses.grok_hybrid.checkpoint import BaselineCheckpoint
+from ple_arena.harnesses.grok_hybrid.cross_check import deliverable_paths, run_cross_check
+from ple_arena.harnesses.grok_hybrid.gate import _pin_search
 from ple_arena.harnesses.grok_hybrid.heartbeat import (
     ABANDON_SEC,
     CANCEL_FLUSH_SEC,
     complete_with_heartbeat,
 )
-from ple_arena.harnesses.grok_hybrid.plan import normalize_path
+from ple_arena.harnesses.grok_hybrid.mcp_client import McpClient, load_catalogue
+from ple_arena.harnesses.grok_hybrid.plan import normalize_path, parse_plan
 from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import check_deliverable_bytes, draft_bytes
-from ple_arena.interface import HttpResult, McpServer, ModelReply, Outcome, TaskMessage, ToolCall
+from ple_arena.harnesses.grok_hybrid.runtime import PROTOCOL_READ_LIMIT, task_shell
+from ple_arena.interface import ExecResult, HttpResult, McpServer, ModelReply, Outcome, TaskMessage, ToolCall
 from ple_arena.suite.grading import load_grader
 from ple_arena.suite.models import chat_payload, load_scripted, parse_chat_body
 from ple_arena.suite.tasks import discover_tasks
@@ -91,7 +95,6 @@ def test_p0_1_exec_deliverable_is_not_replaced_by_the_older_baseline(tmp_path: P
 
 
 def test_p0_3_sse_catalogue_loads(tmp_path: Path) -> None:
-    mcp_client._SESSIONS.clear()
     task = TaskMessage(
         instruction="Write /app/valve.json.",
         mcp_servers=(McpServer(name="apps", url="http://127.0.0.1:9/mcp/"),),
@@ -105,7 +108,6 @@ def test_p0_3_sse_catalogue_loads(tmp_path: Path) -> None:
 
 
 def test_p0_4_mcp_task_dispatches_the_tool_call(tmp_path: Path) -> None:
-    mcp_client._SESSIONS.clear()
     task = TaskMessage(
         instruction="Write: /app/out.json\nUse the valve schedule.",
         mcp_servers=(McpServer(name="apps", url="http://127.0.0.1:9/mcp/"),),
@@ -222,8 +224,7 @@ def test_p1_3_short_io_does_not_burn_the_budget_and_payload_omits_heartbeat_sec(
             **options: Any,
         ) -> ModelReply:
             del messages, tools, options
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.005)
             return ModelReply(content="ok", input_tokens=1, output_tokens=1)
 
     task = TaskMessage(instruction="Write memo.md.")
@@ -234,9 +235,18 @@ def test_p1_3_short_io_does_not_burn_the_budget_and_payload_omits_heartbeat_sec(
     assert clock.elapsed() < 1800
     payload = chat_payload("scripted", [], None, {"stream": True, "heartbeat_sec": 600})
     assert payload["stream"] is True
+    assert payload["stream_options"] == {"include_usage": True}
     assert "heartbeat_sec" not in payload
-    parsed = parse_chat_body(b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n', "scripted")
-    assert parsed.content == "hi"
+    commented = b': ping\n\nevent: message\ndata: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n'
+    assert parse_chat_body(commented, "scripted").content == "hi"
+    continued = (
+        b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1",'
+        b'"function":{"name":"exec","arguments":""}}]}}]}\n\n'
+        b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"",'
+        b'"function":{"arguments":"{}"}}]}}]}\n\n'
+        b"data: [DONE]\n"
+    )
+    assert parse_chat_body(continued, "scripted").tool_calls[0].id == "call_1"
 
 
 def test_p1_4_pdf_and_a_later_worksheet_pass() -> None:
@@ -275,12 +285,11 @@ def test_p1_6_model_exec_prefixes_the_toolbelt_path(tmp_path: Path) -> None:
         ]
     )
     asyncio.run(HARNESS.run(task, bridge, model, FakeClock()))
-    assert any(command.startswith("PYTHONPATH=.wheels/site") for command in bridge.commands)
+    assert any(command.startswith('export PYTHONPATH="$PWD/.wheels/site') for command in bridge.commands)
     assert not any(path.startswith("/tmp/.toolbelt/") for path in bridge.paths)
 
 
 def test_p1_7_session_is_reused_and_http_errors_fail(tmp_path: Path) -> None:
-    mcp_client._SESSIONS.clear()
     task = TaskMessage(
         instruction="Write /app/valve.json.",
         mcp_servers=(McpServer(name="apps", url="http://127.0.0.1:9/mcp/"),),
@@ -300,7 +309,6 @@ def test_p1_7_session_is_reused_and_http_errors_fail(tmp_path: Path) -> None:
     asyncio.run(HARNESS.run(task, bridge, model, FakeClock()))
     assert bridge.initializes == 1
 
-    mcp_client._SESSIONS.clear()
     broken = _StatusBridge(tmp_path, task)
     empty = _Model([ModelReply(content='{"tag": "V-14"}\n', input_tokens=1, output_tokens=1)])
     asyncio.run(HARNESS.run(task, broken, empty, FakeClock()))
@@ -312,6 +320,8 @@ def test_p1_8_normalize_path_uses_the_workdir_and_rejects_dotdot() -> None:
     assert normalize_path("/app/out.json", "/work") == ""
     assert normalize_path("../secret", "/work") == ""
     assert normalize_path("/work/../secret", "/work") == ""
+    assert parse_plan("Write: /work/memo.md\n", "/work").outputs == ("memo.md",)
+    assert parse_plan("Write: /app/memo.md\n", "/work").outputs == ()
 
 
 def test_p1_9_scripted_turns_and_drafts_score_zero(tmp_path: Path) -> None:
@@ -385,6 +395,132 @@ def test_p1_10_grader_traps(tmp_path: Path) -> None:
     assert graded.hard_constraints_met is False
 
     assert not Path("suite/tasks/mcp-boring-log/workspace/depths.csv").exists()
+
+
+def test_new_p0_1_task_shell_covers_compound_commands(tmp_path: Path) -> None:
+    task = TaskMessage(instruction="Write memo.md.", workdir="/app")
+    bridge = LocalBridge(tmp_path, task)
+    commands = (
+        'echo hi && python3 -c \'import os; print(os.environ.get("PYTHONPATH", ""))\'',
+        "if true; then python3 -c 'import os; print(os.environ[\"PYTHONPATH\"])'; fi",
+    )
+    for command in commands:
+        result = asyncio.run(bridge.exec(task_shell(command), timeout_sec=30))
+        assert result.exit_code == 0, result.output
+        assert ".wheels/site" in result.output
+
+
+def test_new_p0_2_deliverable_line_does_not_overwrite_a_pdf(tmp_path: Path) -> None:
+    (tmp_path / "report.pdf").write_bytes(b"%PDF-1.4\n")
+    task = TaskMessage(instruction="Deliverable: /app/report.pdf\nSummarise the drawing.\n", workdir="/app")
+    reply = ModelReply(
+        content="# Calculation\n\nCross-check draft. No figure yet.\n",
+        input_tokens=1,
+        output_tokens=1,
+        model="scripted",
+    )
+    model = _Model([reply] * 24)
+    outcome = asyncio.run(HARNESS.run(task, LocalBridge(tmp_path, task), model, FakeClock()))
+    assert outcome.error is None
+    assert (tmp_path / "report.pdf").read_bytes() == b"%PDF-1.4\n"
+    assert model.tools[0] is not None
+    assert any(tool.get("function", {}).get("name") == "exec" for tool in model.tools[0])
+    paths = deliverable_paths("Deliverable: /app/../secret.md\n", "/app")
+    assert paths == ["/app/deliverable.md"]
+
+
+def test_new_p0_3_each_task_client_initializes_and_a_404_retries(tmp_path: Path) -> None:
+    task = TaskMessage(
+        instruction="Write /app/valve.json.",
+        mcp_servers=(McpServer(name="apps", url="http://127.0.0.1:9/mcp/"),),
+    )
+    bridge = _JsonBridge(tmp_path, task, "tag V-14")
+    first = asyncio.run(load_catalogue(bridge, task.mcp_servers, McpClient()))
+    second = asyncio.run(load_catalogue(bridge, task.mcp_servers, McpClient()))
+    assert first.tools
+    assert second.tools
+    assert bridge.initializes == 2
+
+    stale = _StaleBridge(tmp_path, task)
+    loaded = asyncio.run(load_catalogue(stale, task.mcp_servers, McpClient()))
+    assert stale.initializes == 2
+    assert loaded.tools
+
+
+def test_new_p0_4_prose_does_not_finish_a_docx(tmp_path: Path) -> None:
+    task = TaskMessage(instruction="Write /app/memo.docx.", workdir="/app")
+    reply = ModelReply(
+        content="Let me first check feeder.txt before calculating.\n",
+        input_tokens=1,
+        output_tokens=1,
+        model="scripted",
+    )
+    outcome = asyncio.run(HARNESS.run(task, LocalBridge(tmp_path, task), _Model([reply] * 24), FakeClock()))
+    assert outcome.error is not None
+    assert "Let me first check" not in _docx_text(tmp_path / "memo.docx")
+
+
+def test_new_p0_5_mid_turn_cancel_skips_later_tools(tmp_path: Path) -> None:
+    clock = FakeClock()
+    task = TaskMessage(instruction="Write memo.md.", workdir="/app")
+    bridge = _BurnBridge(tmp_path, task, clock)
+    call = ModelReply(
+        content=None,
+        tool_calls=(
+            ToolCall(id="e", name="exec", arguments=json.dumps({"command": "echo hi"})),
+            ToolCall(id="w", name="write_file", arguments=json.dumps({"path": "after.txt", "content": "late"})),
+        ),
+        input_tokens=1,
+        output_tokens=1,
+        model="scripted",
+    )
+    outcome = asyncio.run(HARNESS.run(task, bridge, _Model([call]), clock))
+    assert isinstance(outcome, Outcome)
+    assert bridge.execs == 1
+    assert not (tmp_path / "after.txt").exists()
+
+    stopped = FakeClock(budget_sec=0)
+    cross = TaskMessage(instruction="[cross-check]\nDeliverable: /app/calc.md\n", workdir="/app")
+    asyncio.run(run_cross_check(cross, LocalBridge(tmp_path, cross), _Model([]), stopped))
+    assert not (tmp_path / "calc.md").exists()
+
+
+def test_header_csv_and_capped_zip_follow_the_seal_rules() -> None:
+    header = b"name,status,symbolic,numerical,units,tolerance_rel,tolerance_abs,figure,explanation\n"
+    drafts = BaselineCheckpoint(("out.csv",), 5400)
+    drafts.commit("out.csv", header)
+    assert not drafts.sealed()
+    assert draft_bytes(".ifc") is None
+    blob = b"PK\x03\x04" + b"\x00" * (PROTOCOL_READ_LIMIT - 4)
+    capped = BaselineCheckpoint(("book.xlsx",), 5400)
+    capped.commit("book.xlsx", blob)
+    assert capped.sealed()
+
+
+def test_public_names_stay_unique_and_browse_pages_are_not_pinned() -> None:
+    dash = CatalogueTool("get-valve", "Valve.", {"type": "object", "properties": {}}, "apps", "http://h")
+    under = CatalogueTool("get_valve", "Other valve.", {"type": "object", "properties": {}}, "apps", "http://h")
+    cad = CatalogueTool("export", "Cad export.", {"type": "object", "properties": {}}, "cad", "http://cad")
+    docs = CatalogueTool("export", "Doc export.", {"type": "object", "properties": {}}, "docs", "http://docs")
+    query = "get-valve get_valve export"
+    sent = _names(list(prune_catalogue([dash, under, cad, docs], query).tools))
+    mcp = [name for name in sent if name.startswith("mcp_")]
+    assert len(mcp) == len(set(mcp))
+    assert all(len(name) <= 64 for name in mcp)
+    assert "mcp_cad__export" in mcp
+    assert "mcp_docs__export" in mcp
+    sheet = CatalogueTool("sheets/read", "Read a sheet.", {"type": "object", "properties": {}}, "apps", "http://h")
+    hits = search_hits([sheet], "sheets")
+    pinned: set[str] = set()
+    _pin_search(hits, pinned)
+    assert pinned == {"mcp_apps__sheets_read"}
+    _pin_search(search_hits([sheet, dash], "weather"), pinned)
+    assert pinned == {"mcp_apps__sheets_read"}
+
+
+def _docx_text(path: Path) -> str:
+    with zipfile.ZipFile(path) as archive:
+        return archive.read("word/document.xml").decode()
 
 
 def _names(tools: list[dict[str, Any]] | None) -> list[str]:
@@ -545,3 +681,61 @@ class _CommandBridge(LocalBridge):
     async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
         self.paths.append(path)
         return await super().write_file(path, content, append=append)
+
+
+class _StaleBridge(LocalBridge):
+    def __init__(self, workdir: Path, task: TaskMessage) -> None:
+        super().__init__(workdir, task)
+        self.initializes = 0
+
+    async def http(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+        timeout_sec: int | None = None,
+    ) -> HttpResult:
+        del method, url, timeout_sec
+        payload = json.loads(body or b"{}")
+        method_name = payload.get("method")
+        if method_name == "initialize":
+            self.initializes += 1
+            session = "stale" if self.initializes == 1 else "fresh"
+            result = {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "serverInfo": {"name": "apps", "version": "0"},
+            }
+            encoded = json.dumps({"jsonrpc": "2.0", "id": payload.get("id"), "result": result}).encode()
+            return HttpResult(ok=True, status=200, headers={"Mcp-Session-Id": session}, body=encoded)
+        if method_name == "notifications/initialized":
+            return HttpResult(ok=True, status=202, body=b"")
+        if (headers or {}).get("Mcp-Session-Id") == "stale":
+            return HttpResult(ok=False, status=404, error="HTTP 404")
+        result = {
+            "tools": [
+                {
+                    "name": "valve_export",
+                    "description": "Export the valve schedule.",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
+            ]
+        }
+        encoded = json.dumps({"jsonrpc": "2.0", "id": payload.get("id"), "result": result}).encode()
+        return HttpResult(ok=True, status=200, body=encoded)
+
+
+class _BurnBridge(LocalBridge):
+    def __init__(self, workdir: Path, task: TaskMessage, clock: FakeClock) -> None:
+        super().__init__(workdir, task)
+        self.clock = clock
+        self.execs = 0
+
+    async def exec(self, command: str, timeout_sec: int | None = None) -> ExecResult:
+        del command, timeout_sec
+        self.execs += 1
+        left = self.clock.remaining()
+        if left:
+            self.clock.advance(left)
+        return ExecResult(exit_code=0, output="ok")

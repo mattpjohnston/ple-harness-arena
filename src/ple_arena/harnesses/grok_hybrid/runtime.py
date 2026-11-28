@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from ple_arena.interface import Bridge, Clock, ModelReply
 
-# The serve protocol accepts at most 10 MB in one write_file frame.
+# The serve protocol accepts at most 10 MB in one write_file or read_file frame.
 PROTOCOL_WRITE_LIMIT = 10_000_000
+PROTOCOL_READ_LIMIT = 10_000_000
 DIAGNOSTIC_STOP_MARGIN_SEC = 90.0
 
 
@@ -15,7 +16,12 @@ def out_of_time(clock: Clock, margin_sec: float) -> bool:
 
 
 def task_shell(command: str) -> str:
-    return f"PYTHONPATH=.wheels/site${{PYTHONPATH:+:$PYTHONPATH}} {command}"
+    """Export the staged site, then run `command` as its own shell program.
+
+    A prefix assignment only applies to one simple command. `if`, `for`, `&&`,
+    and a second statement would otherwise lose `.wheels/site`.
+    """
+    return f'export PYTHONPATH="$PWD/.wheels/site${{PYTHONPATH:+:$PYTHONPATH}}"\n{command}'
 
 
 async def report_usage(bridge: Bridge, reply: ModelReply) -> None:

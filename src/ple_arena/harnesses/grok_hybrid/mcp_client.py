@@ -17,8 +17,11 @@ from ple_arena.interface import Bridge, HttpResult, McpServer
 _PROTOCOL = "2024-11-05"
 _MAX_PAGES = 20
 _ACCEPT = "application/json, text/event-stream"
-_SESSIONS: dict[tuple[int, str], _Session] = {}
 _IDS = itertools.count(1)
+
+
+class _StaleSessionError(Exception):
+    """The server rejected the cached session id."""
 
 
 @dataclass(frozen=True)
@@ -32,44 +35,50 @@ class CatalogueSnapshot:
         return None
 
 
-async def load_catalogue(bridge: Bridge, servers: tuple[McpServer, ...]) -> CatalogueSnapshot:
+class McpClient:
+    """MCP sessions for one task. The next task gets a new client."""
+
+    def __init__(self) -> None:
+        self._sessions: dict[str, _Session] = {}
+
+    async def open(self, bridge: Bridge, server: McpServer) -> _Session:
+        cached = self._sessions.get(server.url)
+        if cached is not None:
+            return cached
+        session = await _initialize(bridge, server)
+        self._sessions[server.url] = session
+        return session
+
+    def drop(self, url: str) -> None:
+        self._sessions.pop(url, None)
+
+
+async def load_catalogue(bridge: Bridge, servers: tuple[McpServer, ...], client: McpClient) -> CatalogueSnapshot:
     found: list[CatalogueTool] = []
     for server in servers:
         try:
-            found.extend(await _list_server(bridge, server))
-        except (ValueError, UnicodeError, json.JSONDecodeError):
+            found.extend(await _list_server(bridge, server, client))
+        except (ValueError, UnicodeError, json.JSONDecodeError, _StaleSessionError):
             await bridge.log(f"catalogue list failed for {server.name}")
     return CatalogueSnapshot(tuple(found))
 
 
-async def call_tool(bridge: Bridge, tool: CatalogueTool, arguments: dict[str, Any]) -> str:
+async def call_tool(bridge: Bridge, tool: CatalogueTool, arguments: dict[str, Any], client: McpClient) -> str:
     server = McpServer(name=tool.server_name, url=tool.server_url)
     try:
-        session = await _session(bridge, server)
-        result = await _rpc(bridge, server, "tools/call", {"name": tool.name, "arguments": arguments}, session)
-    except (ValueError, UnicodeError, json.JSONDecodeError):
+        result = await _rpc(bridge, server, "tools/call", {"name": tool.name, "arguments": arguments}, client)
+    except (ValueError, UnicodeError, json.JSONDecodeError, _StaleSessionError):
         return f"tool call failed for {tool.name}"
     text = _call_text(result)
     return text if text else f"{tool.name} returned no text"
 
 
-async def _session(bridge: Bridge, server: McpServer) -> _Session:
-    key = (id(bridge), server.url)
-    cached = _SESSIONS.get(key)
-    if cached is not None:
-        return cached
-    session = await _initialize(bridge, server)
-    _SESSIONS[key] = session
-    return session
-
-
-async def _list_server(bridge: Bridge, server: McpServer) -> list[CatalogueTool]:
-    session = await _session(bridge, server)
+async def _list_server(bridge: Bridge, server: McpServer, client: McpClient) -> list[CatalogueTool]:
     tools: list[CatalogueTool] = []
     cursor: str | None = None
     for _page in range(_MAX_PAGES):
         params: dict[str, Any] = {} if cursor is None else {"cursor": cursor}
-        result = await _rpc(bridge, server, "tools/list", params, session)
+        result = await _rpc(bridge, server, "tools/list", params, client)
         raw_tools = result.get("tools")
         if isinstance(raw_tools, list):
             for item in raw_tools:
@@ -116,13 +125,24 @@ async def _rpc(
     server: McpServer,
     method: str,
     params: dict[str, Any],
-    session: _Session | None,
+    client: McpClient,
 ) -> dict[str, Any]:
-    result, _headers = await _rpc_raw(bridge, server, method, params, session)
-    if not isinstance(result, dict):
-        msg = f"{method} returned no result"
-        raise ValueError(msg)
-    return result
+    for attempt in (1, 2):
+        session = await client.open(bridge, server)
+        try:
+            result, _headers = await _rpc_raw(bridge, server, method, params, session)
+        except _StaleSessionError:
+            client.drop(server.url)
+            if attempt == 2:
+                msg = f"{method} HTTP 404"
+                raise ValueError(msg) from None
+            continue
+        if not isinstance(result, dict):
+            msg = f"{method} returned no result"
+            raise ValueError(msg)
+        return result
+    msg = f"{method} HTTP 404"
+    raise ValueError(msg)
 
 
 async def _rpc_raw(
@@ -157,6 +177,9 @@ def _decode(result: HttpResult, method: str, request_id: int) -> tuple[Any, dict
     if result.truncated:
         msg = f"{method} response was truncated"
         raise ValueError(msg)
+    if result.status == 404:
+        msg = f"{method} HTTP 404"
+        raise _StaleSessionError(msg)
     if result.status and not 200 <= result.status < 300:
         msg = result.error or f"{method} HTTP {result.status}"
         raise ValueError(msg)

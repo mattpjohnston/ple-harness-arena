@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -48,13 +49,33 @@ class PrunedCatalogue:
     used_search: bool
 
 
+_NAME_LIMIT = 64
+
+
 def _safe(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]", "_", name)
 
 
 def public_name(entry: CatalogueTool) -> str:
-    """OpenAI function name. Built-in names stay unprefixed. MCP names do not collide with them."""
+    """OpenAI function name before collision suffixes. Built-in names stay unprefixed."""
     return f"mcp_{_safe(entry.server_name)}__{_safe(entry.name)}"
+
+
+def public_names(entries: Sequence[CatalogueTool]) -> dict[int, str]:
+    """Unique function names of at most 64 characters, in catalogue order."""
+    used: set[str] = set()
+    assigned: dict[int, str] = {}
+    for entry in entries:
+        base = public_name(entry)
+        candidate = base[:_NAME_LIMIT]
+        number = 2
+        while candidate in used:
+            suffix = f"_{number}"
+            candidate = f"{base[: _NAME_LIMIT - len(suffix)]}{suffix}"
+            number += 1
+        used.add(candidate)
+        assigned[id(entry)] = candidate
+    return assigned
 
 
 def prune_catalogue(
@@ -64,17 +85,19 @@ def prune_catalogue(
     pinned: tuple[str, ...] = (),
 ) -> PrunedCatalogue:
     """Rank `entries` against `query` and return the OpenAI tool defs to send."""
-    full = tuple(_openai_tool(public_name(entry), entry.description, entry.parameters) for entry in entries)
+    names = public_names(entries)
+    full = tuple(_openai_tool(names[id(entry)], entry.description, entry.parameters) for entry in entries)
     full_bytes = _bytes(full)
     if not entries:
         return PrunedCatalogue((), (), 0, 0, False)
     scored = _rank(entries, query)
     kept = [entry for entry, score in scored if score > 0][:KEEP_LIMIT]
     for entry in entries:
-        named = _name_in_query(entry.name, query) or entry.name in pinned
-        if named and all(item.name != entry.name for item in kept):
+        shown = names[id(entry)]
+        named = _name_in_query(entry.name, query) or entry.name in pinned or shown in pinned
+        if named and all(names[id(item)] != shown for item in kept):
             kept.append(entry)
-    selected = tuple(_openai_tool(public_name(entry), entry.description, entry.parameters) for entry in kept)
+    selected = tuple(_openai_tool(names[id(entry)], entry.description, entry.parameters) for entry in kept)
     search = _openai_tool(
         SEARCH_NAME,
         "Search the MCP catalogue by keywords and return matching tool names, or page the full list.",
@@ -97,22 +120,25 @@ def search_hits(
     offset: int = 0,
 ) -> str:
     """One page of catalogue hits. Each line has the public name, the raw name, and the schema."""
+    names = public_names(entries)
     start = max(0, offset)
     ranked = [entry for entry, score in _rank(entries, query) if score > 0]
     if not ranked:
         page = list(entries)[start : start + limit]
         if not page:
             return "No catalogue tool matched."
-        lines = ["No keyword match. Listing tools.", *(_hit_line(entry) for entry in page)]
+        lines = ["No keyword match. Listing tools.", *(_hit_line(entry, names[id(entry)]) for entry in page)]
         return "\n".join(lines)
     page = ranked[start : start + limit]
     if not page:
         return "No catalogue tool matched."
-    return "\n".join(_hit_line(entry) for entry in page)
+    return "\n".join(_hit_line(entry, names[id(entry)]) for entry in page)
 
 
-def _hit_line(entry: CatalogueTool) -> str:
-    return f"{public_name(entry)} name={entry.name}: {entry.description[:240]} schema={_schema_brief(entry.parameters)}"
+def _hit_line(entry: CatalogueTool, shown: str) -> str:
+    return (
+        f"{shown} public={shown} name={entry.name}: {entry.description[:240]} schema={_schema_brief(entry.parameters)}"
+    )
 
 
 def _schema_brief(parameters: dict[str, Any]) -> str:

@@ -121,10 +121,10 @@ class OpenAIChatModel:
     ) -> ModelReply:
         payload = chat_payload(self._model_name, messages, tools, options)
         timeout = float(options.get("timeout_sec", 120))
-        raw = await asyncio.to_thread(self._post, payload, timeout)
-        return parse_chat_body(raw, self._model_name)
+        raw, content_type = await asyncio.to_thread(self._post, payload, timeout)
+        return parse_chat_body(raw, self._model_name, content_type)
 
-    def _post(self, payload: dict[str, Any], timeout: float) -> bytes:
+    def _post(self, payload: dict[str, Any], timeout: float) -> tuple[bytes, str]:
         request = urllib.request.Request(
             self._url,
             data=json.dumps(payload).encode(),
@@ -136,7 +136,8 @@ class OpenAIChatModel:
             method="POST",
         )
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.read()
+            content_type = response.headers.get("Content-Type", "")
+            return response.read(), content_type
 
 
 def chat_payload(
@@ -154,13 +155,19 @@ def chat_payload(
             payload[key] = options[key]
     if options.get("stream") is True:
         payload["stream"] = True
+        payload["stream_options"] = {"include_usage": True}
     return payload
 
 
-def parse_chat_body(raw: bytes, model_name: str) -> ModelReply:
+def _is_sse(text: str, content_type: str) -> bool:
+    if "text/event-stream" in content_type.lower():
+        return True
+    return text.lstrip().startswith(("data:", "event:", ":"))
+
+
+def parse_chat_body(raw: bytes, model_name: str, content_type: str = "") -> ModelReply:
     text = raw.decode("utf-8")
-    stripped = text.lstrip()
-    if stripped.startswith("data:"):
+    if _is_sse(text, content_type):
         return _parse_reply(_assemble_stream(text), model_name)
     parsed = json.loads(text)
     if not isinstance(parsed, dict):
@@ -179,7 +186,10 @@ def _assemble_stream(text: str) -> dict[str, Any]:
         data = line[5:].strip()
         if not data or data == "[DONE]":
             continue
-        event = json.loads(data)
+        try:
+            event = json.loads(data)
+        except json.JSONDecodeError:
+            continue
         if not isinstance(event, dict):
             continue
         raw_usage = event.get("usage")
@@ -212,8 +222,9 @@ def _merge_stream_calls(calls: list[dict[str, Any]], deltas: list[object]) -> No
         while len(calls) <= slot:
             calls.append({"id": "", "function": {"name": "", "arguments": ""}})
         current = calls[slot]
-        if isinstance(item.get("id"), str):
-            current["id"] = item["id"]
+        identifier = item.get("id")
+        if isinstance(identifier, str) and identifier:
+            current["id"] = identifier
         function = item.get("function")
         if not isinstance(function, dict):
             continue

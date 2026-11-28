@@ -10,12 +10,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import check_deliverable_bytes, is_draft_placeholder
+from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import is_draft_placeholder
 from ple_arena.harnesses.grok_hybrid.runtime import write_chunked
 from ple_arena.interface import Bridge, Clock
 
 BASELINE_DEADLINE_SEC = 5400.0
 _CROSS_CHECK_DRAFT = b"Cross-check draft"
+_CROSS_CHECK_CSV = b"name,status,symbolic,numerical,units,tolerance_rel,tolerance_abs,figure,explanation"
 
 
 class BaselineCheckpoint:
@@ -84,14 +85,16 @@ async def restore_baseline(bridge: Bridge, checkpoint: BaselineCheckpoint, limit
 def _sealable(path: str, data: bytes) -> bool:
     if not _passes(path, data) or is_draft_placeholder(Path(path).suffix, data):
         return False
-    if _CROSS_CHECK_DRAFT in data:
+    if _CROSS_CHECK_DRAFT in data or data.strip() == _CROSS_CHECK_CSV:
         return False
     return not (path.lower().endswith(".json") and _json_status_draft(data))
 
 
 def _passes(path: str, data: bytes) -> bool:
-    report = check_deliverable_bytes(Path(path).suffix, data)
-    return report.ok
+    # Imported here. gate imports this module while it is still loading.
+    from ple_arena.harnesses.grok_hybrid.gate import _deliverable_report  # noqa: PLC0415
+
+    return _deliverable_report(path, data).ok
 
 
 def _json_status_draft(data: bytes) -> bool:

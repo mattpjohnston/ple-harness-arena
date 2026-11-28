@@ -83,8 +83,8 @@ def parse_checks(instruction: str) -> tuple[CheckSpec, ...]:
     return parse_plan(instruction).checks
 
 
-def parse_plan(instruction: str) -> TaskPlan:
-    explicit, prose_lines, has_block = _split_diagnostics_block(instruction)
+def parse_plan(instruction: str, workdir: str = "/app") -> TaskPlan:
+    explicit, prose_lines, has_block = _split_diagnostics_block(instruction, workdir)
     explicit_paths = {spec.path for spec in explicit}
     raw_outputs: list[str] = [spec.path for spec in explicit if spec.kind == "deliverable"]
     raw_inputs: list[str] = []
@@ -92,13 +92,13 @@ def parse_plan(instruction: str) -> TaskPlan:
     for line in prose_lines:
         input_line = _INPUT_LINE.match(line)
         if input_line:
-            raw_inputs.extend(_paths_in(input_line.group(1)))
+            raw_inputs.extend(_paths_in(input_line.group(1), workdir))
             continue
         output_line = _OUTPUT_LINE.match(line)
         if output_line:
-            raw_outputs.extend(_paths_in(output_line.group(1)))
+            raw_outputs.extend(_paths_in(output_line.group(1), workdir))
             continue
-        line_outputs, line_inputs = _classify_prose_line(line)
+        line_outputs, line_inputs = _classify_prose_line(line, workdir)
         raw_outputs.extend(line_outputs)
         raw_inputs.extend(line_inputs)
 
@@ -110,14 +110,19 @@ def parse_plan(instruction: str) -> TaskPlan:
     return TaskPlan(checks=checks, outputs=outputs, inputs=inputs, has_diagnostics_block=has_block)
 
 
-def with_check(checks: tuple[CheckSpec, ...], kind: CheckKind, path: str) -> tuple[CheckSpec, ...]:
-    normalized = normalize_path(path)
+def with_check(
+    checks: tuple[CheckSpec, ...],
+    kind: CheckKind,
+    path: str,
+    workdir: str = "/app",
+) -> tuple[CheckSpec, ...]:
+    normalized = normalize_path(path, workdir)
     if not normalized or any(existing.kind == kind and existing.path == normalized for existing in checks):
         return checks
     return (*checks, CheckSpec(kind, normalized))
 
 
-def _split_diagnostics_block(instruction: str) -> tuple[list[CheckSpec], list[str], bool]:
+def _split_diagnostics_block(instruction: str, workdir: str) -> tuple[list[CheckSpec], list[str], bool]:
     explicit: list[CheckSpec] = []
     prose_lines: list[str] = []
     in_block = False
@@ -138,7 +143,7 @@ def _split_diagnostics_block(instruction: str) -> tuple[list[CheckSpec], list[st
             kind_text, sep, raw_value = stripped.partition(":")
             kind = _kind(kind_text.strip().lower())
             if sep == ":" and kind is not None:
-                path, limits = _parse_target(raw_value)
+                path, limits = _parse_target(raw_value, workdir)
                 if path:
                     explicit.append(CheckSpec(kind, path, limits))
                 continue
@@ -147,7 +152,7 @@ def _split_diagnostics_block(instruction: str) -> tuple[list[CheckSpec], list[st
     return explicit, prose_lines, has_block
 
 
-def _classify_prose_line(line: str) -> tuple[list[str], list[str]]:
+def _classify_prose_line(line: str, workdir: str) -> tuple[list[str], list[str]]:
     outputs: list[str] = []
     inputs: list[str] = []
     for sentence in _SENTENCE_SPLIT.split(line):
@@ -158,7 +163,7 @@ def _classify_prose_line(line: str) -> tuple[list[str], list[str]]:
             segment = sentence[cursor : match.start()]
             cursor = match.end()
             role, saw_output = _next_role(segment, saw_output=saw_output, current=role)
-            path = normalize_path(match.group(1))
+            path = normalize_path(match.group(1), workdir)
             if not path:
                 continue
             if role == "output":
@@ -188,10 +193,10 @@ def _next_role(
     return "output", seen_output
 
 
-def _paths_in(text: str) -> list[str]:
+def _paths_in(text: str, workdir: str) -> list[str]:
     paths: list[str] = []
     for match in _PATH.finditer(text):
-        path = normalize_path(match.group(1))
+        path = normalize_path(match.group(1), workdir)
         if path:
             paths.append(path)
     return paths
@@ -214,11 +219,11 @@ def _unique(paths: Iterable[str]) -> tuple[str, ...]:
     return tuple(ordered)
 
 
-def _parse_target(raw_value: str) -> tuple[str, tuple[tuple[str, float], ...]]:
+def _parse_target(raw_value: str, workdir: str) -> tuple[str, tuple[tuple[str, float], ...]]:
     tokens = raw_value.strip().split()
     if not tokens:
         return "", ()
-    path = normalize_path(tokens[0])
+    path = normalize_path(tokens[0], workdir)
     limits: list[tuple[str, float]] = []
     for token in tokens[1:]:
         key, sep, number = token.partition("=")

@@ -109,13 +109,14 @@ def test_named_solver_wheels_land_in_app_wheels(tmp_path: Path, monkeypatch: pyt
     assert wheel_writes == [".wheels/pulp-3.3.2-py3-none-any.whl"]
 
 
-def test_short_budget_does_not_stage_solver_wheels(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_short_budget_writes_the_draft_before_any_wheel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cache = _plant_pulp(tmp_path / "cache")
     monkeypatch.setattr(toolbelt_module, "_ROOT", cache)
-    task = TaskMessage(instruction="Use pulp. Write memo.md.", workdir="/app")
+    task = TaskMessage(instruction="Use pulp.\nWrite: /app/note.md\n", workdir="/app")
     bridge = RecordingBridge(tmp_path, task)
     model = ScriptedModel([])
     asyncio.run(HARNESS.run(task, bridge, model, FakeClock(budget_sec=10)))
+    assert bridge.writes[0][0] == "note.md"
     assert not any(path.startswith(".wheels/") for path, _size in bridge.writes)
 
 

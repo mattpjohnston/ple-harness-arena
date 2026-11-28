@@ -35,11 +35,20 @@ _SHEET = (
 )
 
 
-def test_memo_docx_is_the_model_reply(tmp_path: Path) -> None:
-    _run(tmp_path, _MEMO)
+def test_memo_docx_is_not_wrapped_from_plain_text(tmp_path: Path) -> None:
+    task = TaskMessage(instruction=_MEMO, workdir="/app")
+    reply = ModelReply(
+        content="Let me first check feeder.txt before calculating.\n",
+        input_tokens=4,
+        output_tokens=2,
+        model="scripted",
+    )
+    outcome = asyncio.run(HARNESS.run(task, LocalBridge(tmp_path, task), ScriptedModel([reply] * 24), FakeClock()))
+    assert outcome.error is not None
     text = _docx_text(tmp_path / "memo.docx")
     current = 75_000.0 / (math.sqrt(3.0) * 400.0 * 0.9)
-    assert "plain text is not an office file" in text
+    assert "Draft pending diagnostic review" in text
+    assert "Let me first check" not in text
     assert not _close(text, current)
 
 
@@ -66,15 +75,6 @@ def test_workbook_is_not_solved_from_the_instruction(tmp_path: Path) -> None:
     cells = _cells(tmp_path / "quantities.xlsx")
     assert all(formula != "B1*B2*B3/1000" for formula, _value in cells.values())
     assert cells.get("B1") != (None, 48.0)
-
-
-def _run(tmp_path: Path, instruction: str) -> None:
-    task = TaskMessage(instruction=instruction, workdir="/app")
-    model = ScriptedModel(
-        [ModelReply(content="plain text is not an office file\n", input_tokens=4, output_tokens=2, model="scripted")]
-    )
-    outcome = asyncio.run(HARNESS.run(task, LocalBridge(tmp_path, task), model, FakeClock()))
-    assert outcome.error is None
 
 
 def _docx_text(path: Path) -> str:

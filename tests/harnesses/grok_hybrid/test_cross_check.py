@@ -314,6 +314,8 @@ def test_stops_before_the_clock_runs_out(tmp_path: Path) -> None:
 
 
 def _task(tmp_path: Path, instruction: str, budget_sec: float = 21600) -> tuple[TaskMessage, LocalBridge, FakeClock]:
+    if "[cross-check]" not in instruction and "[diagnostics]" not in instruction:
+        instruction = "[cross-check]\n" + instruction
     task = TaskMessage(instruction=instruction, workdir="/app")
     return task, LocalBridge(tmp_path, task), FakeClock(budget_sec=budget_sec)
 

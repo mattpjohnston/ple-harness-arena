@@ -10,6 +10,7 @@ import re
 import shlex
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 from ple_arena.harnesses.grok_hybrid.checkpoint import (
@@ -25,7 +26,8 @@ from ple_arena.harnesses.grok_hybrid.cross_units import (
     same_dimension,
 )
 from ple_arena.harnesses.grok_hybrid.heartbeat import cancelled, complete_with_heartbeat
-from ple_arena.harnesses.grok_hybrid.runtime import out_of_time, report_usage, write_chunked
+from ple_arena.harnesses.grok_hybrid.plan import has_diagnostics
+from ple_arena.harnesses.grok_hybrid.runtime import out_of_time, report_usage, task_shell, write_chunked
 from ple_arena.interface import Bridge, Clock, ModelClient, Outcome, TaskMessage
 
 STOP_MARGIN_SEC = 30.0
@@ -35,8 +37,12 @@ DEFAULT_TOLERANCE_ABS = 1e-9
 _EXEC_CAP_SEC = 30
 _SCRIPT_BYTES = 100_000
 
+_OPT_IN = re.compile(r"(?im)^\s*\[cross-check\]\s*$")
+_RENDER_SUFFIXES = frozenset({".md", ".txt", ".csv", ".json", ".yaml", ".yml", ".docx", ".xlsx"})
 _DELIVERABLE_LINE = re.compile(r"(?i)^\s*(?:deliverables?|write|output|save)\s*[:=]\s*(.+?)\s*$")
-_PATH = re.compile(r"(?<![\w./-])((?:/[\w.-]+)+|(?:[\w.-]+/)*[\w.-]+\.(?:md|txt|csv|json|yaml|yml))\b")
+_PATH = re.compile(
+    r"(?<![\w./-])((?:/[\w.-]+)+|(?:[\w.-]+/)*[\w.-]+\.(?:md|txt|csv|json|yaml|yml|docx|xlsx|pdf|ifc|pptx))\b"
+)
 _QUANTITY_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,40}\Z")
 _PRINTED_NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\Z")
 
@@ -108,6 +114,14 @@ class Verdict:
         return self.status is Status.AGREED
 
 
+def cross_check_applies(instruction: str) -> bool:
+    """True only when the task opts in and every named deliverable can be rendered as text."""
+    if _OPT_IN.search(instruction) is None or has_diagnostics(instruction):
+        return False
+    paths = deliverable_paths(instruction, "/app")
+    return all(Path(path).suffix.lower() in _RENDER_SUFFIXES for path in paths)
+
+
 async def run_cross_check(
     task: TaskMessage,
     bridge: Bridge,
@@ -120,8 +134,10 @@ async def run_cross_check(
     tol_rel, tol_abs = _validate_tolerances(tolerance_rel, tolerance_abs)
     paths = deliverable_paths(task.instruction, task.workdir)
     checkpoint = BaselineCheckpoint(tuple(paths), baseline_deadline(clock, task.limits.agent_timeout_sec))
+    if cancelled(clock):
+        return Outcome(final_message="Cancelled. Files already written were left in place.")
     drafts = {path: _draft(path) for path in paths}
-    if not await _write(bridge, paths, drafts, task.limits.max_write_bytes, checkpoint):
+    if not await _write(bridge, paths, drafts, task.limits.max_write_bytes, clock=clock):
         return Outcome(final_message="Could not write a deliverable.", error="write failed")
     verdicts: list[Verdict] = []
     stopped = out_of_time(clock, STOP_MARGIN_SEC) or cancelled(clock)
@@ -134,8 +150,10 @@ async def run_cross_check(
             tolerance_rel=tol_rel,
             tolerance_abs=tol_abs,
         )
+    if cancelled(clock):
+        return Outcome(final_message="Cancelled. Files already written were left in place.")
     rendered = {path: _render(path, verdicts) for path in paths}
-    await _write(bridge, paths, rendered, task.limits.max_write_bytes, checkpoint)
+    await _write(bridge, paths, rendered, task.limits.max_write_bytes, checkpoint=checkpoint, clock=clock)
     return Outcome(final_message=_final_message(paths, verdicts, stopped=stopped))
 
 
@@ -148,6 +166,7 @@ def deliverable_paths(instruction: str, workdir: str) -> list[str]:
     if not found:
         for match in _PATH.findall(instruction):
             found.append(match)
+    found = [path for path in found if ".." not in Path(path).parts]
     if not found:
         root = workdir.rstrip("/") or "/app"
         found.append(f"{root}/deliverable.md")
@@ -382,9 +401,9 @@ async def _run_script(proposal: Proposal, bridge: Bridge, clock: Clock, task: Ta
         raise ValueError(msg)
     quoted = shlex.quote(path)
     try:
-        result = await bridge.exec(f"python3 {quoted}", timeout_sec=timeout)
+        result = await bridge.exec(task_shell(f"python3 {quoted}"), timeout_sec=timeout)
     finally:
-        await bridge.exec(f"rm -f -- {quoted}", timeout_sec=timeout)
+        await bridge.exec(task_shell(f"rm -f -- {quoted}"), timeout_sec=timeout)
     if result.timed_out:
         msg = "numerical script timed out"
         raise ValueError(msg)
@@ -671,9 +690,17 @@ async def _write(
     paths: list[str],
     bodies: dict[str, str],
     limit: int,
-    checkpoint: BaselineCheckpoint,
+    *,
+    checkpoint: BaselineCheckpoint | None = None,
+    clock: Clock | None = None,
 ) -> bool:
+    if clock is not None and cancelled(clock):
+        return False
     wrote = False
     for path in paths:
-        wrote = await write_guarded(bridge, checkpoint, path, bodies[path].encode(), limit) or wrote
+        data = bodies[path].encode()
+        if checkpoint is None:
+            wrote = await write_chunked(bridge, path, data, limit) or wrote
+        else:
+            wrote = await write_guarded(bridge, checkpoint, path, data, limit) or wrote
     return wrote
