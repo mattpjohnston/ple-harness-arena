@@ -18,7 +18,20 @@ from dataclasses import dataclass
 from tokenize import NAME, NUMBER, OP, TokenError
 from typing import NamedTuple, cast
 
-from sympy import Add, Basic, Expr, Float, Function, Integer, Mul, Number, Pow, Rational, Symbol
+from sympy import (
+    Abs,
+    Add,
+    Basic,
+    Expr,
+    Float,
+    Function,
+    Integer,
+    Mul,
+    Number,
+    Pow,
+    Rational,
+    Symbol,
+)
 from sympy.core.function import FunctionClass, UndefinedFunction
 from sympy.core.parameters import evaluate as evaluate_mode
 from sympy.parsing.sympy_parser import (
@@ -428,10 +441,7 @@ def _classify(rhs: str, known: dict[str, float], assigned: set[str]) -> tuple[st
                 return "symbol", None
             if _over_cap(value):
                 return "residual", None
-            forced = _timed(lambda: _force(value))
-            if not isinstance(forced, Expr):
-                return "malformed", None
-            return _as_number(forced)
+            return _timed(lambda: _resolved(_force(value)))
     except Exception:
         return "residual", None
 
@@ -447,7 +457,21 @@ def _as_number(value: Expr) -> tuple[str, float | None]:
     return "value", number
 
 
-def _timed(compute: Callable[[], Basic]) -> Basic:
+def _resolved(expr: Basic) -> tuple[str, float | None]:
+    if not isinstance(expr, Expr):
+        return "malformed", None
+    if expr.free_symbols or _undefined(expr):
+        return "symbol", None
+    if not isinstance(expr, Number):
+        evaluated = expr.evalf()
+        if isinstance(evaluated, Expr):
+            expr = evaluated
+        if not isinstance(expr, Expr) or expr.free_symbols or _undefined(expr):
+            return "symbol", None
+    return _as_number(expr)
+
+
+def _timed[T](compute: Callable[[], T]) -> T:
     if threading.current_thread() is not threading.main_thread():
         return compute()
 
@@ -479,6 +503,8 @@ def _force(expr: Basic) -> Basic:
         return expr
     args = tuple(_force(arg) if isinstance(arg, Basic) else arg for arg in expr.args)
     _refuse_computed(expr, args)
+    if isinstance(expr, Abs) and not all(isinstance(arg, Number) for arg in args):
+        return expr.func(*args, evaluate=False)
     return expr.func(*args)
 
 
@@ -497,14 +523,35 @@ def _refuse_computed(expr: Expr, args: tuple[Basic, ...]) -> None:
 
 
 def _exponent_over(base: float | None, exponent: float | None) -> bool:
-    if exponent is None or exponent <= _MAGNITUDE_CAP:
+    if base is None or exponent is None:
         return False
-    return base is not None and base > 1
+    if not math.isfinite(base) or not math.isfinite(exponent):
+        return True
+    magnitude = abs(base)
+    if magnitude in {0, 1}:
+        return False
+    # |log10(result)|. A unit base stays. A fractional base is the same cap.
+    return abs(exponent) * abs(math.log10(magnitude)) > _MAGNITUDE_CAP
+
+
+def _magnitude_core(expr: Expr) -> Expr:
+    while isinstance(expr, Abs) and len(expr.args) == 1 and isinstance(expr.args[0], Expr):
+        expr = expr.args[0]
+    if (
+        isinstance(expr, Mul)
+        and len(expr.args) == 2
+        and isinstance(expr.args[0], Number)
+        and expr.args[0] == -1
+        and isinstance(expr.args[1], Expr)
+    ):
+        return expr.args[1]
+    return expr
 
 
 def _held_magnitude(expr: Basic) -> float | None:
     if not isinstance(expr, Expr) or expr.free_symbols:
         return None
+    expr = _magnitude_core(expr)
     try:
         number = expr if isinstance(expr, Number) else expr.evalf()
         if not isinstance(number, Number):
