@@ -123,8 +123,8 @@ class LedgerVerifiedHarness:
     ) -> Outcome:
         obligations = parse_obligations(task.instruction, task.workdir)
         limit = task.limits.max_write_bytes
-        staged = await _stage_wheels(bridge, self._wheel_source, limit)
-        await _seed(bridge, obligations, limit)
+        staged = await _stage_wheels(bridge, self._wheel_source, limit, task.workdir)
+        await _seed(bridge, obligations, limit, task.workdir)
         await bridge.log(_obligation_line(obligations))
         if not staged:
             ledger.disk_error = _RESTORE_ERROR
@@ -183,7 +183,7 @@ async def _reject_draft(ledger: _Ledger, world: _World, report: Report, before: 
     ledger.correction = _correction(report)
     if ledger.correction:
         await world.bridge.log(ledger.correction)
-    if not await _restore_map(world.bridge, before, world.write_limit):
+    if not await _restore_map(world.bridge, before, world.write_limit, world.task.workdir):
         _mark_disk(ledger)
 
 
@@ -201,7 +201,7 @@ async def _accept_draft(
     await _log_checkpoint(world.bridge, label, objective, world.clock.elapsed(), world.deadline)
     if label == "reject":
         ledger.sealed = previous
-        if not await _restore_map(world.bridge, before, world.write_limit):
+        if not await _restore_map(world.bridge, before, world.write_limit, world.task.workdir):
             _mark_disk(ledger)
             return
     if finished:
@@ -344,24 +344,24 @@ def _wheel_bytes(wheel: Path) -> bytes | None:
     return data
 
 
-async def _stage_wheels(bridge: Bridge, source: Path, limit: int) -> bool:
+async def _stage_wheels(bridge: Bridge, source: Path, limit: int, logical: str) -> bool:
     ok = True
     for path, data in _wheel_payloads(source):
-        if _dest_is_symlink(bridge, path):
+        if _dest_is_symlink(bridge, path, logical):
             continue
-        if not await _put(bridge, path, data, limit=limit):
+        if not await _put(bridge, path, data, limit=limit, logical=logical):
             ok = False
     return ok
 
 
-async def _seed(bridge: Bridge, obligations: Obligations, limit: int) -> None:
+async def _seed(bridge: Bridge, obligations: Obligations, limit: int, logical: str) -> None:
     for path in obligations.files:
         try:
             current = await bridge.read_file(path)
         except _WRITE_ERRORS:
             current = None
         if current is None:
-            await _put(bridge, path, _placeholder(path), limit=limit)
+            await _put(bridge, path, _placeholder(path), limit=limit, logical=logical)
 
 
 def _placeholder(path: str) -> bytes:
@@ -379,8 +379,8 @@ def _placeholder(path: str) -> bytes:
     return b"# draft\n"
 
 
-async def _put(bridge: Bridge, path: str, content: bytes, *, limit: int) -> bool:
-    if "\x00" in path or _dest_is_symlink(bridge, path):
+async def _put(bridge: Bridge, path: str, content: bytes, *, limit: int, logical: str | None = None) -> bool:
+    if "\x00" in path or _dest_is_symlink(bridge, path, logical):
         return False
     try:
         current = await bridge.read_file(path)
@@ -405,12 +405,12 @@ async def _send(bridge: Bridge, path: str, content: bytes, limit: int) -> bool:
     return written == content
 
 
-async def _restore_map(bridge: Bridge, files: dict[str, bytes | None], limit: int) -> bool:
+async def _restore_map(bridge: Bridge, files: dict[str, bytes | None], limit: int, logical: str) -> bool:
     ok = True
     for path, data in files.items():
         if data is None:
             continue
-        if not await _put(bridge, path, data, limit=limit):
+        if not await _put(bridge, path, data, limit=limit, logical=logical):
             ok = False
     return ok
 
@@ -469,12 +469,33 @@ def _safe_command(command: str) -> str | None:
     return command
 
 
-def _dest_is_symlink(bridge: Bridge, path: str) -> bool:
-    mapped = _mapped_dest(bridge, path)
+def _dest_is_symlink(bridge: Bridge, path: str, logical: str | None = None) -> bool:
+    mapped = _mapped_dest(bridge, path, logical)
     if mapped is None:
-        return False
+        return _host_redirects(path)
     leaf, root = mapped
     return _chain_redirects(leaf, root)
+
+
+def _host_redirects(path: str) -> bool:
+    raw = path.replace("\\", "/")
+    if not raw.startswith("/"):
+        return False
+    cursor = Path("/")
+    for part in raw.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return True
+        cursor = cursor / part
+        try:
+            if cursor.is_symlink():
+                return True
+        except OSError:
+            return True
+        if not cursor.exists():
+            break
+    return False
 
 
 def _bridge_root(bridge: Bridge) -> Path | None:
@@ -506,14 +527,50 @@ def _attr_values(obj: object) -> list[object]:
         return []
 
 
-def _mapped_dest(bridge: Bridge, path: str) -> tuple[Path, Path] | None:
+def _logical_prefix(bridge: Bridge, path: str, hint: str | None) -> str:
+    task = getattr(bridge, "task", None)
+    if task is not None:
+        return _clean_workdir(getattr(task, "workdir", None)) or _clean_workdir(hint) or "/app"
+    best = ""
+    for item in _string_workdirs(bridge):
+        if _prefixes(item, path) and len(item) > len(best):
+            best = item
+    if best:
+        return best
+    hinted = _clean_workdir(hint)
+    if hinted and _prefixes(hinted, path):
+        return hinted
+    return "/app"
+
+
+def _string_workdirs(bridge: Bridge) -> list[str]:
+    found: list[str] = []
+    values: list[object] = [bridge]
+    values.extend(_attr_values(bridge))
+    for value in values:
+        for name in ("workdir", "logical_workdir", "task_workdir", "prefix"):
+            raw = getattr(value, name, None)
+            if isinstance(raw, str) and raw.startswith("/"):
+                cleaned = raw.rstrip("/") or "/"
+                found.append(cleaned)
+    return found
+
+
+def _clean_workdir(value: object) -> str | None:
+    if not isinstance(value, str) or not value.startswith("/"):
+        return None
+    return value.rstrip("/") or "/"
+
+
+def _prefixes(root: str, path: str) -> bool:
+    return path == root or path.startswith(f"{root}/")
+
+
+def _mapped_dest(bridge: Bridge, path: str, hint: str | None = None) -> tuple[Path, Path] | None:
     root = _bridge_root(bridge)
     if root is None:
         return None
-    task = getattr(bridge, "task", None)
-    logical = "/app"
-    if task is not None:
-        logical = str(getattr(task, "workdir", "/app") or "/app").rstrip("/") or "/"
+    logical = _logical_prefix(bridge, path, hint)
     raw = path.replace("\\", "/")
     if raw == logical or raw.startswith(f"{logical}/"):
         relative = raw[len(logical) :].lstrip("/")
@@ -553,7 +610,7 @@ async def _write(world: _World, args: dict[str, Any]) -> None:
     data = _content_bytes(args)
     if resolved is None or data is None:
         return
-    await _put(world.bridge, resolved, data, limit=world.write_limit)
+    await _put(world.bridge, resolved, data, limit=world.write_limit, logical=world.task.workdir)
 
 
 def _content_bytes(args: dict[str, Any]) -> bytes | None:

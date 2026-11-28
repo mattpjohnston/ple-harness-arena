@@ -20,6 +20,7 @@ from ple_arena.harnesses.ledger_verified.harness import (
     LedgerVerifiedHarness,
     catalogue_bytes,
 )
+from ple_arena.harnesses.ledger_verified.verify import deliverable_text
 from ple_arena.interface import (
     ExecResult,
     Harness,
@@ -1182,6 +1183,239 @@ def test_a_bridge_without_task_does_not_follow_symlinks(tmp_path: Path) -> None:
         assert secret.read_bytes() == b"keep-me"
 
 
+def test_a_cell_keeps_its_own_equation(tmp_path: Path) -> None:
+    hidden = (
+        ("html", "/app/out/n.html", "<tr><td>memo</td><td>equation: 1 - 2</td></tr>\nobjective: 0.40\n", False),
+        ("xlsx", "/app/out/n.xlsx", "<row><c>memo</c><c>equation: 1 - 2</c></row>\nobjective: 0.40\n", True),
+        (
+            "docx",
+            "/app/out/n.docx",
+            "<w:tr><w:tc><w:t>memo</w:t></w:tc><w:tc><w:t>equation: 1 - 2</w:t></w:tc></w:tr>\nobjective: 0.40\n",
+            True,
+        ),
+    )
+    for kind, path, body, office in hidden:
+        work = tmp_path / kind
+        work.mkdir()
+        payload = _ooxml(kind, body) if office else body.encode()
+        reply = _binary_reply(path, base64.b64encode(payload).decode("ascii"))
+        outcome, _bridge, model = _run(work, f"deliverable: {path}\n", [reply] * MODEL_TURN_CAP + [_spare()])
+        assert outcome.error == "gate failed; refused done"
+        assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+    valid = (
+        "<w:tr><w:tc><w:t>equation: 100/400 - 1/4</w:t></w:tc><w:tc><w:t>ok</w:t></w:tc></w:tr>\n"
+        "stress=250 MPa\nphiMn,note\n0.90,ok\nobjective: 0.40\n"
+    )
+    book = tmp_path / "valid-docx"
+    book.mkdir()
+    reply = _binary_reply("/app/out/n.docx", base64.b64encode(_ooxml("docx", valid)).decode("ascii"))
+    sealed, _bridge, model = _run(book, INSTRUCTION.replace(PATH, "/app/out/n.docx"), [reply, _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    column = (
+        "<row><c>equation: 100/400 - 1/4</c><c>ok</c></row>\nstress=250 MPa\nphiMn,note\n0.90,ok\nobjective: 0.40\n"
+    )
+    sheet = tmp_path / "valid-xlsx"
+    sheet.mkdir()
+    reply = _binary_reply("/app/out/book.xlsx", base64.b64encode(_ooxml("xlsx", column)).decode("ascii"))
+    shown, _bridge, model = _run(
+        sheet,
+        "deliverable: /app/out/book.xlsx\nunit: stress MPa\nresidual: required\ncode: phiMn 0 1\n",
+        [reply, _spare()],
+    )
+    assert len(model.calls) == 1
+    assert shown.error is None
+
+
+def test_a_bracket_inside_a_string_does_not_hide_the_equation(tmp_path: Path) -> None:
+    bad = zlib.compress(b"[(equation: 1 - 2) (see [1])] TJ\n(objective: 0.40) Tj\n")
+    good = zlib.compress(b"[(equation: 100/400 - 1/4) (see [1])] TJ\n(objective: 0.40) Tj\n")
+    pdf = _binary_reply("/app/out/n.pdf", base64.b64encode(_direct_pdf(bad)).decode("ascii"))
+    hidden, _bridge, model = _run(tmp_path, "deliverable: /app/out/n.pdf\n", [pdf] * MODEL_TURN_CAP + [_spare()])
+    assert hidden.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+    work = tmp_path / "cited"
+    work.mkdir()
+    pdf = _binary_reply("/app/out/n.pdf", base64.b64encode(_direct_pdf(good)).decode("ascii"))
+    shown, _bridge, calls = _run(work, "deliverable: /app/out/n.pdf\n", [pdf, _spare()])
+    assert len(calls.calls) == 1
+    assert shown.error is None
+    assert "see [1]" in deliverable_text("/app/out/n.pdf", (work / "out" / "n.pdf").read_bytes())
+
+
+def test_coordinated_outputs_stay_when_an_input_follows(tmp_path: Path) -> None:
+    shapes = (
+        "Write /app/report.md and /app/table.csv using `/app/spec.md`\n",
+        "Write /app/report.md and `/app/table.csv` using `/app/spec.md`\n",
+        "/app/report.md and /app/table.csv using `/app/spec.md`\n",
+    )
+    for index, instruction in enumerate(shapes):
+        work = tmp_path / str(index)
+        work.mkdir()
+        table = ToolCall("t", "write_file", json.dumps({"path": "/app/table.csv", "content": "objective: 0.40\n"}))
+        outcome, _bridge, model = _run(
+            work,
+            instruction,
+            [_reply("objective: 0.40\n", "/app/report.md", finish=True, extra=(table,))],
+        )
+        assert len(model.calls) == 1
+        assert outcome.error is None
+        assert "/app/report.md" in outcome.final_message
+        assert "/app/table.csv" in outcome.final_message
+        assert "/app/spec.md" not in outcome.final_message
+        assert "draft.md" not in outcome.final_message
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "`/app/spec.md` contains the requirements and write the memo at /app/out/design.md\n",
+        "Read /app/spec.md and /app/notes.md and write the memo at /app/out/design.md\n",
+    ],
+)
+def test_framed_inputs_cannot_own_the_seal(tmp_path: Path, instruction: str) -> None:
+    full = f"{instruction}unit: stress MPa\nresidual: required\ncode: phiMn 0 1\n"
+    spec = ToolCall("s", "write_file", json.dumps({"path": "/app/spec.md", "content": proof(objective="0.85")}))
+    notes = ToolCall("n", "write_file", json.dumps({"path": "/app/notes.md", "content": proof(objective="0.85")}))
+    replies = [
+        _reply(proof(objective="0.40"), finish=False, extra=(spec, notes)),
+        _reply(proof(objective="0.90"), finish=True),
+        _spare(),
+    ]
+    outcome, _bridge, _model = _run(tmp_path, full, replies)
+    assert outcome.error is None
+    assert "Best objective: 0.9" in outcome.final_message
+    assert "0.85" not in outcome.final_message
+    assert "/app/spec.md" not in outcome.final_message
+    assert "/app/notes.md" not in outcome.final_message
+    assert "0.90" in (tmp_path / "out" / "design.md").read_text()
+
+
+def test_a_tiff_input_does_not_block_the_memo(tmp_path: Path) -> None:
+    instruction = "`/app/site.tiff` contains the photo. Write the memo at /app/out/design.md\n"
+    blob = base64.b64encode(b"II*\x00" + b"\x00" * 8).decode("ascii")
+    extra = ToolCall("p", "write_file", json.dumps({"path": "/app/site.tiff", "content_base64": blob}))
+    outcome, _bridge, model = _run(tmp_path, instruction, [_reply("objective: 0.40\n", finish=True, extra=(extra,))])
+    assert len(model.calls) == 1
+    assert outcome.error is None
+    assert "not utf-8" not in outcome.final_message
+    assert "/app/site.tiff" not in outcome.final_message
+
+
+def _clear_dir(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+        return
+    if not path.exists():
+        return
+    for child in path.iterdir():
+        child.unlink()
+    path.rmdir()
+
+
+def test_a_pure_bridge_and_a_custom_workdir_do_not_follow_symlinks(tmp_path: Path) -> None:
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    (wheels / "proof.whl").write_bytes(b"WHEEL-BYTES")
+    host = Path("/tmp/.wheels")
+    saved = tmp_path / "saved-wheels"
+    moved = host.exists() or host.is_symlink()
+    if moved:
+        host.rename(saved)
+    try:
+        for name, parent in (("parent", True), ("leaf", False)):
+            victim = tmp_path / name
+            victim.mkdir()
+            secret = victim / "proof.whl"
+            secret.write_bytes(b"keep-me")
+            _clear_dir(host)
+            if parent:
+                host.symlink_to(victim, target_is_directory=True)
+            else:
+                host.mkdir()
+                (host / "proof.whl").symlink_to(secret)
+            task = TaskMessage(instruction="deliverable: /app/out/design.md\n")
+            outcome = asyncio.run(
+                LedgerVerifiedHarness(wheel_source=wheels).run(
+                    task, _PureBridge(), ScriptedModel([_reply("objective: 0.40\n", finish=True)]), FakeClock()
+                )
+            )
+            assert outcome.error is None
+            assert secret.read_bytes() == b"keep-me"
+    finally:
+        _clear_dir(host)
+        if moved:
+            saved.rename(host)
+    shifted = tmp_path / "shifted"
+    victim = shifted / "victim"
+    victim.mkdir(parents=True)
+    secret = victim / "proof.whl"
+    secret.write_bytes(b"keep-me")
+    (shifted / ".wheels").symlink_to(victim, target_is_directory=True)
+    task = TaskMessage(instruction="deliverable: /tmp/out/design.md\n", workdir="/tmp")
+    outcome = asyncio.run(
+        LedgerVerifiedHarness(wheel_source=wheels).run(
+            task,
+            _ShiftedBridge(shifted, "/tmp"),
+            ScriptedModel([_reply("objective: 0.40\n", "/tmp/out/design.md", finish=True)]),
+            FakeClock(),
+        )
+    )
+    assert outcome.error is None
+    assert secret.read_bytes() == b"keep-me"
+
+
+class _PureBridge:
+    def __init__(self) -> None:
+        self.logs: list[str] = []
+        self.files: dict[str, bytes] = {}
+
+    async def exec(self, command: str, timeout_sec: int | None = None):
+        del command, timeout_sec
+        return ExecResult(0, "")
+
+    async def read_file(self, path: str) -> bytes | None:
+        if path.startswith("/tmp/"):
+            return _host_bytes(path)
+        return self.files.get(path)
+
+    async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
+        del append
+        if path.startswith("/tmp/"):
+            _write_host(path, content)
+            return True
+        self.files[path] = content
+        return True
+
+    async def http(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+        timeout_sec: int | None = None,
+    ):
+        del method, url, headers, body, timeout_sec
+        return HttpResult(ok=False, error="no")
+
+    async def log(self, text: str) -> None:
+        self.logs.append(text)
+
+    async def usage(self, model: str | None, input_tokens: int, output_tokens: int, cache_read_tokens: int = 0) -> None:
+        del model, input_tokens, output_tokens, cache_read_tokens
+
+
+def _host_bytes(path: str) -> bytes | None:
+    host = Path(path)
+    return host.read_bytes() if host.is_file() else None
+
+
+def _write_host(path: str, content: bytes) -> None:
+    host = Path(path)
+    host.parent.mkdir(parents=True, exist_ok=True)
+    host.write_bytes(content)
+
+
 class _FolderBridge:
     def __init__(self, folder: Path) -> None:
         self.folder = folder
@@ -1240,6 +1474,26 @@ class _StoreBridge(_FolderBridge):
 
     def _root(self) -> Path:
         return self._store
+
+
+class _ShiftedBridge(_FolderBridge):
+    def __init__(self, folder: Path, workdir: str) -> None:
+        self.root = folder
+        self.logs = []
+        self._logical = workdir
+
+    def _root(self) -> Path:
+        return self.root
+
+    def _mapped(self, path: str) -> Path:
+        logical = self._logical
+        if path.startswith(f"{logical}/"):
+            relative = path[len(logical) + 1 :]
+        elif path.startswith("/"):
+            relative = path.lstrip("/")
+        else:
+            relative = path
+        return (self._root() / relative).resolve()
 
 
 class _RootBridge:

@@ -9,7 +9,7 @@ import re
 import threading
 import zipfile
 import zlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -38,11 +38,30 @@ _INPUT_CUE = re.compile(
 _OUTPUT_CUE = re.compile(r"(?i)\b(?:write|deliver|save|produce|output|create|put)\b")
 _TAG_TOKEN = re.compile(r"<(/?)([A-Za-z!][\w:.-]*)[^>]*>")
 _ROW_TAGS = frozenset({"row", "tr"})
-_CELL_TAGS = frozenset({"c", "td", "th"})
+_CELL_TAGS = frozenset({"c", "td", "th", "tc"})
+_BREAK_TAGS = frozenset({"p", "br", "div", "li"})
 _MARKUP = frozenset({".html", ".htm", ".xml", ".xhtml", ".svg"})
-_BINARY_SUFFIX = frozenset(
-    {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".bin", ".wasm", ".gz", ".so", ".exe", ".zip"}
+_SCORED_SUFFIX = frozenset(
+    {
+        ".md",
+        ".txt",
+        ".pdf",
+        ".xlsx",
+        ".docx",
+        ".pptx",
+        ".ifc",
+        ".json",
+        ".csv",
+        ".html",
+        ".htm",
+        ".xml",
+        ".xhtml",
+        ".svg",
+    }
 )
+_RECORD_LINE = re.compile(r"(?i)^(equation:|objective:|unit:|code:|residual:)")
+_CONTAINS = re.compile(r"(?i)\bcontains\b")
+_PUNCT_TAIL = re.compile(r"[\s`'\".,;:()\[\]{}]*$")
 _MAX_POW = 12
 _EVAL_SEC = 1.0
 _UNIT = re.compile(rf"(?m)^unit:\s*({_NAME})\s+({_UNIT_TOKEN})\s*$")
@@ -251,59 +270,86 @@ def deliverable_text(path: str, data: bytes) -> str:
     return raw
 
 
-def _markup_text(text: str) -> str:
-    lines: list[str] = []
-    row_cells: list[str] | None = None
-    row_raw: list[str] = []
-    cell: list[str] | None = None
+class _Mark:
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+        self.table: list[str] = []
+        self.row: list[str] | None = None
+        self.raw: list[str] = []
+        self.cell: list[str] | None = None
 
-    def loose(chunk: str) -> None:
-        for line in chunk.splitlines():
-            if line.strip():
-                lines.append(line.strip())
+    def render(self, text: str) -> str:
+        cursor = 0
+        for match in _TAG_TOKEN.finditer(text):
+            self.take(text[cursor : match.start()])
+            cursor = match.end()
+            self.tag(bool(match.group(1)), match.group(2).rsplit(":", 1)[-1].lower())
+        self.take(text[cursor:])
+        if self.row is not None:
+            self.finish_row()
+        self.flush()
+        return "\n".join(self.lines)
 
-    def take(chunk: str) -> None:
-        if cell is not None:
-            cell.append(chunk)
-        elif row_cells is not None:
-            row_raw.append(chunk)
+    def flush(self) -> None:
+        if self.table:
+            self.lines.extend(self.table)
+            self.table.clear()
+
+    def take(self, chunk: str) -> None:
+        if self.cell is not None:
+            self.cell.append(chunk)
+        elif self.row is not None:
+            self.raw.append(chunk)
         else:
-            loose(chunk)
+            self.loose(chunk)
 
-    def finish_row() -> None:
-        nonlocal row_cells, row_raw, cell
-        if cell is not None and row_cells is not None:
-            row_cells.append("".join(cell).strip())
-            cell = None
-        if row_cells:
-            lines.append(",".join(row_cells))
+    def loose(self, chunk: str) -> None:
+        self.flush()
+        self.lines.extend(line.strip() for line in chunk.splitlines() if line.strip())
+
+    def finish_row(self) -> None:
+        if self.cell is not None and self.row is not None:
+            self.row.append("".join(self.cell))
+            self.cell = None
+        if self.row:
+            _emit_cells(self.row, self.table, self.lines, self.flush)
         else:
-            loose("".join(row_raw))
-        row_cells = None
-        row_raw = []
+            self.loose("".join(self.raw))
+        self.row = None
+        self.raw = []
 
-    cursor = 0
-    for match in _TAG_TOKEN.finditer(text):
-        take(text[cursor : match.start()])
-        cursor = match.end()
-        closing = bool(match.group(1))
-        name = match.group(2).rsplit(":", 1)[-1].lower()
+    def tag(self, closing: bool, name: str) -> None:
+        if name in _BREAK_TAGS:
+            self.take("\n")
         if name in _ROW_TAGS and not closing:
-            if row_cells is not None:
-                finish_row()
-            row_cells = []
-            row_raw = []
-        elif name in _ROW_TAGS and closing and row_cells is not None:
-            finish_row()
-        elif name in _CELL_TAGS and not closing and row_cells is not None:
-            cell = []
-        elif name in _CELL_TAGS and closing and cell is not None and row_cells is not None:
-            row_cells.append("".join(cell).strip())
-            cell = None
-    take(text[cursor:])
-    if row_cells is not None:
-        finish_row()
-    return "\n".join(lines)
+            if self.row is not None:
+                self.finish_row()
+            self.row = []
+            self.raw = []
+        elif name in _ROW_TAGS and closing and self.row is not None:
+            self.finish_row()
+        elif name in _CELL_TAGS and not closing and self.row is not None:
+            if self.cell is not None:
+                self.row.append("".join(self.cell))
+            self.cell = []
+        elif name in _CELL_TAGS and closing and self.cell is not None and self.row is not None:
+            self.row.append("".join(self.cell))
+            self.cell = None
+
+
+def _markup_text(text: str) -> str:
+    return _Mark().render(text)
+
+
+def _emit_cells(cells: list[str], table: list[str], lines: list[str], flush_table: Callable[[], None]) -> None:
+    parsed = [[line.strip() for line in item.splitlines() if line.strip()] for item in cells]
+    plain = [item[0] for item in parsed if len(item) == 1 and not item[0].lower().startswith("equation:")]
+    if len(plain) == len(parsed) and len(plain) >= 2:
+        table.append(",".join(plain))
+        return
+    flush_table()
+    for item in parsed:
+        lines.extend(item)
 
 
 def _pdf_visible(text: str) -> str:
@@ -327,14 +373,109 @@ def _pdf_operands(text: str) -> list[str]:
 
 
 def _tj_line(text: str, end: int) -> str | None:
-    chunk = text[max(0, end - 800) : end]
-    bracket = chunk.rfind("[")
-    if bracket >= 0:
-        chunk = chunk[bracket:]
-    parts = _balanced_strings(chunk)
+    start = _array_open(text, end)
+    if start is None:
+        return None
+    parts = _array_strings(text[start + 1 : end])
     if not parts:
         return None
-    return "".join(parts)
+    return _assemble_show(parts)
+
+
+def _array_open(text: str, close: int) -> int | None:
+    index = close - 1
+    depth = 0
+    while index >= 0:
+        char = text[index]
+        if char == ")" and not _escaped(text, index):
+            index = _literal_open(text, index) - 1
+            continue
+        if char == ">":
+            if index > 0 and text[index - 1] == ">":
+                index -= 2
+                continue
+            index = _hex_open(text, index) - 1
+            continue
+        if char == "]":
+            depth += 1
+        elif char == "[":
+            if depth == 0:
+                return index
+            depth -= 1
+        index -= 1
+    return None
+
+
+def _literal_open(text: str, close: int) -> int:
+    depth = 1
+    index = close - 1
+    while index >= 0:
+        if text[index] == ")" and not _escaped(text, index):
+            depth += 1
+        elif text[index] == "(" and not _escaped(text, index):
+            depth -= 1
+            if depth == 0:
+                return index
+        index -= 1
+    return 0
+
+
+def _hex_open(text: str, close: int) -> int:
+    index = text.rfind("<", 0, close)
+    if index < 0:
+        return 0
+    return index
+
+
+def _array_strings(body: str) -> list[str]:
+    found: list[str] = []
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char == "(":
+            literal, index = _one_pdf_string(body, index)
+            if literal is not None:
+                found.append(literal)
+            continue
+        if char == "<" and not body.startswith("<<", index):
+            literal, index = _hex_string(body, index)
+            if literal:
+                found.append(literal)
+            continue
+        index += 1
+    return found
+
+
+def _hex_string(body: str, start: int) -> tuple[str | None, int]:
+    end = body.find(">", start + 1)
+    if end < 0:
+        return None, start + 1
+    raw = re.sub(r"\s+", "", body[start + 1 : end])
+    if len(raw) % 2:
+        raw += "0"
+    try:
+        return bytes.fromhex(raw).decode("latin-1"), end + 1
+    except ValueError:
+        return None, end + 1
+
+
+def _assemble_show(parts: list[str]) -> str:
+    lines: list[str] = []
+    buf: list[str] = []
+
+    def flush() -> None:
+        if buf:
+            lines.append("".join(buf))
+            buf.clear()
+
+    for part in parts:
+        if _RECORD_LINE.match(part.strip()):
+            flush()
+            lines.append(part.strip())
+        else:
+            buf.append(part)
+    flush()
+    return "\n".join(lines)
 
 
 def _string_ending_at(text: str, close: int) -> str | None:
@@ -359,19 +500,6 @@ def _escaped(text: str, index: int) -> bool:
         slashes += 1
         cursor -= 1
     return slashes % 2 == 1
-
-
-def _balanced_strings(chunk: str) -> list[str]:
-    found: list[str] = []
-    index = 0
-    while index < len(chunk):
-        if chunk[index] != "(":
-            index += 1
-            continue
-        literal, index = _one_pdf_string(chunk, index)
-        if literal is not None:
-            found.append(literal)
-    return found
 
 
 def _one_pdf_string(chunk: str, start: int) -> tuple[str | None, int]:
@@ -413,7 +541,7 @@ def _input_path(instruction: str, raw: str) -> bool:
         return False
     if _INPUT_DIR.search(normalized):
         return True
-    if Path(normalized).suffix.lower() in _BINARY_SUFFIX:
+    if Path(normalized).suffix.lower() not in _SCORED_SUFFIX:
         return True
     index = instruction.find(raw)
     if index < 0:
@@ -422,30 +550,39 @@ def _input_path(instruction: str, raw: str) -> bool:
 
 
 def _governing_role(instruction: str, index: int, length: int) -> str | None:
-    previous, nxt = _neighbor_paths(instruction, index, length)
-    before = _closest_role(instruction[previous:index], side="before")
+    before = _closest_role(instruction[:index], side="before")
     if before is not None:
         return before
+    nxt = _next_path(instruction, index, length)
+    gap = instruction[index + length : nxt if nxt is not None else index + length + 80]
+    framed = _framing_gap(gap)
+    if framed is not None:
+        return framed
     if nxt is None:
-        return _closest_role(instruction[index + length : index + length + 80], side="after")
-    return _closest_role(_drop_introducer(instruction[index + length : nxt]), side="after")
+        return _closest_role(gap, side="after")
+    return _closest_role(_drop_introducer(gap), side="after")
 
 
-def _neighbor_paths(instruction: str, index: int, length: int) -> tuple[int, int | None]:
-    previous = 0
-    nxt: int | None = None
-    for start, end in _path_spans(instruction):
-        if end <= index:
-            previous = max(previous, end)
-        elif start >= index + length and nxt is None:
-            nxt = start
-    return previous, nxt
+def _next_path(instruction: str, index: int, length: int) -> int | None:
+    for start, _end in _path_spans(instruction):
+        if start >= index + length:
+            return start
+    return None
 
 
 def _path_spans(instruction: str) -> list[tuple[int, int]]:
     spans = [(match.start(1), match.end(1)) for match in _TICK_PATH.finditer(instruction)]
     spans.extend((match.start(), match.end()) for match in _PROSE_PATH.finditer(instruction))
+    spans.sort()
     return spans
+
+
+def _framing_gap(gap: str) -> str | None:
+    matches = [*_INPUT_CUE.finditer(gap), *_OUTPUT_CUE.finditer(gap)]
+    head = gap if not matches else gap[: max(matches, key=lambda item: item.end()).start()]
+    if _CONTAINS.search(head):
+        return "input"
+    return None
 
 
 def _drop_introducer(text: str) -> str:
@@ -453,9 +590,9 @@ def _drop_introducer(text: str) -> str:
     if not matches:
         return text
     last = max(matches, key=lambda item: item.end())
-    if text[last.end() :].strip():
-        return text
-    return text[: last.start()]
+    if _PUNCT_TAIL.fullmatch(text[last.end() :]):
+        return text[: last.start()]
+    return text
 
 
 def _closest_role(text: str, *, side: str) -> str | None:
