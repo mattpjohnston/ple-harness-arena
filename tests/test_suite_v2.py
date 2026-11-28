@@ -31,11 +31,10 @@ from ple_arena.suite.real_runner import (
     endpoint_url,
     main,
 )
-from ple_arena.suite.spoilers import spoiler_hits
+from ple_arena.suite.spoilers import pdf_literals, spoiler_hits, task_leaks
 
 SUITE = Path(__file__).resolve().parents[1] / "suite" / "tasks_v2"
 TASK_IDS = sorted(path.name for path in SUITE.iterdir() if (path / "grader.py").is_file())
-PAREN = re.compile(rb"\(([^)\\]*)\)")
 
 
 def _load(task_id: str) -> Any:
@@ -114,13 +113,9 @@ def test_failed_hard_constraint_caps_the_score(task_id: str, tmp_path: Path) -> 
 
 @pytest.mark.parametrize("task_id", TASK_IDS)
 def test_prompts_do_not_state_the_spec_or_the_answer(task_id: str) -> None:
-    task = json.loads((SUITE / task_id / "task.json").read_text(encoding="utf-8"))
-    instruction = task["instruction"]
     pdf = (SUITE / task_id / "workspace" / "spec.pdf").read_bytes()
-    sentences = [match.decode("ascii") for match in PAREN.findall(pdf)]
-    assert sentences
-    reference = json.loads((SUITE / task_id / "reference" / "design.json").read_text(encoding="utf-8"))
-    assert spoiler_hits(instruction, sentences, reference.values()) == ()
+    assert pdf_literals(pdf)
+    assert task_leaks(SUITE / task_id) == ()
 
 
 def test_no_hugging_face_payload() -> None:
@@ -263,13 +258,42 @@ def test_claude_command_has_no_key_and_caps_concurrency(monkeypatch: pytest.Monk
 def test_oil_cooler_rewards_cooling_and_penalises_heating(tmp_path: Path) -> None:
     work = _workspace("oil-cooler", tmp_path)
     inlet = (167.0 - 32.0) * 5.0 / 9.0
-    area = 0.5 * (inlet - 50.0) / 2.0
+    effectiveness = (inlet - 50.0) / (inlet - 20.0)
+    ntu = effectiveness / (1.0 - effectiveness)
+    area = ntu * 0.5 / 2.0
     cooling = {"inlet_c": inlet, "area_m2": area, "outlet_c": 50.0}
     (work / "design.json").write_text(json.dumps(cooling), encoding="utf-8")
     cooled = _load("oil-cooler").grade(work)
     assert cooled.score >= 0.9
     assert cooled.hard_constraints_met is True
-    heating = {"inlet_c": inlet, "area_m2": 1.0, "outlet_c": inlet + 15.0}
+    heating = {"inlet_c": inlet, "area_m2": 0.01, "outlet_c": inlet + 15.0}
+    (work / "design.json").write_text(json.dumps(heating), encoding="utf-8")
+    heated = _load("oil-cooler").grade(work)
+    assert heated.score <= 0.4
+    assert heated.hard_constraints_met is False
+
+
+def test_oil_cooler_rewards_an_ntu_draft(tmp_path: Path) -> None:
+    work = _workspace("oil-cooler", tmp_path)
+    inlet = (167.0 - 32.0) * 5.0 / 9.0
+    coolant = 20.0
+    capacity = 0.5
+    coeff = 2.0
+    effectiveness = (inlet - 50.0) / (inlet - coolant)
+    ntu = effectiveness / (1.0 - effectiveness)
+    area = ntu * capacity / coeff
+    outlet = inlet - (ntu / (1.0 + ntu)) * (inlet - coolant)
+    cooling = {"inlet_c": inlet, "area_m2": area, "outlet_c": outlet}
+    (work / "design.json").write_text(json.dumps(cooling), encoding="utf-8")
+    cooled = _load("oil-cooler").grade(work)
+    assert cooled.score >= 0.9
+    assert cooled.hard_constraints_met is True
+    shortcut = capacity * (inlet - 50.0) / coeff
+    dimensional = {"inlet_c": inlet, "area_m2": shortcut, "outlet_c": inlet - coeff * shortcut / capacity}
+    (work / "design.json").write_text(json.dumps(dimensional), encoding="utf-8")
+    wrong_units = _load("oil-cooler").grade(work)
+    assert wrong_units.score <= 0.4
+    heating = {"inlet_c": inlet, "area_m2": 0.01, "outlet_c": inlet + 15.0}
     (work / "design.json").write_text(json.dumps(heating), encoding="utf-8")
     heated = _load("oil-cooler").grade(work)
     assert heated.score <= 0.4
@@ -405,6 +429,47 @@ def test_spoiler_hits_flags_a_formula_word_and_an_answer() -> None:
     assert spoiler_hits("Use the formula on the sheet.", ["Limit is 8 MPa."], []) == ("formula",)
     assert spoiler_hits("Limit is 8 MPa.", ["Limit is 8 MPa."], []) == ("Limit is 8 MPa.",)
     assert spoiler_hits("Pick R-200.", [], ["R-200"]) == ("R-200",)
+    assert spoiler_hits("The area is 6.25 square metres.", [], [6.25]) == ("6.25",)
+
+
+def test_pdf_literals_keep_an_escaped_parenthesis() -> None:
+    data = b"(Area is 6.25 \\(m2\\).) Tj"
+    assert pdf_literals(data) == ("Area is 6.25 (m2).",)
+    assert spoiler_hits("Area is 6.25 (m2).", pdf_literals(data), []) == ("Area is 6.25 (m2).",)
+
+
+def _leak_task(tmp_path: Path, name: str) -> Path:
+    task = tmp_path / name
+    workspace = task / "workspace"
+    workspace.mkdir(parents=True)
+    (task / "reference").mkdir()
+    (task / "reference" / "design.json").write_text(json.dumps({"area_m2": 6.25}) + "\n", encoding="utf-8")
+    (task / "task.json").write_text(
+        json.dumps({"instruction": "Size the cooler from the log."}) + "\n",
+        encoding="utf-8",
+    )
+    (workspace / "spec.pdf").write_bytes(b"%PDF-1.4\n(Coolant inlet temperature is 20 C.) Tj\n")
+    (workspace / "log.csv").write_text("point,inlet_f\noil,167\n", encoding="utf-8")
+    return task
+
+
+def test_leaked_answer_is_caught_in_a_file_name_comment_and_task_json(tmp_path: Path) -> None:
+    clean = _leak_task(tmp_path, "clean")
+    assert task_leaks(clean) == ()
+    planted = _leak_task(tmp_path, "file")
+    (planted / "workspace" / "notes.txt").write_text("area 6.25\n", encoding="utf-8")
+    assert any(hit.startswith("file ") for hit in task_leaks(planted))
+    named = _leak_task(tmp_path, "name")
+    (named / "workspace" / "6.25.txt").write_text("blank\n", encoding="utf-8")
+    assert any(hit.startswith("filename ") for hit in task_leaks(named))
+    noted = _leak_task(tmp_path, "comment")
+    (noted / "workspace" / "log.csv").write_text("point,inlet_f\n# 6.25\noil,167\n", encoding="utf-8")
+    assert any(hit.startswith("comment ") for hit in task_leaks(noted))
+    meta = _leak_task(tmp_path, "meta")
+    payload = json.loads((meta / "task.json").read_text(encoding="utf-8"))
+    payload["note"] = 6.25
+    (meta / "task.json").write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    assert any(hit.startswith("task.json") for hit in task_leaks(meta))
 
 
 def _wait_until_dead(pid: int) -> None:

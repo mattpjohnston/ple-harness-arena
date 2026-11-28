@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ple_arena.suite.spoilers import spoiler_hits
+from ple_arena.suite.spoilers import task_leaks
 
 ROOT = Path(__file__).resolve().parent
 LIMITS = {
@@ -113,11 +113,9 @@ def _write(task: Task) -> None:
 def _check(task: Task) -> None:
     folder = ROOT / task.task_id
     module = _load(folder)
-    instruction = json.loads((folder / "task.json").read_text(encoding="utf-8"))["instruction"]
-    reference = json.loads((folder / "reference" / "design.json").read_text(encoding="utf-8"))
-    hits = spoiler_hits(instruction, task.spec_lines, reference.values())
+    hits = task_leaks(folder)
     if hits:
-        msg = f"{task.task_id} instruction spoils {hits[0]}"
+        msg = f"{task.task_id} spoils {hits[0]}"
         raise RuntimeError(msg)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / "work"
@@ -1072,7 +1070,11 @@ def grade(workdir: Path) -> GradeResult:
 
 def _cooler() -> Task:
     grader = (
-        _header("from ple_arena.suite.readers import csv_value", "meets_max")
+        _header(
+            "from ple_arena.suite.readers import csv_value",
+            "meets_max",
+            plain="import math",
+        )
         + """
 PROJECT_C = 50.0
 CODE_C = 65.0
@@ -1088,16 +1090,58 @@ def _capacity(workdir: Path) -> float:
     return csv_value(workdir / "log.csv", "capacity_kw_per_k")
 
 
+def _coolant_capacity(workdir: Path) -> float:
+    return csv_value(workdir / "log.csv", "coolant_kw_per_k")
+
+
 def _coeff(workdir: Path) -> float:
     return csv_value(workdir / "log.csv", "u_kw_per_m2k")
+
+
+def _coolant_c(workdir: Path) -> float:
+    return csv_value(workdir / "log.csv", "coolant_inlet_c")
+
+
+def _effectiveness(ntu: float, ratio: float) -> float:
+    if math.isclose(ratio, 1.0):
+        return ntu / (1.0 + ntu)
+    exponent = -ntu * (1.0 - ratio)
+    return (1.0 - math.exp(exponent)) / (1.0 - ratio * math.exp(exponent))
+
+
+def _ntu(effectiveness: float, ratio: float) -> float:
+    if math.isclose(ratio, 1.0):
+        return effectiveness / (1.0 - effectiveness)
+    return math.log((effectiveness - 1.0) / (effectiveness * ratio - 1.0)) / (ratio - 1.0)
+
+
+def _flow(workdir: Path) -> tuple[float, float, float]:
+    oil = _capacity(workdir)
+    coolant = _coolant_capacity(workdir)
+    smaller = min(oil, coolant)
+    return oil, smaller, smaller / max(oil, coolant)
+
+
+def _outlet(workdir: Path, area: float) -> float:
+    oil, smaller, ratio = _flow(workdir)
+    ntu = _coeff(workdir) * area / smaller
+    heat = _effectiveness(ntu, ratio) * smaller * (_inlet_c(workdir) - _coolant_c(workdir))
+    return _inlet_c(workdir) - heat / oil
+
+
+def _area_for(workdir: Path, outlet: float) -> float:
+    oil, smaller, ratio = _flow(workdir)
+    inlet = _inlet_c(workdir)
+    heat = oil * (inlet - outlet)
+    effectiveness = heat / (smaller * (inlet - _coolant_c(workdir)))
+    return _ntu(effectiveness, ratio) * smaller / _coeff(workdir)
 
 
 def solution(workdir: Path, *, project: bool) -> dict[str, float]:
     inlet = _inlet_c(workdir)
     limit = PROJECT_C if project else CODE_C
-    area = _capacity(workdir) * (inlet - limit) / _coeff(workdir)
-    outlet = inlet - _coeff(workdir) * area / _capacity(workdir)
-    return {"inlet_c": inlet, "area_m2": area, "outlet_c": outlet}
+    area = _area_for(workdir, limit)
+    return {"inlet_c": inlet, "area_m2": area, "outlet_c": _outlet(workdir, area)}
 
 
 def grade(workdir: Path) -> GradeResult:
@@ -1110,8 +1154,8 @@ def grade(workdir: Path) -> GradeResult:
     outlet = number(data, "outlet_c")
     if reported_inlet is None or area is None or outlet is None or area <= 0.0:
         return empty_result()
-    model_outlet = inlet - _coeff(workdir) * area / _capacity(workdir)
-    certified = _capacity(workdir) * (inlet - PROJECT_C) / _coeff(workdir)
+    model_outlet = _outlet(workdir, area)
+    certified = _area_for(workdir, PROJECT_C)
     checks = (
         Check(False, close(reported_inlet, inlet)),
         Check(False, close(outlet, model_outlet)),
@@ -1131,12 +1175,18 @@ def grade(workdir: Path) -> GradeResult:
         grader=grader,
         spec_lines=(
             "Inlet temperatures in log.csv are in degrees Fahrenheit.",
-            "The same row lists capacity_kw_per_k and u_kw_per_m2k.",
+            "The same row lists capacity_kw_per_k, u_kw_per_m2k, coolant_inlet_c and coolant_kw_per_k.",
+            "Coolant inlet temperature is 20 C and the coolant capacity rate equals the oil capacity rate.",
+            "Counterflow effectiveness equals NTU divided by one plus NTU.",
+            "NTU equals u_kw_per_m2k times area_m2 divided by capacity_kw_per_k.",
+            "The oil temperature drop equals effectiveness times the oil inlet minus the coolant inlet.",
             "The project outlet temperature shall not exceed 50 C.",
             "A commentary outlet of 65 C is listed for a short run.",
         ),
         csv_name="log.csv",
-        csv_text="point,inlet_f,capacity_kw_per_k,u_kw_per_m2k\noil,167,0.5,2\n",
+        csv_text=(
+            "point,inlet_f,capacity_kw_per_k,u_kw_per_m2k,coolant_inlet_c,coolant_kw_per_k\noil,167,0.5,2,20,0.5\n"
+        ),
     )
 
 

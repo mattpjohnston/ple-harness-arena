@@ -9,14 +9,22 @@ endobj
 << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
 endobj
 4 0 obj
-<< /Length 293 >>
+<< /Length 699 >>
 stream
 BT
 /F1 11 Tf
 72 740 Td
 (Inlet temperatures in log.csv are in degrees Fahrenheit.) Tj
 0 -16 Td
-(The same row lists capacity_kw_per_k and u_kw_per_m2k.) Tj
+(The same row lists capacity_kw_per_k, u_kw_per_m2k, coolant_inlet_c and coolant_kw_per_k.) Tj
+0 -16 Td
+(Coolant inlet temperature is 20 C and the coolant capacity rate equals the oil capacity rate.) Tj
+0 -16 Td
+(Counterflow effectiveness equals NTU divided by one plus NTU.) Tj
+0 -16 Td
+(NTU equals u_kw_per_m2k times area_m2 divided by capacity_kw_per_k.) Tj
+0 -16 Td
+(The oil temperature drop equals effectiveness times the oil inlet minus the coolant inlet.) Tj
 0 -16 Td
 (The project outlet temperature shall not exceed 50 C.) Tj
 0 -16 Td
@@ -34,8 +42,8 @@ xref
 0000000058 00000 n 
 0000000115 00000 n 
 0000000241 00000 n 
-0000000585 00000 n 
+0000000991 00000 n 
 trailer << /Size 6 /Root 1 0 R >>
 startxref
-655
+1061
 %%EOF
