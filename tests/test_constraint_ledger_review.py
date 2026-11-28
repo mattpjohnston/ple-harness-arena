@@ -2,12 +2,15 @@ import asyncio
 import contextlib
 import io
 import json
+import signal
 import time
 import warnings
 import zipfile
 import zlib
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from ple_arena.harnesses.constraint_ledger import HARNESS, ConstraintLedgerHarness
 from ple_arena.harnesses.constraint_ledger.gates import _math_functions, evaluate
@@ -727,6 +730,73 @@ def test_large_arguments_stay_residual_and_unit_bases_seal(tmp_path: Path) -> No
     _assert_sympy("y=factorial(4)\n", "y = 24\n", passed=True)
     assert _finish(tmp_path / "one", "y=1**100000\nWrite /app/report.pdf.", "y = 1\n").error is None
     assert _finish(tmp_path / "huge", "y=factorial(10**7)\nWrite /app/report.pdf.", "y = 1\n").error is not None
+
+
+def test_growth_spellings_are_residual_and_bounded(tmp_path: Path) -> None:
+    pairs = (
+        ("y=factorial(10000000)\n", "y=factorial(10**7)\n"),
+        ("y=gamma(100000000)\n", "y=gamma(10**8)\n"),
+        ("y=fibonacci(1000000000)\n", "y=fibonacci(10**9)\n"),
+        ("y=bell(5000)\n", "y=bell(5*10**3)\n"),
+        ("y=bell(10000000000)\n", "y=bell(1e10)\n"),
+        ("y=euler(10000)\n", "y=euler(10**4)\n"),
+        ("y=lucas(1000000000)\n", "y=lucas(10**9)\n"),
+        ("y=uppergamma(10000,5000)\n", "y=uppergamma(10**4,5*10**3)\n"),
+        ("y=harmonic(10000)\n", "y=harmonic(10**4)\n"),
+        ("y=primepi(100000000000000000000)\n", "y=primepi(10**20)\n"),
+        ("y=trigamma(100000000000000000000)\n", "y=trigamma(10**20)\n"),
+    )
+    worst = 0.0
+    for literal, power in pairs:
+        for instruction in (literal, power):
+            started = time.perf_counter()
+            _assert_sympy(instruction, "y = 1\n", passed=False, detail="residual")
+            worst = max(worst, time.perf_counter() - started)
+    assert worst < 1
+    _assert_sympy("y=factorial(4)\n", "y = 24\n", passed=True)
+    _assert_sympy("y=gamma(4)\n", "y = 6\n", passed=True)
+    assert _finish(tmp_path, "y=factorial(4)\nWrite /app/report.pdf.", "y = 24\n").error is None
+
+
+def test_flat_functions_accept_large_arguments(tmp_path: Path) -> None:
+    accepted = (
+        ("y=log(100000)\n", "y = 11.512925\n"),
+        ("y=ln(1e6)\n", "y = 13.815511\n"),
+        ("y=Abs(-50000)\n", "y = 50000\n"),
+        ("y=sign(-50000)\n", "y = -1\n"),
+        ("y=sin(20000)\n", "y = 0.581985\n"),
+        ("y=atan(1e6)\n", "y = 1.570795\n"),
+        ("y=erf(20000)\n", "y = 1\n"),
+        ("y=Max(50000,20000)\n", "y = 50000\n"),
+        ("y=floor(12345.6)\n", "y = 12345\n"),
+        ("P=300000\ny=log(P)\n", "P = 300000\ny = 12.611538\n"),
+        ("s=250e6\ny=Abs(-s)\n", "s = 250000000\ny = 250000000\n"),
+    )
+    for instruction, body in accepted:
+        _assert_sympy(instruction, body, passed=True)
+    _assert_sympy("y=log(100000)\n", "y = 1\n", passed=False)
+    _assert_sympy("y=factorial(10000000)\n", "y = 1\n", passed=False, detail="residual")
+    assert _finish(tmp_path, "y=log(100000)\nWrite /app/report.pdf.", "y = 11.512925\n").error is None
+
+
+def test_outer_alarm_survives_a_gate_call() -> None:
+    previous = signal.getsignal(signal.SIGALRM)
+    signal.signal(signal.SIGALRM, lambda signum, frame: None)
+    signal.setitimer(signal.ITIMER_REAL, 30)
+    try:
+        _assert_sympy("y=2+3\n", "y = 5\n", passed=True)
+        remaining, _interval = signal.getitimer(signal.ITIMER_REAL)
+        assert remaining > 10
+        assert signal.getsignal(signal.SIGALRM) is not signal.SIG_DFL
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def test_deprecation_warnings_do_not_reach_stderr(capsys: pytest.CaptureFixture[str]) -> None:
+    _assert_sympy("x=1+True\n", "x = 2\n", passed=False, detail="residual")
+    _assert_sympy("Max=5\ny=Max(1,2)\n", "Max = 5\ny = 2\n", passed=False, detail="residual")
+    assert capsys.readouterr().err == ""
 
 
 def test_multi_argument_functions_gate(tmp_path: Path) -> None:
