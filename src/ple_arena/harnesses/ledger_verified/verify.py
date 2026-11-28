@@ -32,10 +32,17 @@ _TICK_PATH = re.compile(r"`(/[^`\s]+)`")
 _PROSE_PATH = re.compile(r"(/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+\.(?:md|txt|pdf|xlsx|docx|pptx|ifc|json|csv))\b")
 _INPUT_DIR = re.compile(r"/(?:in|input|inputs|data|brief)(?:/|$)")
 _OUTPUT_DIR = re.compile(r"/(?:out|output|deliverables)(?:/|$)")
-_INPUT_CUE = re.compile(r"(?i)\b(?:read|input|source|given|attached|provided|consult|inspect|using|use|see|review)\b")
+_INPUT_CUE = re.compile(
+    r"(?i)\b(?:based\s+on|reading|read|input|source|given|attached|provided|consult|inspect|using|use|see|review|open|load|check|from)\b"
+)
 _OUTPUT_CUE = re.compile(r"(?i)\b(?:write|deliver|save|produce|output|create|put)\b")
-_TAG = re.compile(r"</?[A-Za-z!][^>\n]*>")
+_TAG_TOKEN = re.compile(r"<(/?)([A-Za-z!][\w:.-]*)[^>]*>")
+_ROW_TAGS = frozenset({"row", "tr"})
+_CELL_TAGS = frozenset({"c", "td", "th"})
 _MARKUP = frozenset({".html", ".htm", ".xml", ".xhtml", ".svg"})
+_BINARY_SUFFIX = frozenset(
+    {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".bin", ".wasm", ".gz", ".so", ".exe", ".zip"}
+)
 _MAX_POW = 12
 _EVAL_SEC = 1.0
 _UNIT = re.compile(rf"(?m)^unit:\s*({_NAME})\s+({_UNIT_TOKEN})\s*$")
@@ -245,8 +252,58 @@ def deliverable_text(path: str, data: bytes) -> str:
 
 
 def _markup_text(text: str) -> str:
-    plain = _TAG.sub("\n", text)
-    return re.sub(r"\n{2,}", "\n", plain)
+    lines: list[str] = []
+    row_cells: list[str] | None = None
+    row_raw: list[str] = []
+    cell: list[str] | None = None
+
+    def loose(chunk: str) -> None:
+        for line in chunk.splitlines():
+            if line.strip():
+                lines.append(line.strip())
+
+    def take(chunk: str) -> None:
+        if cell is not None:
+            cell.append(chunk)
+        elif row_cells is not None:
+            row_raw.append(chunk)
+        else:
+            loose(chunk)
+
+    def finish_row() -> None:
+        nonlocal row_cells, row_raw, cell
+        if cell is not None and row_cells is not None:
+            row_cells.append("".join(cell).strip())
+            cell = None
+        if row_cells:
+            lines.append(",".join(row_cells))
+        else:
+            loose("".join(row_raw))
+        row_cells = None
+        row_raw = []
+
+    cursor = 0
+    for match in _TAG_TOKEN.finditer(text):
+        take(text[cursor : match.start()])
+        cursor = match.end()
+        closing = bool(match.group(1))
+        name = match.group(2).rsplit(":", 1)[-1].lower()
+        if name in _ROW_TAGS and not closing:
+            if row_cells is not None:
+                finish_row()
+            row_cells = []
+            row_raw = []
+        elif name in _ROW_TAGS and closing and row_cells is not None:
+            finish_row()
+        elif name in _CELL_TAGS and not closing and row_cells is not None:
+            cell = []
+        elif name in _CELL_TAGS and closing and cell is not None and row_cells is not None:
+            row_cells.append("".join(cell).strip())
+            cell = None
+    take(text[cursor:])
+    if row_cells is not None:
+        finish_row()
+    return "\n".join(lines)
 
 
 def _pdf_visible(text: str) -> str:
@@ -263,8 +320,21 @@ def _pdf_operands(text: str) -> list[str]:
         if literal is not None:
             found.append(literal)
     for match in re.finditer(r"(?i)\]\s*TJ\b", text):
-        found.extend(_balanced_strings(text[max(0, match.start() - 800) : match.start()]))
+        line = _tj_line(text, match.start())
+        if line:
+            found.append(line)
     return found
+
+
+def _tj_line(text: str, end: int) -> str | None:
+    chunk = text[max(0, end - 800) : end]
+    bracket = chunk.rfind("[")
+    if bracket >= 0:
+        chunk = chunk[bracket:]
+    parts = _balanced_strings(chunk)
+    if not parts:
+        return None
+    return "".join(parts)
 
 
 def _string_ending_at(text: str, close: int) -> str | None:
@@ -343,23 +413,58 @@ def _input_path(instruction: str, raw: str) -> bool:
         return False
     if _INPUT_DIR.search(normalized):
         return True
+    if Path(normalized).suffix.lower() in _BINARY_SUFFIX:
+        return True
     index = instruction.find(raw)
     if index < 0:
         return False
-    return _nearest_role(instruction, index, len(raw)) == "input"
+    return _governing_role(instruction, index, len(raw)) == "input"
 
 
-def _nearest_role(instruction: str, index: int, length: int) -> str | None:
-    before = instruction[max(0, index - 120) : index]
-    after = instruction[index + length : index + length + 80]
+def _governing_role(instruction: str, index: int, length: int) -> str | None:
+    previous, nxt = _neighbor_paths(instruction, index, length)
+    before = _closest_role(instruction[previous:index], side="before")
+    if before is not None:
+        return before
+    if nxt is None:
+        return _closest_role(instruction[index + length : index + length + 80], side="after")
+    return _closest_role(_drop_introducer(instruction[index + length : nxt]), side="after")
+
+
+def _neighbor_paths(instruction: str, index: int, length: int) -> tuple[int, int | None]:
+    previous = 0
+    nxt: int | None = None
+    for start, end in _path_spans(instruction):
+        if end <= index:
+            previous = max(previous, end)
+        elif start >= index + length and nxt is None:
+            nxt = start
+    return previous, nxt
+
+
+def _path_spans(instruction: str) -> list[tuple[int, int]]:
+    spans = [(match.start(1), match.end(1)) for match in _TICK_PATH.finditer(instruction)]
+    spans.extend((match.start(), match.end()) for match in _PROSE_PATH.finditer(instruction))
+    return spans
+
+
+def _drop_introducer(text: str) -> str:
+    matches = [*_INPUT_CUE.finditer(text), *_OUTPUT_CUE.finditer(text)]
+    if not matches:
+        return text
+    last = max(matches, key=lambda item: item.end())
+    if text[last.end() :].strip():
+        return text
+    return text[: last.start()]
+
+
+def _closest_role(text: str, *, side: str) -> str | None:
     best: tuple[int, str] | None = None
-    windows = (("before", before), ("after", after))
-    for origin, text in windows:
-        for label, pattern in (("input", _INPUT_CUE), ("output", _OUTPUT_CUE)):
-            for match in pattern.finditer(text):
-                distance = len(text) - match.end() if origin == "before" else match.start()
-                if best is None or distance < best[0]:
-                    best = (distance, label)
+    for label, pattern in (("input", _INPUT_CUE), ("output", _OUTPUT_CUE)):
+        for match in pattern.finditer(text):
+            distance = len(text) - match.end() if side == "before" else match.start()
+            if best is None or distance < best[0]:
+                best = (distance, label)
     if best is None:
         return None
     return best[1]
@@ -677,23 +782,32 @@ def _zip_members(data: bytes) -> dict[str, bytes] | None:
 def _pdf_text(data: bytes) -> str:
     pieces = [data.decode("latin-1", errors="replace")]
     for match in re.finditer(rb"stream\r?\n", data):
-        prior = data[max(0, match.start() - 400) : match.start()]
+        obj_at = data.rfind(b"obj", 0, match.start())
+        prior = data[obj_at if obj_at >= 0 else 0 : match.start()]
         if b"FlateDecode" not in prior:
             continue
         start = match.end()
         length = _stream_length(data, prior)
-        if length is not None:
-            blob = data[start : start + length]
-        else:
-            end = data.find(b"endstream", start)
-            if end < 0:
-                continue
-            blob = data[start:end].rstrip(b"\r\n")
+        blob = data[start : start + length] if length is not None else None
+        text = _inflate_stream(data, start, blob)
+        if text is not None:
+            pieces.append(text)
+    return "\n".join(pieces)
+
+
+def _inflate_stream(data: bytes, start: int, blob: bytes | None) -> str | None:
+    chunks = [blob] if blob else []
+    end = data.find(b"endstream", start)
+    if end >= 0:
+        chunks.append(data[start:end].rstrip(b"\r\n"))
+    for chunk in chunks:
+        if not chunk:
+            continue
         try:
-            pieces.append(zlib.decompress(blob).decode("latin-1", errors="replace"))
+            return zlib.decompress(chunk).decode("latin-1", errors="replace")
         except zlib.error:
             continue
-    return "\n".join(pieces)
+    return None
 
 
 def _stream_length(data: bytes, prior: bytes) -> int | None:

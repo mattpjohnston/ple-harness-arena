@@ -20,7 +20,17 @@ from ple_arena.harnesses.ledger_verified.harness import (
     LedgerVerifiedHarness,
     catalogue_bytes,
 )
-from ple_arena.interface import Harness, Limits, McpServer, ModelReply, Outcome, TaskMessage, ToolCall
+from ple_arena.interface import (
+    ExecResult,
+    Harness,
+    HttpResult,
+    Limits,
+    McpServer,
+    ModelReply,
+    Outcome,
+    TaskMessage,
+    ToolCall,
+)
 from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
 
 PATH = "/app/out/design.md"
@@ -1036,6 +1046,202 @@ def test_mixed_prose_outputs_and_a_backticked_binary_input(tmp_path: Path) -> No
     assert "/app/scans/photo.pdf" not in sealed.final_message
 
 
+def test_a_multiline_tag_cannot_hide_an_equation(tmp_path: Path) -> None:
+    bad_body = '<w:t\n w:val="1">equation: 1 - 2</w:t>\nobjective: 0.40\n'
+    bad = _binary_reply("/app/out/n.docx", base64.b64encode(_ooxml("docx", bad_body)).decode("ascii"))
+    hidden, _bridge, model = _run(tmp_path, "deliverable: /app/out/n.docx\n", [bad] * MODEL_TURN_CAP + [_spare()])
+    assert hidden.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+    page = tmp_path / "html"
+    page.mkdir()
+    html = '<p\n class="eq">equation: 1 - 2</p>\nobjective: 0.40\n'
+    rejected, _bridge, calls = _run(
+        page,
+        "deliverable: /app/out/n.html\n",
+        [_reply(html, "/app/out/n.html", finish=True)] * MODEL_TURN_CAP + [_spare()],
+    )
+    assert rejected.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in calls.calls[1][1]["content"]
+    legit_dir = tmp_path / "legit"
+    legit_dir.mkdir()
+    legit_body = (
+        '<w:t\n w:val="1">equation: 100/400 - 1/4</w:t>\nstress=250 MPa\nphiMn,note\n0.90,ok\nobjective: 0.40\n'
+    )
+    legit = _binary_reply("/app/out/n.docx", base64.b64encode(_ooxml("docx", legit_body)).decode("ascii"))
+    sealed, _bridge, calls = _run(legit_dir, INSTRUCTION.replace(PATH, "/app/out/n.docx"), [legit, _spare()])
+    assert len(calls.calls) == 1
+    assert sealed.error is None
+
+
+@pytest.mark.parametrize("cue", ["using", "see", "input", "use"])
+def test_a_following_input_cue_keeps_the_output_path(tmp_path: Path, cue: str) -> None:
+    instruction = f"Write the memo at /app/report.md {cue} /app/spec.md\n"
+    outcome, _bridge, model = _run(tmp_path, instruction, [_reply("objective: 0.40\n", "/app/report.md", finish=True)])
+    assert len(model.calls) == 1
+    assert outcome.error is None
+    assert "/app/report.md" in outcome.final_message
+    assert "draft.md" not in outcome.final_message
+
+
+@pytest.mark.parametrize("cue", ["based on", "from", "open", "load", "check", "after reading"])
+def test_input_verbs_cannot_own_the_seal(tmp_path: Path, cue: str) -> None:
+    instruction = (
+        f"{cue} `/app/spec.md` and write the memo at /app/out/design.md\n"
+        "unit: stress MPa\nresidual: required\ncode: phiMn 0 1\n"
+    )
+    note = ToolCall("n", "write_file", json.dumps({"path": "/app/spec.md", "content": proof(objective="0.85")}))
+    replies = [
+        _reply(proof(objective="0.40"), finish=False, extra=(note,)),
+        _reply(proof(objective="0.90"), finish=True),
+        _spare(),
+    ]
+    outcome, _bridge, _model = _run(tmp_path, instruction, replies)
+    assert outcome.error is None
+    assert "Best objective: 0.9" in outcome.final_message
+    assert "0.85" not in outcome.final_message
+    assert "/app/spec.md" not in outcome.final_message
+    assert "0.90" in (tmp_path / "out" / "design.md").read_text()
+
+
+@pytest.mark.parametrize("cue", ["open", "based on", "after reading"])
+def test_a_binary_input_does_not_block_the_memo(tmp_path: Path, cue: str) -> None:
+    instruction = f"{cue} `/app/site.png` and write the memo at /app/out/design.md\n"
+    png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\xff" * 8).decode("ascii")
+    extra = ToolCall("p", "write_file", json.dumps({"path": "/app/site.png", "content_base64": png}))
+    outcome, _bridge, model = _run(tmp_path, instruction, [_reply("objective: 0.40\n", finish=True, extra=(extra,))])
+    assert len(model.calls) == 1
+    assert outcome.error is None
+    assert "not utf-8" not in outcome.final_message
+    assert "/app/site.png" not in outcome.final_message
+
+
+def test_kerning_pretty_rows_and_a_long_stream_dict(tmp_path: Path) -> None:
+    pretty = (
+        "<row>\n  <c>phiMn</c>\n  <c>note</c>\n</row>\n<row>\n  <c>0.90</c>\n  <c>ok</c>\n</row>\n"
+        "stress=250 MPa\nequation: 100/400 - 1/4\nobjective: 0.40\n"
+    )
+    book = _binary_reply("/app/out/book.xlsx", base64.b64encode(_ooxml("xlsx", pretty)).decode("ascii"))
+    sealed, _bridge, model = _run(
+        tmp_path,
+        "deliverable: /app/out/book.xlsx\nunit: stress MPa\nresidual: required\ncode: phiMn 0 1\n",
+        [book, _spare()],
+    )
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    bad_kern = zlib.compress(b"[(equ) -2 (ation: 1 - 2)] TJ\n(objective: 0.40) Tj\n")
+    good_kern = zlib.compress(b"[(equ) -2 (ation: 100/400 - 1/4)] TJ\n(objective: 0.40) Tj\n")
+    work = tmp_path / "bad-kern"
+    work.mkdir()
+    pdf = _binary_reply("/app/out/n.pdf", base64.b64encode(_direct_pdf(bad_kern)).decode("ascii"))
+    hidden, _bridge, calls = _run(work, "deliverable: /app/out/n.pdf\n", [pdf] * MODEL_TURN_CAP + [_spare()])
+    assert hidden.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in calls.calls[1][1]["content"]
+    work = tmp_path / "good-kern"
+    work.mkdir()
+    pdf = _binary_reply("/app/out/n.pdf", base64.b64encode(_direct_pdf(good_kern)).decode("ascii"))
+    shown, _bridge, calls = _run(work, "deliverable: /app/out/n.pdf\n", [pdf, _spare()])
+    assert len(calls.calls) == 1
+    assert shown.error is None
+    for name, builder in (("far", _pdf_far_filter), ("short", _pdf_short_length)):
+        work = tmp_path / name
+        work.mkdir()
+        blob = _binary_reply("/app/out/n.pdf", base64.b64encode(builder(b"equation: 1 - 2\n")).decode("ascii"))
+        outcome, _bridge, calls = _run(work, "deliverable: /app/out/n.pdf\n", [blob] * MODEL_TURN_CAP + [_spare()])
+        assert outcome.error == "gate failed; refused done"
+        assert "equation residual failed: 1 - 2" in calls.calls[1][1]["content"]
+
+
+def test_a_bridge_without_task_does_not_follow_symlinks(tmp_path: Path) -> None:
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    (wheels / "proof.whl").write_bytes(b"WHEEL-BYTES")
+    cases = (
+        ("parent", True, False),
+        ("leaf", False, True),
+    )
+    for name, parent, private in cases:
+        work = tmp_path / name
+        victim = work / "victim"
+        victim.mkdir(parents=True)
+        secret = victim / "proof.whl"
+        secret.write_bytes(b"keep-me")
+        link_dir = work / "tmp"
+        link_dir.mkdir()
+        if parent:
+            (link_dir / ".wheels").symlink_to(victim, target_is_directory=True)
+        else:
+            (link_dir / ".wheels").mkdir()
+            (link_dir / ".wheels" / "proof.whl").symlink_to(secret)
+        task = TaskMessage(instruction="deliverable: /app/out/design.md\n")
+        bridge = _StoreBridge(work) if private else _FolderBridge(work)
+        harness = LedgerVerifiedHarness(wheel_source=wheels)
+        outcome = asyncio.run(
+            harness.run(task, bridge, ScriptedModel([_reply("objective: 0.40\n", finish=True)]), FakeClock())
+        )
+        assert outcome.error is None
+        assert secret.read_bytes() == b"keep-me"
+
+
+class _FolderBridge:
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        self.logs: list[str] = []
+
+    def _mapped(self, path: str) -> Path:
+        logical = "/app"
+        if path.startswith(f"{logical}/"):
+            relative = path[len(logical) + 1 :]
+        elif path.startswith("/"):
+            relative = path.lstrip("/")
+        else:
+            relative = path
+        return (self._root() / relative).resolve()
+
+    def _root(self) -> Path:
+        return self.folder
+
+    async def exec(self, command: str, timeout_sec: int | None = None):
+        del command, timeout_sec
+        return ExecResult(0, "")
+
+    async def read_file(self, path: str) -> bytes | None:
+        mapped = self._mapped(path)
+        return mapped.read_bytes() if mapped.is_file() else None
+
+    async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
+        del append
+        mapped = self._mapped(path)
+        mapped.parent.mkdir(parents=True, exist_ok=True)
+        mapped.write_bytes(content)
+        return True
+
+    async def http(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+        timeout_sec: int | None = None,
+    ):
+        del method, url, headers, body, timeout_sec
+        return HttpResult(ok=False, error="no")
+
+    async def log(self, text: str) -> None:
+        self.logs.append(text)
+
+    async def usage(self, model: str | None, input_tokens: int, output_tokens: int, cache_read_tokens: int = 0) -> None:
+        del model, input_tokens, output_tokens, cache_read_tokens
+
+
+class _StoreBridge(_FolderBridge):
+    def __init__(self, folder: Path) -> None:
+        self._store = folder
+        self.logs = []
+
+    def _root(self) -> Path:
+        return self._store
+
+
 class _RootBridge:
     def __init__(self, root: Path, task: TaskMessage) -> None:
         self.root = root
@@ -1112,6 +1318,30 @@ def _pdf_obj12(payload: bytes) -> bytes:
         + b"\nendobj\n1 0 obj\n<< /Filter /FlateDecode /Length 2 0 R >>\nstream\n"
         + stream
         + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    if len(raw) < 64:
+        raw += b" " * (64 - len(raw))
+    return raw
+
+
+def _pdf_far_filter(payload: bytes) -> bytes:
+    stream = zlib.compress(payload)
+    pad = b"/Dummy (" + (b"A" * 500) + b") "
+    return (
+        b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode "
+        + pad
+        + b"/Length "
+        + str(len(stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + stream
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+
+
+def _pdf_short_length(payload: bytes) -> bytes:
+    stream = zlib.compress(payload)
+    raw = (
+        b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode /Length 4 >>\nstream\n" + stream + b"\nendstream\nendobj\n%%EOF\n"
     )
     if len(raw) < 64:
         raw += b" " * (64 - len(raw))

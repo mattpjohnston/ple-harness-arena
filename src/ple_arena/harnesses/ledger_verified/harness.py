@@ -478,26 +478,42 @@ def _dest_is_symlink(bridge: Bridge, path: str) -> bool:
 
 
 def _bridge_root(bridge: Bridge) -> Path | None:
-    for name in ("workdir", "root", "scratch", "directory"):
-        value = getattr(bridge, name, None)
-        if isinstance(value, Path):
+    named = _named_root(bridge)
+    if named is not None:
+        return named
+    for value in _attr_values(bridge):
+        if isinstance(value, Path) and value.is_dir():
             return value
-    try:
-        values = vars(bridge).values()
-    except TypeError:
-        return None
-    for value in values:
+    for value in _attr_values(bridge):
+        nested = _named_root(value)
+        if nested is not None:
+            return nested
+    return None
+
+
+def _named_root(obj: object) -> Path | None:
+    for name in ("workdir", "root", "scratch", "directory", "folder", "base"):
+        value = getattr(obj, name, None)
         if isinstance(value, Path):
             return value
     return None
 
 
+def _attr_values(obj: object) -> list[object]:
+    try:
+        return list(vars(obj).values())
+    except TypeError:
+        return []
+
+
 def _mapped_dest(bridge: Bridge, path: str) -> tuple[Path, Path] | None:
     root = _bridge_root(bridge)
-    task = getattr(bridge, "task", None)
-    if root is None or task is None:
+    if root is None:
         return None
-    logical = str(getattr(task, "workdir", "/app") or "/app").rstrip("/") or "/"
+    task = getattr(bridge, "task", None)
+    logical = "/app"
+    if task is not None:
+        logical = str(getattr(task, "workdir", "/app") or "/app").rstrip("/") or "/"
     raw = path.replace("\\", "/")
     if raw == logical or raw.startswith(f"{logical}/"):
         relative = raw[len(logical) :].lstrip("/")
