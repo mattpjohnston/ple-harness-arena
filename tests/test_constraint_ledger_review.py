@@ -776,6 +776,29 @@ def test_computed_magnitude_stops_the_enclosing_op() -> None:
     _assert_sympy("y=2**(2+3)\n", "y = 32\n", passed=True)
 
 
+def test_numericization_of_a_residual_tree_stays_bounded() -> None:
+    for instruction in (
+        "y=exp(stieltjes(500))\n",
+        "y=exp(Abs(stieltjes(500)))\n",
+        "y=exp(-stieltjes(500))\n",
+        "y=cos(stieltjes(500))\n",
+        "y=sin(stieltjes(500))\n",
+    ):
+        started = time.perf_counter()
+        _assert_sympy(instruction, "y = 1\n", passed=False, detail="residual")
+        assert time.perf_counter() - started < 2
+    for instruction in (
+        "y=0.5**stieltjes(500)\n",
+        "y=0.25**stieltjes(500)\n",
+        "y=(1/2)**stieltjes(500)\n",
+        "y=0.5**Abs(stieltjes(500))\n",
+        "y=0.5**(-stieltjes(500))\n",
+    ):
+        started = time.perf_counter()
+        _assert_sympy(instruction, "y = 1\n", passed=False, detail="residual")
+        assert time.perf_counter() - started < 1
+
+
 def test_uncapped_calls_in_cap_position_stay_residual() -> None:
     for instruction in (
         "y=2**andre(8000)\n",
