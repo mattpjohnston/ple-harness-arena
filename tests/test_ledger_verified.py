@@ -5,13 +5,19 @@ import base64
 import io
 import json
 import zipfile
+import zlib
 from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
 
 from ple_arena.harnesses.ledger_verified import HARNESS
-from ple_arena.harnesses.ledger_verified.harness import MODEL_TURN_CAP, LedgerVerifiedHarness, catalogue_bytes
+from ple_arena.harnesses.ledger_verified.harness import (
+    _WHEEL_CAP,
+    MODEL_TURN_CAP,
+    LedgerVerifiedHarness,
+    catalogue_bytes,
+)
 from ple_arena.interface import Harness, Limits, McpServer, ModelReply, Outcome, TaskMessage, ToolCall
 from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
 
@@ -93,30 +99,111 @@ def _cost(logs: list[str]) -> dict[str, str]:
     return dict(part.split("=", 1) for part in lines[0].split()[1:])
 
 
+def _ooxml(kind: str, body: str) -> bytes:
+    spec = {
+        "xlsx": ("xl/workbook.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"),
+        "docx": (
+            "word/document.xml",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+        ),
+        "pptx": (
+            "ppt/presentation.xml",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+        ),
+    }
+    part, ctype = spec[kind]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as package:
+        package.writestr("[Content_Types].xml", f'<Types><Override PartName="/{part}" ContentType="{ctype}"/></Types>')
+        package.writestr(part, body)
+    return buf.getvalue()
+
+
+def _broken_deflate() -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as package:
+        package.writestr("a.txt", b"hello hello hello hello hello")
+    blob = bytearray(buf.getvalue())
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        info = package.infolist()[0]
+        start = info.header_offset + 30 + len(info.filename) + len(info.extra)
+    blob[start + 1] ^= 0x5A
+    return bytes(blob)
+
+
+def _flagged_encrypted(data: bytes) -> bytes:
+    blob = bytearray(data)
+    blob[6] |= 0x01
+    central = blob.find(b"PK\x01\x02")
+    blob[central + 8] |= 0x01
+    return bytes(blob)
+
+
+def _binary_reply(path: str, encoded: str) -> ModelReply:
+    return ModelReply(
+        None,
+        (
+            ToolCall("w", "write_file", json.dumps({"path": path, "content_base64": encoded})),
+            ToolCall("f", "finish", "{}"),
+        ),
+        8,
+        3,
+        0,
+        "scripted",
+    )
+
+
+def _pdf(payload: bytes) -> bytes:
+    stream = zlib.compress(payload)
+    raw = (
+        b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode /Length "
+        + str(len(stream)).encode("ascii")
+        + b" >>\nstream\n"
+        + stream
+        + b"\nendstream\nendobj\n%%EOF\n"
+    )
+    if len(raw) < 64:
+        raw += b"%" + (b" " * (64 - len(raw)))
+    return raw
+
+
+def _ifc(body: str) -> str:
+    text = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n" + body + "\nENDSEC;\nEND-ISO-10303-21;\n"
+    if len(text.encode()) < 64:
+        text += " " * (64 - len(text.encode()))
+    return text
+
+
+def test_matching_unit_seals_on_one_turn(tmp_path: Path) -> None:
+    outcome, bridge, model = _run(
+        tmp_path, INSTRUCTION, [_reply(proof(stress="stress=1 Pa"), finish=True, inp=11, out=7)]
+    )
+    assert len(model.calls) == 1
+    assert outcome.error is None
+    assert bridge.usage_records == [("scripted", 11, 7, 0)]
+    assert "stress=1 Pa" in (tmp_path / "out" / "design.md").read_text()
+    assert "sealed objective=0.5" in "\n".join(bridge.logs)
+
+
 @pytest.mark.parametrize(
-    ("stress", "error", "detail"),
+    ("stress", "detail"),
     [
-        ("stress=1 Pa", None, None),
-        ("stress=10 kN", "gate failed; refused done", "stress declared kN, instruction requires MPa"),
-        ("stress=10 psi", "gate failed; refused done", "stress declared psi, instruction requires MPa"),
+        ("stress=10 kN", "stress declared kN, instruction requires MPa"),
+        ("stress=10 psi", "stress declared psi, instruction requires MPa"),
     ],
 )
-def test_unit_check_does_not_spend_another_model_turn(
-    tmp_path: Path, stress: str, error: str | None, detail: str | None
-) -> None:
-    first = _reply(proof(stress=stress), finish=True, inp=11, out=7)
-    outcome, bridge, model = _run(tmp_path, INSTRUCTION, [first, _spare()])
-    assert len(model.calls) == 1
-    assert outcome.error == error
-    assert bridge.usage_records == [("scripted", 11, 7, 0)]
-    if detail is None:
-        assert "stress=1 Pa" in (tmp_path / "out" / "design.md").read_text()
-        assert "sealed objective=0.5" in "\n".join(bridge.logs)
-        return
+def test_unit_mismatch_is_returned_and_retried_within_the_cap(tmp_path: Path, stress: str, detail: str) -> None:
+    bad = _reply(proof(stress=stress), finish=True, inp=11, out=7)
+    outcome, bridge, model = _run(tmp_path, INSTRUCTION, [bad] * MODEL_TURN_CAP + [_spare()])
+    text = (tmp_path / "out" / "design.md").read_text()
+    assert len(model.calls) == MODEL_TURN_CAP
+    assert outcome.error == "gate failed; refused done"
+    assert bridge.usage_records == [("scripted", 11, 7, 0)] * MODEL_TURN_CAP
+    assert f"correction check=units path={PATH} detail={detail}" in model.calls[1][1]["content"]
     assert detail in outcome.final_message
-    assert "check=units" in outcome.final_message
     assert "check=residual" not in outcome.final_message
     assert "check=code_column" not in outcome.final_message
+    assert stress not in text
 
 
 @pytest.mark.parametrize(
@@ -125,18 +212,30 @@ def test_unit_check_does_not_spend_another_model_turn(
         (proof(equation="equation: 1 - 2"), "residual", "equation residual failed: 1 - 2"),
         (proof(equation=None), "residual", "equation missing"),
         (proof(code="1.5"), "code_column", "phiMn=1.5 outside [0, 1]"),
-        (proof(objective="0.50").replace("objective: 0.50\n", ""), "objective", "objective missing"),
+        (proof(objective="0"), "objective", "objective is not positive: 0"),
+        (proof(objective="-1"), "objective", "objective is not positive: -1"),
     ],
 )
-def test_failed_proof_returns_the_check_without_another_model_turn(
-    tmp_path: Path, content: str, check: str, detail: str
-) -> None:
-    outcome, _bridge, model = _run(tmp_path, INSTRUCTION, [_reply(content, finish=True), _spare()])
-    assert len(model.calls) == 1
+def test_failed_check_is_returned_until_the_cap(tmp_path: Path, content: str, check: str, detail: str) -> None:
+    bad = _reply(content, finish=True)
+    outcome, _bridge, model = _run(tmp_path, INSTRUCTION, [bad] * MODEL_TURN_CAP + [_spare()])
+    assert len(model.calls) == MODEL_TURN_CAP
     assert outcome.error == "gate failed; refused done"
-    assert f"check={check}" in outcome.final_message
+    assert f"correction check={check} path={PATH} detail={detail}" in model.calls[1][1]["content"]
     assert detail in outcome.final_message
-    assert (tmp_path / "out" / "design.md").is_file()
+    assert (tmp_path / "out" / "design.md").read_text() == "# draft\n"
+
+
+def test_failed_check_returns_a_correction_and_the_model_retries(tmp_path: Path) -> None:
+    bad = _reply(proof(equation="equation: 1 - 2"), finish=True, inp=11, out=7)
+    good = _reply(proof(), finish=True, inp=5, out=2)
+    outcome, _bridge, model = _run(tmp_path, INSTRUCTION, [bad, good, _spare()])
+    user = model.calls[1][1]["content"]
+    assert len(model.calls) == 2
+    assert outcome.error is None
+    assert "correction check=residual" in user
+    assert "equation residual failed: 1 - 2" in user
+    assert (tmp_path / "out" / "design.md").read_text() == proof()
 
 
 @pytest.mark.parametrize(
@@ -146,21 +245,20 @@ def test_failed_proof_returns_the_check_without_another_model_turn(
         (".xlsx", "not a zip", "xlsx package unreadable"),
         (".ifc", "not ifc", "ifc header missing"),
         (".json", "{", "json parse failed"),
-        (".csv", "", "csv parse failed"),
+        (".csv", "", "placeholder"),
     ],
 )
-def test_file_type_reject_does_not_spend_another_model_turn(
-    tmp_path: Path, suffix: str, content: str, detail: str
-) -> None:
+def test_file_type_reject_is_returned_within_the_cap(tmp_path: Path, suffix: str, content: str, detail: str) -> None:
     path = f"/app/out/note{suffix}"
+    bad = _reply(content, path, finish=True)
     outcome, _bridge, model = _run(
         tmp_path,
         f"deliverable: {path}\n",
-        [_reply(content, path, finish=True), _spare()],
+        [bad] * MODEL_TURN_CAP + [_spare()],
     )
-    assert len(model.calls) == 1
+    assert len(model.calls) == MODEL_TURN_CAP
     assert outcome.error == "gate failed; refused done"
-    assert "check=file_type" in outcome.final_message
+    assert f"correction check=file_type path={path} detail={detail}" in model.calls[1][1]["content"]
     assert detail in outcome.final_message
 
 
@@ -242,7 +340,8 @@ def test_low_clock_writes_a_file_and_does_not_call_the_model(tmp_path: Path) -> 
     assert model.calls == []
     assert outcome.error == "gate failed; refused done"
     assert (tmp_path / "out" / "design.md").read_text() == "# draft\n"
-    assert "check=objective" in outcome.final_message
+    assert "check=file_type" in outcome.final_message
+    assert "placeholder" in outcome.final_message
     cost = _cost(bridge.logs)
     assert cost["model_turns"] == "0"
     assert cost["verifier_passes"] == "1"
@@ -306,28 +405,12 @@ def test_backtick_path_is_the_deliverable(tmp_path: Path) -> None:
 
 
 def test_xlsx_package_parses_and_seals(tmp_path: Path) -> None:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as package:
-        package.writestr("note.txt", "objective: 0.50\n")
-    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
-    reply = ModelReply(
-        None,
-        (
-            ToolCall(
-                "w",
-                "write_file",
-                json.dumps({"path": "/app/out/book.xlsx", "content_base64": encoded}),
-            ),
-            ToolCall("f", "finish", "{}"),
-        ),
-        8,
-        3,
-        0,
-        "scripted",
-    )
-    outcome, _bridge, model = _run(tmp_path, "deliverable: /app/out/book.xlsx\n", [reply, _spare()])
+    encoded = base64.b64encode(_ooxml("xlsx", "\nobjective: 0.50\n")).decode("ascii")
+    reply = _binary_reply("/app/out/book.xlsx", encoded)
+    outcome, bridge, model = _run(tmp_path, "deliverable: /app/out/book.xlsx\n", [reply, _spare()])
     assert len(model.calls) == 1
     assert outcome.error is None
+    assert "sealed objective=0.5" in "\n".join(bridge.logs)
     assert (tmp_path / "out" / "book.xlsx").read_bytes().startswith(b"PK")
 
 
@@ -371,3 +454,252 @@ def test_late_seal_is_marked_and_an_untimed_task_has_no_deadline(tmp_path: Path)
     )
     assert outcome.error is None
     assert "seal_by=untimed" in "\n".join(bridge.logs)
+
+
+def test_failed_restore_surfaces_an_error(tmp_path: Path) -> None:
+    class _Bridge(LocalBridge):
+        def __init__(self, workdir: Path, task: TaskMessage) -> None:
+            super().__init__(workdir, task)
+            self.writes = 0
+
+        async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
+            self.writes += 1
+            if self.writes >= 3:
+                return False
+            return await super().write_file(path, content, append=append)
+
+    task = TaskMessage(instruction=INSTRUCTION)
+    bridge = _Bridge(tmp_path, task)
+    bad = _reply(proof(equation="equation: 1 - 2"), finish=True)
+    outcome = asyncio.run(HARNESS.run(task, bridge, ScriptedModel([bad, _spare()]), FakeClock()))
+    assert outcome.error == "restore failed; refused done"
+    assert "restore failed" in outcome.final_message
+
+
+def test_restore_that_raises_returns_an_outcome(tmp_path: Path) -> None:
+    class _Bridge(LocalBridge):
+        def __init__(self, workdir: Path, task: TaskMessage) -> None:
+            super().__init__(workdir, task)
+            self.writes = 0
+
+        async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
+            self.writes += 1
+            if self.writes >= 3:
+                msg = "disk"
+                raise RuntimeError(msg)
+            return await super().write_file(path, content, append=append)
+
+    task = TaskMessage(instruction=INSTRUCTION)
+    bridge = _Bridge(tmp_path, task)
+    bad = _reply(proof(equation="equation: 1 - 2"), finish=True)
+    outcome = asyncio.run(HARNESS.run(task, bridge, ScriptedModel([bad, _spare()]), FakeClock()))
+    assert outcome.error == "restore failed; refused done"
+
+
+@pytest.mark.parametrize(
+    ("suffix", "content", "detail"),
+    [
+        (".pdf", "%PDF-1.4\nobjective: 0.5\n", "pdf structure missing"),
+        (".ifc", "ISO-10303-21;\nobjective: 0.5\n", "ifc structure missing"),
+        (".md", "# draft\n", "placeholder"),
+    ],
+)
+def test_placeholder_and_header_only_files_are_rejected(tmp_path: Path, suffix: str, content: str, detail: str) -> None:
+    path = f"/app/out/note{suffix}"
+    bad = _reply(content, path, finish=True)
+    outcome, _bridge, model = _run(tmp_path, f"deliverable: {path}\n", [bad] * MODEL_TURN_CAP + [_spare()])
+    assert len(model.calls) == MODEL_TURN_CAP
+    assert outcome.error == "gate failed; refused done"
+    assert detail in outcome.final_message
+
+
+def test_plain_zip_and_corrupt_zip_do_not_seal(tmp_path: Path) -> None:
+    plain = io.BytesIO()
+    with zipfile.ZipFile(plain, "w") as package:
+        package.writestr("note.txt", "objective: 0.50\n")
+    encoded = base64.b64encode(plain.getvalue()).decode("ascii")
+    reply = _binary_reply("/app/out/book.xlsx", encoded)
+    outcome, _bridge, model = _run(tmp_path, "deliverable: /app/out/book.xlsx\n", [reply] * MODEL_TURN_CAP + [_spare()])
+    assert len(model.calls) == MODEL_TURN_CAP
+    assert outcome.error == "gate failed; refused done"
+    assert "xlsx content type missing" in outcome.final_message
+
+    for index, blob in enumerate((_broken_deflate(), _flagged_encrypted(plain.getvalue()))):
+        work = tmp_path / f"bad-{index}"
+        work.mkdir()
+        poisoned = _binary_reply("/app/out/book.xlsx", base64.b64encode(blob).decode("ascii"))
+        crashed, _bridge, calls = _run(
+            work, "deliverable: /app/out/book.xlsx\n", [poisoned] * MODEL_TURN_CAP + [_spare()]
+        )
+        assert crashed.error == "gate failed; refused done"
+        assert "xlsx package unreadable" in calls.calls[1][1]["content"]
+
+
+def test_nan_bounds_and_nan_code_are_rejected(tmp_path: Path) -> None:
+    nan_cell = _reply(proof(code="nan"), finish=True)
+    cell, _bridge, cell_model = _run(tmp_path, INSTRUCTION, [nan_cell] * MODEL_TURN_CAP + [_spare()])
+    assert cell.error == "gate failed; refused done"
+    assert "phiMn is not finite" in cell_model.calls[1][1]["content"]
+
+    other = tmp_path / "bounds"
+    other.mkdir()
+    instruction = "deliverable: /app/out/design.md\ncode: phiMn nan 1\n"
+    bounded = _reply("phiMn,note\n0.90,ok\nobjective: 0.40\n", finish=True)
+    outcome, _bridge, model = _run(other, instruction, [bounded] * MODEL_TURN_CAP + [_spare()])
+    assert outcome.error == "gate failed; refused done"
+    assert "bounds are not finite" in model.calls[1][1]["content"]
+
+
+def test_vacuous_zero_and_last_unit_token_are_rejected(tmp_path: Path) -> None:
+    vacuous = _reply(proof(equation="equation: 0"), finish=True)
+    outcome, _bridge, model = _run(tmp_path, INSTRUCTION, [vacuous] * MODEL_TURN_CAP + [_spare()])
+    assert outcome.error == "gate failed; refused done"
+    assert "equation residual is vacuous: 0" in model.calls[1][1]["content"]
+
+    other = tmp_path / "units"
+    other.mkdir()
+    body = "stress=10 kN\nstress=250 MPa\n" + proof()
+    last = _reply(body, finish=True)
+    rejected, _bridge, calls = _run(other, INSTRUCTION, [last] * MODEL_TURN_CAP + [_spare()])
+    assert rejected.error == "gate failed; refused done"
+    assert "stress declared kN, instruction requires MPa" in calls.calls[1][1]["content"]
+
+
+def test_objective_comes_from_the_deliverable_not_the_instruction(tmp_path: Path) -> None:
+    instruction = INSTRUCTION + "objective: 9.99\n"
+    outcome, bridge, model = _run(tmp_path, instruction, [_reply(proof(objective="0.40"), finish=True)])
+    logs = "\n".join(bridge.logs)
+    assert len(model.calls) == 1
+    assert outcome.error is None
+    assert "sealed objective=0.4" in logs
+    assert "9.99" not in logs
+    assert "Best objective: 0.4." in outcome.final_message
+
+
+def test_a_sibling_file_cannot_overwrite_the_deliverable_objective(tmp_path: Path) -> None:
+    instruction = "deliverable: /app/out/design.md\ndeliverable: /app/out/note.md\n" + INSTRUCTION.split("\n", 1)[1]
+    note = ToolCall("n", "write_file", json.dumps({"path": "/app/out/note.md", "content": "objective: 9.99\n"}))
+    outcome, bridge, model = _run(tmp_path, instruction, [_reply(proof(objective="0.40"), finish=True, extra=(note,))])
+    logs = "\n".join(bridge.logs)
+    assert len(model.calls) == 1
+    assert outcome.error is None
+    assert "sealed objective=0.4" in logs
+    assert "9.99" not in logs
+
+
+def test_input_prose_does_not_seal_a_placeholder(tmp_path: Path) -> None:
+    instruction = "deliverable: /app/out/a.md\ndeliverable: /app/out/b.md\nobjective: 9.99\n"
+    note = ToolCall("n", "write_file", json.dumps({"path": "/app/out/b.md", "content": "note objective: 0.8\n"}))
+    bad = _reply("# draft\n", "/app/out/a.md", finish=True, extra=(note,))
+    outcome, _bridge, model = _run(tmp_path, instruction, [bad] * MODEL_TURN_CAP + [_spare()])
+    assert len(model.calls) == MODEL_TURN_CAP
+    assert outcome.error == "gate failed; refused done"
+    assert "Best objective: 0.8" not in outcome.final_message
+    assert "9.99" not in outcome.final_message
+
+
+def test_scientific_notation_power_and_open_symbols_pass(tmp_path: Path) -> None:
+    scientific, _bridge, model = _run(
+        tmp_path, INSTRUCTION, [_reply(proof(equation="equation: 1e-3 - 0.001"), finish=True)]
+    )
+    assert len(model.calls) == 1
+    assert scientific.error is None
+    power_dir = tmp_path / "power"
+    power_dir.mkdir()
+    power, _bridge, _model = _run(power_dir, INSTRUCTION, [_reply(proof(equation="equation: 2**3 - 8"), finish=True)])
+    assert power.error is None
+    opened = tmp_path / "open"
+    opened.mkdir()
+    choice, _bridge, _model = _run(opened, INSTRUCTION, [_reply(proof(equation="equation: sigma*A - F"), finish=True)])
+    assert choice.error is None
+
+
+def test_deflated_office_and_pdf_text_are_read(tmp_path: Path) -> None:
+    hidden = _ooxml("xlsx", "\nobjective: 0\n")
+    reply = _binary_reply("/app/out/book.xlsx", base64.b64encode(hidden).decode("ascii"))
+    outcome, _bridge, model = _run(tmp_path, "deliverable: /app/out/book.xlsx\n", [reply] * MODEL_TURN_CAP + [_spare()])
+    assert outcome.error == "gate failed; refused done"
+    assert "objective is not positive: 0" in model.calls[1][1]["content"]
+
+    slides = tmp_path / "slides"
+    slides.mkdir()
+    pptx = _binary_reply("/app/out/deck.pptx", base64.b64encode(_ooxml("pptx", "\nobjective: 0.40\n")).decode("ascii"))
+    sealed, bridge, pptx_model = _run(slides, "deliverable: /app/out/deck.pptx\n", [pptx, _spare()])
+    assert len(pptx_model.calls) == 1
+    assert sealed.error is None
+    assert "sealed objective=0.4" in "\n".join(bridge.logs)
+
+    document = tmp_path / "pdf"
+    document.mkdir()
+    pdf = _binary_reply("/app/out/note.pdf", base64.b64encode(_pdf(b"objective: 0.40\n")).decode("ascii"))
+    read, pdf_bridge, pdf_model = _run(document, "deliverable: /app/out/note.pdf\n", [pdf, _spare()])
+    assert len(pdf_model.calls) == 1
+    assert read.error is None
+    assert "sealed objective=0.4" in "\n".join(pdf_bridge.logs)
+
+
+def test_real_ifc_seals_and_a_short_header_does_not(tmp_path: Path) -> None:
+    body = _ifc("objective: 0.40")
+    outcome, bridge, model = _run(
+        tmp_path, "deliverable: /app/out/model.ifc\n", [_reply(body, "/app/out/model.ifc", finish=True)]
+    )
+    assert len(model.calls) == 1
+    assert outcome.error is None
+    assert "sealed objective=0.4" in "\n".join(bridge.logs)
+
+
+def test_bad_bytes_return_an_outcome(tmp_path: Path) -> None:
+    cases = [
+        json.dumps({"path": PATH, "content": "\ud800"}),
+        json.dumps({"path": "/app/out/a\u0000.md", "content": "hi"}),
+        json.dumps({"path": PATH, "content_base64": "éé"}),
+        json.dumps({"path": "/app", "content": "root"}),
+    ]
+    for index, raw in enumerate(cases):
+        work = tmp_path / f"case-{index}"
+        work.mkdir()
+        reply = ModelReply(None, (ToolCall("w", "write_file", raw), ToolCall("f", "finish", "{}")), 1, 1, 0, "scripted")
+        outcome, _bridge, _model = _run(work, INSTRUCTION, [reply] * MODEL_TURN_CAP + [_spare()])
+        assert outcome.error == "gate failed; refused done"
+
+
+def test_prose_path_and_a_missing_objective_tag_still_run(tmp_path: Path) -> None:
+    instruction = (
+        "Write the memo at /app/out/design.md before noon.\nunit: stress MPa\nresidual: required\ncode: phiMn 0 1\n"
+    )
+    outcome, _bridge, model = _run(tmp_path, instruction, [_reply(proof(), finish=True)])
+    assert len(model.calls) == 1
+    assert outcome.error is None
+    assert (tmp_path / "out" / "design.md").read_text() == proof()
+
+    other = tmp_path / "bare"
+    other.mkdir()
+    bare = "stress=250 MPa\nequation: 100/400 - 1/4\nphiMn,note\n0.90,ok\n"
+    missing, bridge, _model = _run(other, INSTRUCTION, [_reply(bare, finish=True)])
+    assert missing.error is None
+    assert "sealed objective=none" in "\n".join(bridge.logs)
+
+
+def test_wheels_skip_symlinks_and_oversize_and_chunk_the_rest(tmp_path: Path) -> None:
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    blob = b"abcdefghij" * 5
+    (wheels / "proof.whl").write_bytes(blob)
+    (wheels / "link.whl").symlink_to(wheels / "proof.whl")
+    (wheels / "huge.whl").write_bytes(b"x" * (_WHEEL_CAP + 1))
+    work = tmp_path / "work"
+    work.mkdir()
+    task = TaskMessage(
+        instruction="deliverable: /app/out/design.md\n",
+        limits=Limits(max_write_bytes=8),
+    )
+    bridge = LocalBridge(work, task)
+    harness = LedgerVerifiedHarness(wheel_source=wheels)
+    model = ScriptedModel([_reply("objective: 0.40\n", finish=True)])
+    outcome = asyncio.run(harness.run(task, bridge, model, FakeClock()))
+    staged = work / "tmp" / ".wheels"
+    assert outcome.error is None
+    assert (staged / "proof.whl").read_bytes() == blob
+    assert not (staged / "link.whl").exists()
+    assert not (staged / "huge.whl").exists()
+    assert (work / "out" / "design.md").read_text() == "objective: 0.40\n"

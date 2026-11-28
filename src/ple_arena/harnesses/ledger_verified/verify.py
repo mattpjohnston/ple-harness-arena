@@ -7,6 +7,7 @@ import json
 import math
 import re
 import zipfile
+import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,18 +19,37 @@ CheckName = Literal["units", "residual", "code_column", "file_type", "objective"
 
 _TOL = 1e-6
 _MAX_EQUATION = 200
+_PDF_MIN = 64
+_IFC_MIN = 64
 _NUMBER = r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)"
+_BOUND = r"[+-]?(?:nan|inf|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 _UNIT_TOKEN = r"[A-Za-z][A-Za-z0-9]*"
-_NUMERIC = re.compile(r"^[0-9+\-*/().\s]+$")
+_EXPR_CHARS = re.compile(r"^[0-9A-Za-z_+\-*/().,\s^]+$")
 _DELIVERABLE = re.compile(r"(?m)^deliverable:\s*(\S+)\s*$")
 _TICK_PATH = re.compile(r"`(/[^`\s]+)`")
+_PROSE_PATH = re.compile(r"(/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+\.(?:md|txt|pdf|xlsx|docx|pptx|ifc|json|csv))\b")
 _UNIT = re.compile(rf"(?m)^unit:\s*({_NAME})\s+({_UNIT_TOKEN})\s*$")
 _RESIDUAL = re.compile(r"(?m)^residual:\s*required\s*$")
-_CODE = re.compile(rf"(?m)^code:\s*({_NAME})\s+({_NUMBER})\s+({_NUMBER})\s*$")
-_QUANTITY = re.compile(rf"(?m)^[ \t]*({_NAME})[ \t]*[:=][ \t]*{_NUMBER}[ \t]+({_UNIT_TOKEN})[ \t]*$")
+_CODE = re.compile(rf"(?m)^code:\s*({_NAME})\s+({_BOUND})\s+({_BOUND})\s*$", re.IGNORECASE)
+_QUANTITY = re.compile(rf"(?<![A-Za-z0-9_])({_NAME})\s*[:=]\s*{_NUMBER}\s+({_UNIT_TOKEN})(?![A-Za-z0-9_])")
 _EQUATION = re.compile(r"(?m)^equation:\s*(.+?)\s*$")
-_OBJECTIVE = re.compile(r"objective:\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))")
+_OBJECTIVE = re.compile(rf"(?m)^objective:\s*({_BOUND})\s*$", re.IGNORECASE)
+_STAMPS = frozenset(
+    {
+        b"# draft\n",
+        b"%PDF-1.4\n",
+        b"{}\n",
+        b"column\n",
+        b"ISO-10303-21;\n",
+        b"",
+    }
+)
+_OOXML = {
+    ".xlsx": ("xl/workbook.xml", b"spreadsheetml.sheet"),
+    ".docx": ("word/document.xml", b"wordprocessingml.document"),
+    ".pptx": ("ppt/presentation.xml", b"presentationml.presentation"),
+}
 
 
 @dataclass(frozen=True)
@@ -91,11 +111,12 @@ class Failure:
 class Report:
     failures: tuple[Failure, ...]
     passes: int
+    objective: float | None
 
 
 @dataclass(frozen=True)
 class Sealed:
-    objective: float
+    objective: float | None
     files: tuple[tuple[str, bytes], ...]
 
 
@@ -108,6 +129,9 @@ def parse_obligations(instruction: str, workdir: str) -> Obligations:
             if Path(raw).suffix:
                 _add_path(paths, raw, workdir)
     if not paths:
+        for raw in _PROSE_PATH.findall(instruction):
+            _add_path(paths, raw, workdir)
+    if not paths:
         fallback = _resolve("out/draft.md", workdir)
         paths.append(fallback or f"{workdir.rstrip('/')}/out/draft.md")
     units = tuple(UnitNeed(symbol, unit) for symbol, unit in _UNIT.findall(instruction))
@@ -115,49 +139,47 @@ def parse_obligations(instruction: str, workdir: str) -> Obligations:
     return Obligations(files=tuple(paths), units=units, residual=_RESIDUAL.search(instruction) is not None, codes=codes)
 
 
-def draft_text(files: Mapping[str, bytes | None]) -> str:
-    parts: list[str] = []
-    for data in files.values():
-        if data:
-            parts.append(data.decode("utf-8", errors="replace"))
-    return "\n".join(parts)
-
-
-def objective_of(text: str) -> float | None:
-    found = _OBJECTIVE.findall(text)
-    if not found:
-        return None
-    return float(found[-1])
-
-
 def verify_draft(files: Mapping[str, bytes | None], obligations: Obligations) -> Report:
     failures: list[Failure] = []
     passes = 0
-    for path in obligations.files:
+    texts = _texts(files)
+    for path, _text in texts:
         passes += 1
         failure = _file_type(path, files.get(path))
         if failure is not None:
             failures.append(failure)
-    text = draft_text(files)
-    fallback = obligations.files[0] if obligations.files else "-"
+    fallback = texts[0][0] if texts else "-"
     for need in obligations.units:
         passes += 1
-        failures.extend(_unit(text, need, fallback))
-    if obligations.residual or _EQUATION.search(text):
+        failures.extend(_unit_failures(texts, need, fallback))
+    if obligations.residual or any(_EQUATION.search(text) for _path, text in texts):
         passes += 1
-        failures.extend(_residual(text, obligations.residual, fallback))
+        failures.extend(_residual_failures(texts, obligations.residual, fallback))
     for need in obligations.codes:
         passes += 1
-        failures.extend(_code(text, need, fallback))
-    return Report(failures=tuple(failures), passes=passes)
+        failures.extend(_code_failures(texts, need, fallback))
+    objective_failures, objective = _objective(texts)
+    failures.extend(objective_failures)
+    return Report(tuple(failures), passes, objective)
 
 
-def advance(sealed: Sealed | None, *, objective: float, files: tuple[tuple[str, bytes], ...]) -> tuple[Sealed, str]:
+def advance(
+    sealed: Sealed | None, *, objective: float | None, files: tuple[tuple[str, bytes], ...]
+) -> tuple[Sealed, str]:
+    fresh = Sealed(objective, files)
     if sealed is None:
-        return Sealed(objective, files), "seal"
-    if objective > sealed.objective:
-        return Sealed(objective, files), "keep"
+        return fresh, "seal"
+    if _higher(objective, sealed.objective):
+        return fresh, "keep"
     return sealed, "reject"
+
+
+def _higher(new: float | None, old: float | None) -> bool:
+    if new is None:
+        return False
+    if old is None:
+        return True
+    return new > old
 
 
 def _add_path(paths: list[str], raw: str, workdir: str) -> None:
@@ -169,6 +191,8 @@ def _add_path(paths: list[str], raw: str, workdir: str) -> None:
 def _resolve(path: str, workdir: str) -> str | None:
     raw = path.replace("\\", "/")
     root = workdir.rstrip("/") or "/"
+    if "\x00" in raw:
+        return None
     if not raw.startswith("/"):
         raw = f"{root}/{raw}"
     parts: list[str] = []
@@ -182,86 +206,173 @@ def _resolve(path: str, workdir: str) -> str | None:
             continue
         parts.append(piece)
     full = "/" + "/".join(parts)
-    if full == root or full.startswith(f"{root}/"):
+    if full.startswith(f"{root}/"):
         return full
     return None
 
 
-def _unit(text: str, need: UnitNeed, path: str) -> tuple[Failure, ...]:
-    found: str | None = None
-    for symbol, unit in _QUANTITY.findall(text):
-        if symbol == need.symbol:
-            found = unit
-    if found is None:
-        return (Failure("units", path, f"{need.symbol} missing"),)
+def _texts(files: Mapping[str, bytes | None]) -> list[tuple[str, str]]:
+    rows: list[tuple[str, str]] = []
+    for path, data in files.items():
+        rows.append((path, "" if data is None else deliverable_text(path, data)))
+    return rows
+
+
+def deliverable_text(path: str, data: bytes) -> str:
+    suffix = Path(path).suffix.lower()
+    if suffix in _OOXML:
+        members = _zip_members(data)
+        if members is None:
+            return ""
+        return "\n".join(item.decode("utf-8", errors="replace") for item in members.values())
+    if suffix == ".pdf":
+        return _pdf_text(data)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("latin-1", errors="replace")
+
+
+def _unit_failures(texts: list[tuple[str, str]], need: UnitNeed, fallback: str) -> tuple[Failure, ...]:
+    failures: list[Failure] = []
+    seen = False
     expected = _DIMENSIONS.get(need.unit)
-    actual = _DIMENSIONS.get(found)
-    if expected is None or actual is None or expected != actual:
-        return (Failure("units", path, f"{need.symbol} declared {found}, instruction requires {need.unit}"),)
+    for path, text in texts:
+        for symbol, unit in _QUANTITY.findall(text):
+            if symbol != need.symbol:
+                continue
+            seen = True
+            actual = _DIMENSIONS.get(unit)
+            if expected is None or actual is None or expected != actual:
+                detail = f"{need.symbol} declared {unit}, instruction requires {need.unit}"
+                failures.append(Failure("units", path, detail))
+    if failures:
+        return tuple(failures)
+    if not seen:
+        return (Failure("units", fallback, f"{need.symbol} missing"),)
     return ()
 
 
-def _residual(text: str, required: bool, path: str) -> tuple[Failure, ...]:
-    found = [match.group(1) for match in _EQUATION.finditer(text)]
-    if not found:
-        if required:
-            return (Failure("residual", path, "equation missing"),)
-        return ()
+def _residual_failures(texts: list[tuple[str, str]], required: bool, fallback: str) -> tuple[Failure, ...]:
     failures: list[Failure] = []
-    for expr in found:
-        if not _residual_ok(expr):
-            failures.append(Failure("residual", path, f"equation residual failed: {expr}"))
-    return tuple(failures)
+    found = False
+    for path, text in texts:
+        for expr in (match.group(1) for match in _EQUATION.finditer(text)):
+            found = True
+            problem = _residual_problem(expr)
+            if problem is not None:
+                failures.append(Failure("residual", path, problem))
+    if failures:
+        return tuple(failures)
+    if not found and required:
+        return (Failure("residual", fallback, "equation missing"),)
+    return ()
 
 
-def _residual_ok(expr: str) -> bool:
-    if len(expr) > _MAX_EQUATION or _NUMERIC.fullmatch(expr) is None:
-        return False
-    try:
-        tree = ast.parse(expr, mode="eval")
-    except SyntaxError:
-        return False
-    if not _numeric_tree(tree):
-        return False
+def _residual_problem(expr: str) -> str | None:
+    found = _read_expr(expr)
+    if found is None:
+        return f"equation residual failed: {expr}"
+    if found.names:
+        return None
+    if found.operators == 0 or not any(abs(item) > _TOL for item in found.numbers):
+        bare = found.operators == 0 and found.numbers and abs(found.numbers[0]) > _TOL
+        if not bare:
+            return f"equation residual is vacuous: {expr}"
     try:
         value = complex(N(sympify(expr)))
     except (SympifyError, TypeError, ValueError, OverflowError, ZeroDivisionError):
-        return False
-    return (
-        math.isfinite(value.real) and math.isfinite(value.imag) and abs(value.real) <= _TOL and abs(value.imag) <= _TOL
-    )
+        return f"equation residual failed: {expr}"
+    if math.isfinite(value.real) and math.isfinite(value.imag) and abs(value.real) <= _TOL and abs(value.imag) <= _TOL:
+        return None
+    return f"equation residual failed: {expr}"
 
 
-def _numeric_tree(node: ast.AST) -> bool:
+@dataclass
+class _Expr:
+    names: list[str]
+    numbers: list[float]
+    operators: int
+
+
+def _read_expr(expr: str) -> _Expr | None:
+    if len(expr) > _MAX_EQUATION or _EXPR_CHARS.fullmatch(expr) is None or "__" in expr:
+        return None
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return None
+    found = _Expr([], [], 0)
+    if not _walk(tree, found):
+        return None
+    return found
+
+
+def _walk(node: ast.AST, found: _Expr) -> bool:
     if isinstance(node, ast.Expression):
-        return _numeric_tree(node.body)
+        return _walk(node.body, found)
     if isinstance(node, ast.Constant):
-        return isinstance(node.value, int | float)
+        return _take_number(node, found)
+    if isinstance(node, ast.Name):
+        return _take_name(node, found)
     if isinstance(node, ast.UnaryOp):
-        return isinstance(node.op, ast.UAdd | ast.USub) and _numeric_tree(node.operand)
-    if isinstance(node, ast.BinOp):
-        allowed = isinstance(node.op, ast.Add | ast.Sub | ast.Mult | ast.Div)
-        return allowed and _numeric_tree(node.left) and _numeric_tree(node.right)
+        return isinstance(node.op, ast.UAdd | ast.USub) and _walk(node.operand, found)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add | ast.Sub | ast.Mult | ast.Div | ast.Pow):
+        found.operators += 1
+        return _walk(node.left, found) and _walk(node.right, found)
     return False
 
 
-def _code(text: str, need: CodeNeed, path: str) -> tuple[Failure, ...]:
-    rows = _table(text, need.column)
-    if rows is None:
-        return (Failure("code_column", path, f"column {need.column} missing"),)
+def _take_number(node: ast.Constant, found: _Expr) -> bool:
+    if isinstance(node.value, bool) or not isinstance(node.value, int | float):
+        return False
+    if isinstance(node.value, float) and not math.isfinite(node.value):
+        return False
+    found.numbers.append(float(node.value))
+    return True
+
+
+def _take_name(node: ast.Name, found: _Expr) -> bool:
+    if not node.id.isidentifier() or node.id.startswith("_"):
+        return False
+    found.names.append(node.id)
+    return True
+
+
+def _code_failures(texts: list[tuple[str, str]], need: CodeNeed, fallback: str) -> tuple[Failure, ...]:
+    if not math.isfinite(need.lo) or not math.isfinite(need.hi):
+        return (Failure("code_column", fallback, f"{need.column} bounds are not finite"),)
+    saw = False
+    for path, text in texts:
+        rows = _table(text, need.column)
+        if rows is None:
+            continue
+        saw = True
+        failure = _column_values(path, rows, need)
+        if failure is not None:
+            return (failure,)
+    if not saw:
+        return (Failure("code_column", fallback, f"column {need.column} missing"),)
+    return ()
+
+
+def _column_values(path: str, rows: list[list[str]], need: CodeNeed) -> Failure | None:
     index = rows[0].index(need.column)
     if len(rows) == 1:
-        return (Failure("code_column", path, f"{need.column} missing a value"),)
+        return Failure("code_column", path, f"{need.column} missing a value")
     for row in rows[1:]:
         if index >= len(row) or row[index] == "":
-            return (Failure("code_column", path, f"{need.column} missing a value"),)
+            return Failure("code_column", path, f"{need.column} missing a value")
         try:
             value = float(row[index])
         except ValueError:
-            return (Failure("code_column", path, f"{need.column} value {row[index]} is not a number"),)
+            return Failure("code_column", path, f"{need.column} value {row[index]} is not a number")
+        if not math.isfinite(value):
+            return Failure("code_column", path, f"{need.column} is not finite")
         if value < need.lo or value > need.hi:
-            return (Failure("code_column", path, f"{need.column}={value:g} outside [{need.lo:g}, {need.hi:g}]"),)
-    return ()
+            shown = f"{need.column}={value:g} outside [{need.lo:g}, {need.hi:g}]"
+            return Failure("code_column", path, shown)
+    return None
 
 
 def _table(text: str, column: str) -> list[list[str]] | None:
@@ -283,30 +394,72 @@ def _table(text: str, column: str) -> list[list[str]] | None:
     return None
 
 
+def _objective(texts: list[tuple[str, str]]) -> tuple[tuple[Failure, ...], float | None]:
+    failures: list[Failure] = []
+    primary: float | None = None
+    for index, (path, text) in enumerate(texts):
+        value, failure = _one_objective(path, text)
+        if failure is not None:
+            failures.append(failure)
+        elif index == 0:
+            primary = value
+    return tuple(failures), primary
+
+
+def _one_objective(path: str, text: str) -> tuple[float | None, Failure | None]:
+    found = _OBJECTIVE.findall(text)
+    if not found:
+        return None, None
+    values: list[float] = []
+    for raw in found:
+        try:
+            value = float(raw)
+        except ValueError:
+            return None, Failure("objective", path, f"objective is not positive: {raw}")
+        if not math.isfinite(value) or value <= 0:
+            return None, Failure("objective", path, f"objective is not positive: {raw}")
+        values.append(value)
+    if any(item != values[0] for item in values):
+        return None, Failure("objective", path, "objective lines disagree")
+    return values[0], None
+
+
 def _file_type(path: str, data: bytes | None) -> Failure | None:
     if data is None:
         return Failure("file_type", path, "file missing")
+    if data in _STAMPS or (Path(path).suffix.lower() == ".json" and data.strip() in {b"{}", b""}):
+        return Failure("file_type", path, "placeholder")
     suffix = Path(path).suffix.lower()
     return _FILE_CHECKS.get(suffix, _text)(path, data)
 
 
 def _pdf(path: str, data: bytes) -> Failure | None:
-    if data.startswith(b"%PDF"):
-        return None
-    return Failure("file_type", path, "pdf header missing")
+    if not data.startswith(b"%PDF-"):
+        return Failure("file_type", path, "pdf header missing")
+    if len(data) < _PDF_MIN or b"%%EOF" not in data or b" obj" not in data:
+        return Failure("file_type", path, "pdf structure missing")
+    return None
 
 
 def _office(path: str, data: bytes) -> Failure | None:
-    if _zip_package(data):
-        return None
-    suffix = Path(path).suffix.lower().lstrip(".")
-    return Failure("file_type", path, f"{suffix} package unreadable")
+    suffix = Path(path).suffix.lower()
+    kind = suffix.lstrip(".")
+    members = _zip_members(data)
+    if members is None:
+        return Failure("file_type", path, f"{kind} package unreadable")
+    part, token = _OOXML[suffix]
+    types = members.get("[Content_Types].xml")
+    if types is None or token not in types or part not in members or not members[part]:
+        return Failure("file_type", path, f"{kind} content type missing")
+    return None
 
 
 def _ifc(path: str, data: bytes) -> Failure | None:
-    if data.startswith(b"ISO-10303-21"):
-        return None
-    return Failure("file_type", path, "ifc header missing")
+    if not data.startswith(b"ISO-10303-21"):
+        return Failure("file_type", path, "ifc header missing")
+    if len(data) < _IFC_MIN or b"DATA;" not in data or b"END-ISO-10303-21" not in data:
+        return Failure("file_type", path, "ifc structure missing")
+    return None
 
 
 def _json_file(path: str, data: bytes) -> Failure | None:
@@ -317,12 +470,48 @@ def _json_file(path: str, data: bytes) -> Failure | None:
     return None
 
 
-def _zip_package(data: bytes) -> bool:
+def _zip_members(data: bytes) -> dict[str, bytes] | None:
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as package:
-            return package.testzip() is None and bool(package.namelist())
-    except zipfile.BadZipFile:
-        return False
+            if package.testzip() is not None:
+                return None
+            members = {info.filename: package.read(info) for info in package.infolist() if not info.is_dir()}
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        RuntimeError,
+        ValueError,
+        EOFError,
+        zlib.error,
+        NotImplementedError,
+        OSError,
+    ):
+        return None
+    if not members:
+        return None
+    return members
+
+
+def _pdf_text(data: bytes) -> str:
+    pieces = [data.decode("latin-1", errors="replace")]
+    for match in re.finditer(rb"stream\r?\n", data):
+        prior = data[max(0, match.start() - 400) : match.start()]
+        if b"FlateDecode" not in prior:
+            continue
+        start = match.end()
+        length = re.search(rb"/Length\s+(\d+)", prior)
+        if length is not None:
+            blob = data[start : start + int(length.group(1))]
+        else:
+            end = data.find(b"endstream", start)
+            if end < 0:
+                continue
+            blob = data[start:end].rstrip(b"\r\n")
+        try:
+            pieces.append(zlib.decompress(blob).decode("latin-1", errors="replace"))
+        except zlib.error:
+            continue
+    return "\n".join(pieces)
 
 
 def _csv(path: str, data: bytes) -> Failure | None:
@@ -350,6 +539,7 @@ _FILE_CHECKS = {
     ".pdf": _pdf,
     ".xlsx": _office,
     ".docx": _office,
+    ".pptx": _office,
     ".ifc": _ifc,
     ".json": _json_file,
     ".csv": _csv,
