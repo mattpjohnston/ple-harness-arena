@@ -5,7 +5,10 @@ import base64
 import contextlib
 import importlib.util
 import json
+import os
 import re
+import socket
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -16,7 +19,17 @@ import websockets
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 
-from ple_arena.interface import Bridge, Clock, HttpResult, ModelClient, ModelReply, Outcome, TaskMessage
+from ple_arena.interface import (
+    Bridge,
+    Clock,
+    HttpResult,
+    Limits,
+    ModelClient,
+    ModelReply,
+    Outcome,
+    TaskMessage,
+)
+from ple_arena.serve.bridge import ProtocolBridge
 from ple_arena.serve.model import StreamingModel
 from ple_arena.serve.protocol import (
     CANCEL_FLUSH_SEC,
@@ -27,7 +40,7 @@ from ple_arena.serve.protocol import (
     MAX_IN_FLIGHT,
     ProtocolError,
 )
-from ple_arena.serve.server import listen
+from ple_arena.serve.server import listen, main
 from ple_arena.testing import ScriptedModel
 
 Reply = Callable[[dict[str, object]], Awaitable[dict[str, object] | None]]
@@ -443,6 +456,178 @@ async def _cancel_window() -> None:
         assert elapsed < EVALUATOR_CANCEL_WINDOW_SEC, elapsed
     finally:
         await _close(server)
+
+
+def test_stalled_cleanup_still_sends_done_inside_the_window() -> None:
+    asyncio.run(_stalled_cleanup())
+
+
+async def _stalled_cleanup() -> None:
+    saw = asyncio.Event()
+
+    async def body(task: TaskMessage, bridge: Bridge, model: ModelClient, clock: Clock) -> Outcome:
+        del task, model, clock
+        try:
+            await bridge.exec("sleep 100", timeout_sec=30)
+            await asyncio.sleep(3600)
+            return Outcome(final_message="should not win")
+        finally:
+            current = asyncio.current_task()
+            if current is not None:
+                while current.cancelling():
+                    current.uncancel()
+            await asyncio.sleep(2)
+
+    async def reply(frame: dict[str, object]) -> dict[str, object] | None:
+        if frame.get("type") == "exec":
+            saw.set()
+            await asyncio.Event().wait()
+        return None
+
+    server, port = await _serve(_Harness(body))
+    try:
+        async with Evaluator(port, reply) as evaluator:
+            await evaluator.send(_task())
+            await asyncio.wait_for(saw.wait(), 5)
+            started = time.monotonic()
+            await evaluator.send({"type": "cancel", "reason": "timeout"})
+            terminal = await evaluator.finished(15)
+        elapsed = time.monotonic() - started
+        assert terminal.get("type") == "done"
+        assert elapsed < EVALUATOR_CANCEL_WINDOW_SEC, elapsed
+    finally:
+        await _close(server)
+
+
+def test_cancel_on_the_send_lock_does_not_deadlock() -> None:
+    asyncio.run(_cancel_on_send_lock())
+
+
+async def _cancel_on_send_lock() -> None:
+    class _Gate:
+        def __init__(self) -> None:
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+            self.frames: list[str] = []
+
+        async def send(self, message: str) -> None:
+            self.entered.set()
+            await self.release.wait()
+            self.frames.append(message)
+
+    class _Clock:
+        def cancel(self) -> None:
+            return
+
+    gate = _Gate()
+    bridge = ProtocolBridge(gate, _Clock(), Limits())
+    holder = asyncio.create_task(bridge.log("hold"))
+    await asyncio.wait_for(gate.entered.wait(), 1)
+    blocked = [
+        asyncio.create_task(bridge.exec(f"echo blocked {index}", timeout_sec=30)) for index in range(MAX_IN_FLIGHT)
+    ]
+    for _ in range(20):
+        await asyncio.sleep(0)
+    for call in blocked:
+        call.cancel()
+    await asyncio.gather(*blocked, return_exceptions=True)
+    gate.release.set()
+    await holder
+    follow = [asyncio.create_task(bridge.exec(f"echo after {index}", timeout_sec=30)) for index in range(MAX_IN_FLIGHT)]
+    frames = await _exec_frames(gate.frames, "echo after ", MAX_IN_FLIGHT)
+    for frame in frames:
+        bridge.feed(
+            json.dumps(
+                {
+                    "type": "result",
+                    "id": frame["id"],
+                    "exit_code": 0,
+                    "output": "ok",
+                    "truncated": False,
+                    "timed_out": False,
+                }
+            )
+        )
+    await asyncio.wait_for(asyncio.gather(*follow), 1)
+    blocked_commands = [
+        json.loads(raw).get("command")
+        for raw in gate.frames
+        if json.loads(raw).get("command", "").startswith("echo blocked")
+    ]
+    assert blocked_commands == []
+    assert len(frames) == MAX_IN_FLIGHT
+
+
+async def _exec_frames(frames: list[str], prefix: str, count: int) -> list[dict[str, object]]:
+    found: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for _ in range(50):
+        for raw in frames:
+            if not isinstance(raw, str) or raw in seen:
+                continue
+            body = json.loads(raw)
+            command = body.get("command")
+            if body.get("type") == "exec" and isinstance(command, str) and command.startswith(prefix):
+                seen.add(raw)
+                found.append({key: value for key, value in body.items() if isinstance(key, str)})
+        if len(found) >= count:
+            return found
+        await asyncio.sleep(0)
+    raise AssertionError(f"deadlocked, saw {len(found)} of {count}")
+
+
+def test_startup_refuses_an_unloaded_harness() -> None:
+    _startup_refuses(None)
+    _startup_refuses("no_such_harness")
+
+
+def _startup_refuses(name: str | None) -> None:
+    port = _free_port()
+    previous = {key: os.environ.get(key) for key in ("PORT", "PLE_HARNESS")}
+    os.environ["PORT"] = str(port)
+    if name is None:
+        os.environ.pop("PLE_HARNESS", None)
+    else:
+        os.environ["PLE_HARNESS"] = name
+    box: list[BaseException] = []
+
+    def launch() -> None:
+        try:
+            main()
+        except BaseException as exc:
+            box.append(exc)
+
+    thread = threading.Thread(target=launch, daemon=True)
+    thread.start()
+    thread.join(2)
+    try:
+        assert not thread.is_alive()
+        assert not _port_accepts(port)
+        assert box
+        exit_error = box[0]
+        assert isinstance(exit_error, SystemExit)
+        assert exit_error.code != 0
+        assert "PLE_HARNESS" in str(exit_error.code)
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def _port_accepts(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+            return True
+    except OSError:
+        return False
 
 
 def test_clean_close_unblocks_the_session() -> None:

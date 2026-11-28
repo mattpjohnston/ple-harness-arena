@@ -1,6 +1,7 @@
 """On cancel the evaluator keeps the socket open for ten seconds
-(docs/upstream/protocol.md section 4). The flush stops one second sooner
-so done is sent while that socket is still open.
+(docs/upstream/protocol.md section 4). The flush stops one second sooner,
+and a stalled cleanup is cut inside the time still left, so done is sent
+while that socket is still open.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from ple_arena.interface import Harness, ModelClient, Outcome
 from ple_arena.serve.bridge import ProtocolBridge
 from ple_arena.serve.model import model_from_env
 from ple_arena.serve.protocol import (
+    CANCEL_CLEANUP_SEC,
     CANCEL_FLUSH_SEC,
     MAX_FRAME_BYTES,
     Cancel,
@@ -124,7 +126,19 @@ def main() -> None:
     port_text = os.environ.get("PORT", "")
     if not port_text.isdigit():
         raise SystemExit("PORT is required")
-    asyncio.run(serve_forever("0.0.0.0", int(port_text), harness_from_env, model_from_env()))
+    harness = _required_harness()
+
+    def open_harness() -> Harness:
+        return harness
+
+    asyncio.run(serve_forever("0.0.0.0", int(port_text), open_harness, model_from_env()))
+
+
+def _required_harness() -> Harness:
+    try:
+        return harness_from_env()
+    except Exception as exc:
+        raise SystemExit(f"PLE_HARNESS cannot be loaded: {exc}") from exc
 
 
 async def _recv_task(socket: ServerConnection) -> TaskMessage:
@@ -183,8 +197,12 @@ async def _outcome_or_flush(runner: asyncio.Task[Outcome], bridge: ProtocolBridg
 
 async def _stop(runner: asyncio.Task[Outcome], bridge: ProtocolBridge) -> Outcome:
     runner.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await runner
+    done, _pending = await asyncio.wait({runner}, timeout=CANCEL_CLEANUP_SEC)
+    if runner in done:
+        try:
+            return runner.result()
+        except asyncio.CancelledError:
+            pass
     summary = bridge.logs[-1] if bridge.logs else _FALLBACK
     return Outcome(final_message=summary)
 

@@ -163,8 +163,8 @@ class ProtocolBridge:
             if self.cancelled:
                 self._fulfill(flight, {"ok": False, "error": CANCELLED})
                 return await asyncio.shield(flight.harness)
-            sent = True
             await self._send(frame)
+            sent = True
             return await asyncio.shield(flight.harness)
         except asyncio.CancelledError:
             if not sent:
