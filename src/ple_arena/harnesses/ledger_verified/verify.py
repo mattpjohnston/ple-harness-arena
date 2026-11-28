@@ -284,12 +284,16 @@ def deliverable_text(path: str, data: bytes) -> str:
         members = _zip_members(data)
         if members is None:
             return ""
-        strings = _shared_strings(members) if suffix == ".xlsx" else ()
+        indexed = _indexed_members(members)
+        strings = _shared_strings(indexed) if suffix == ".xlsx" else ()
         parts = [
             _markup_text(item.decode("utf-8", errors="replace"), xml=True, strings=strings)
-            for name, item in members.items()
+            for name, item in indexed.items()
             if _visible_part(suffix, name) and _xml_member(name, item)
         ]
+        printed = _printed_text(suffix, indexed, strings)
+        if printed:
+            parts.append(printed)
         return "\n".join(part for part in parts if part)
     if suffix == ".pdf":
         return _pdf_visible(_pdf_text(data))
@@ -434,6 +438,9 @@ _SHEET_PART = re.compile(r"xl/worksheets/sheet\d+\.xml\Z")
 _SLIDE_PART = re.compile(r"ppt/slides/slide\d+\.xml\Z")
 _HEADER_PART = re.compile(r"word/header\d+\.xml\Z")
 _FOOTER_PART = re.compile(r"word/footer\d+\.xml\Z")
+_CHART_PART = re.compile(r"(?:word|xl|ppt)/charts/chart\d+\.xml\Z")
+_NOTE_FILES = (("word/footnotes.xml", "footnote"), ("word/endnotes.xml", "endnote"))
+_SHAPE_TAGS = frozenset({"sp", "graphicframe"})
 
 
 def _visible_part(suffix: str, name: str) -> bool:
@@ -449,6 +456,219 @@ def _visible_part(suffix: str, name: str) -> bool:
     if suffix == ".pptx":
         return _SLIDE_PART.fullmatch(lowered) is not None
     return False
+
+
+def _indexed_members(members: dict[str, bytes]) -> dict[str, bytes]:
+    return {name.replace("\\", "/").lstrip("/").lower(): item for name, item in members.items()}
+
+
+def _try_xml(data: bytes) -> ElementTree.Element | None:
+    try:
+        return _parse_xml(data.decode("utf-8", errors="replace"))
+    except ElementTree.ParseError:
+        return None
+
+
+def _printed_text(suffix: str, indexed: dict[str, bytes], strings: tuple[str, ...]) -> str:
+    chunks = [_chart_text(indexed, suffix)]
+    if suffix == ".docx":
+        chunks.append(_note_text(indexed))
+    elif suffix == ".pptx":
+        chunks.append(_notes_text(indexed, strings))
+        chunks.append(_deck_static(indexed))
+    return "\n".join(chunk for chunk in chunks if chunk)
+
+
+def _note_text(indexed: dict[str, bytes]) -> str:
+    chunks: list[str] = []
+    for part, tag in _NOTE_FILES:
+        data = indexed.get(part)
+        if data is None or not _xml_member(part, data):
+            continue
+        ids = _note_ids(indexed, f"{tag}reference")
+        root = _try_xml(data)
+        if root is None or not ids:
+            continue
+        for node in root.iter():
+            if _local(node.tag) == tag and (_attr(node, "id") or "") in ids:
+                text = _element_text(node).strip()
+                if text:
+                    chunks.append(text)
+    return "\n".join(chunks)
+
+
+def _note_ids(indexed: dict[str, bytes], ref: str) -> set[str]:
+    ids: set[str] = set()
+    for name, data in indexed.items():
+        if (
+            name != "word/document.xml"
+            and _HEADER_PART.fullmatch(name) is None
+            and _FOOTER_PART.fullmatch(name) is None
+        ):
+            continue
+        if not _xml_member(name, data):
+            continue
+        root = _try_xml(data)
+        if root is None:
+            continue
+        for node in root.iter():
+            if _local(node.tag) == ref:
+                wid = _attr(node, "id")
+                if wid:
+                    ids.add(wid)
+    return ids
+
+
+def _chart_text(indexed: dict[str, bytes], suffix: str) -> str:
+    stack = [name for name in indexed if _visible_part(suffix, name)]
+    seen: set[str] = set()
+    lines: list[str] = []
+    while stack:
+        part = stack.pop()
+        if part in seen:
+            continue
+        seen.add(part)
+        for kind, target in _links(indexed, part):
+            if kind == "chart" and _CHART_PART.fullmatch(target):
+                lines.extend(_chart_titles(indexed.get(target)))
+            elif kind == "drawing":
+                stack.append(target)
+    return "\n".join(line for line in lines if line)
+
+
+def _chart_titles(data: bytes | None) -> list[str]:
+    if data is None or not _xml_member("chart.xml", data):
+        return []
+    root = _try_xml(data)
+    if root is None:
+        return []
+    lines: list[str] = []
+    for node in root.iter():
+        if _local(node.tag) != "title":
+            continue
+        text = _element_text(node).strip()
+        if text:
+            lines.append(text)
+    return lines
+
+
+def _notes_text(indexed: dict[str, bytes], strings: tuple[str, ...]) -> str:
+    chunks: list[str] = []
+    for name in indexed:
+        if _SLIDE_PART.fullmatch(name) is None:
+            continue
+        for kind, target in _links(indexed, name):
+            if kind != "notesslide":
+                continue
+            data = indexed.get(target)
+            if data is None or not _xml_member(target, data):
+                continue
+            chunks.append(_markup_text(data.decode("utf-8", errors="replace"), xml=True, strings=strings))
+    return "\n".join(chunk for chunk in chunks if chunk)
+
+
+def _deck_static(indexed: dict[str, bytes]) -> str:
+    chunks: list[str] = []
+    for name, data in indexed.items():
+        if _SLIDE_PART.fullmatch(name) is None:
+            continue
+        layout = _one_link(indexed, name, "slidelayout")
+        layout_data = indexed.get(layout) if layout else None
+        if layout and layout_data is not None and _xml_member(layout, layout_data):
+            chunks.append(_static_shapes(layout_data, _ph_keys(data), placeholders=True))
+            master = _one_link(indexed, layout, "slidemaster")
+        else:
+            master = None
+        master_data = indexed.get(master) if master else None
+        if master and master_data is not None and _xml_member(master, master_data):
+            chunks.append(_static_shapes(master_data, set(), placeholders=False))
+    return "\n".join(chunk for chunk in chunks if chunk)
+
+
+def _static_shapes(data: bytes, hidden: set[tuple[str, str]], *, placeholders: bool) -> str:
+    root = _try_xml(data)
+    if root is None:
+        return ""
+    lines: list[str] = []
+    for node in root.iter():
+        if _local(node.tag) not in _SHAPE_TAGS:
+            continue
+        key = _shape_ph(node)
+        if key is not None and (not placeholders or key in hidden):
+            continue
+        text = _element_text(node).strip()
+        if text:
+            lines.append(text)
+    return "\n".join(lines)
+
+
+def _ph_keys(data: bytes) -> set[tuple[str, str]]:
+    root = _try_xml(data)
+    if root is None:
+        return set()
+    return {
+        ((_attr(node, "type") or "").lower(), (_attr(node, "idx") or "").lower())
+        for node in root.iter()
+        if _local(node.tag) == "ph"
+    }
+
+
+def _shape_ph(shape: ElementTree.Element) -> tuple[str, str] | None:
+    for node in shape.iter():
+        if _local(node.tag) == "ph":
+            return ((_attr(node, "type") or "").lower(), (_attr(node, "idx") or "").lower())
+    return None
+
+
+def _one_link(indexed: dict[str, bytes], part: str, kind: str) -> str | None:
+    for link, target in _links(indexed, part):
+        if link == kind:
+            return target
+    return None
+
+
+def _rels_name(part: str) -> str:
+    if "/" in part:
+        parent, leaf = part.rsplit("/", 1)
+        return f"{parent}/_rels/{leaf}.rels"
+    return f"_rels/{part}.rels"
+
+
+def _links(indexed: dict[str, bytes], part: str) -> list[tuple[str, str]]:
+    rels = _rels_name(part)
+    data = indexed.get(rels)
+    if data is None or not _xml_member(rels, data):
+        return []
+    root = _try_xml(data)
+    if root is None:
+        return []
+    parent = part.rsplit("/", 1)[0] if "/" in part else ""
+    found: list[tuple[str, str]] = []
+    for node in root.iter():
+        if _local(node.tag) != "relationship":
+            continue
+        if (_attr(node, "targetmode") or "").lower() == "external":
+            continue
+        kind = (_attr(node, "type") or "").rsplit("/", 1)[-1].lower()
+        target = _attr(node, "target")
+        if not kind or not target:
+            continue
+        found.append((kind, _join_part(parent, target)))
+    return found
+
+
+def _join_part(parent: str, target: str) -> str:
+    pieces = target.split("/") if target.startswith("/") else [*parent.split("/"), *target.split("/")]
+    out: list[str] = []
+    for piece in pieces:
+        if piece in ("", "."):
+            continue
+        if piece == "..":
+            if out:
+                out.pop()
+            continue
+        out.append(piece)
+    return "/".join(out).lower()
 
 
 def _xml_member(name: str, data: bytes) -> bool:

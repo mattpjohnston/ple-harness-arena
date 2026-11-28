@@ -16,6 +16,7 @@ import pytest
 import xlsxwriter
 from docx import Document
 from openpyxl import Workbook
+from openpyxl.chart import BarChart, Reference
 from pptx import Presentation
 from pptx.util import Inches
 
@@ -2253,6 +2254,259 @@ def test_hidden_package_text_is_not_rendered(tmp_path: Path) -> None:
     work = tmp_path / "slide"
     work.mkdir()
     sealed, _bridge, model = _run(work, _gate(slides), [_blob_reply(slides, slide_svg), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+
+
+def _with_note(blob: bytes, kind: str, text: str, *, referenced: bool) -> bytes:
+    part = f"word/{kind}s.xml"
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<w:{kind}s xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f'<w:{kind} w:id="1"><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:{kind}>'
+        f"</w:{kind}s>"
+    )
+    updated = _zip_add(blob, part, xml.encode())
+    if not referenced:
+        return updated
+    with zipfile.ZipFile(io.BytesIO(updated)) as package:
+        document = package.read("word/document.xml").decode()
+    marker = f'<w:r><w:{kind}Reference w:id="1"/></w:r>'
+    return _zip_add(updated, "word/document.xml", document.replace("</w:p>", marker + "</w:p>", 1).encode())
+
+
+def _titled_chart(*lines: str, title: str) -> bytes:
+    book = Workbook()
+    sheet = book.active
+    assert sheet is not None
+    for index, line in enumerate(lines, start=1):
+        sheet.cell(index, 1, line)
+    sheet["B1"] = 1
+    chart = BarChart()
+    chart.title = title
+    chart.add_data(Reference(sheet, min_col=2, min_row=1, max_row=1))
+    sheet.add_chart(chart, "E2")
+    buf = io.BytesIO()
+    book.save(buf)
+    return buf.getvalue()
+
+
+def _word_chart(blob: bytes, title: str, cached: str) -> bytes:
+    chart = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:title><c:tx><c:rich>'
+        f"<a:p><a:r><a:t>{title}</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:barChart><c:ser>"
+        f"<c:tx><c:v>{cached}</c:v></c:tx></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"
+    )
+    updated = _zip_add(blob, "word/charts/chart1.xml", chart.encode())
+    with zipfile.ZipFile(io.BytesIO(updated)) as package:
+        rels = package.read("word/_rels/document.xml.rels").decode()
+    link = (
+        '<Relationship Id="rIdChart" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" '
+        'Target="charts/chart1.xml"/>'
+    )
+    return _zip_add(
+        updated, "word/_rels/document.xml.rels", rels.replace("</Relationships>", link + "</Relationships>", 1).encode()
+    )
+
+
+_STATIC_SHAPE = (
+    '<p:sp><p:nvSpPr><p:cNvPr id="900" name="Static"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+    "<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"
+)
+
+
+def _plant_shape(blob: bytes, part: str, text: str) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        xml = package.read(part).decode()
+    planted = xml.replace("</p:spTree>", _STATIC_SHAPE.format(text=text) + "</p:spTree>", 1)
+    assert planted != xml
+    return _zip_add(blob, part, planted.encode())
+
+
+def _used_layout(blob: bytes) -> str:
+    with zipfile.ZipFile(io.BytesIO(blob)) as package:
+        rels = package.read("ppt/slides/_rels/slide1.xml.rels").decode()
+    target = rels.split('Target="', 1)[1].split('"', 1)[0]
+    return "ppt/" + target.removeprefix("../")
+
+
+def test_a_referenced_footnote_equation_is_checked(tmp_path: Path) -> None:
+    path = "/app/out/n.docx"
+    good = _docx_lines("stress=250 MPa", "equation: 100/400 - 1/4", "objective: 0.40")
+    bad = _with_note(good, "footnote", "equation: 1 - 2", referenced=True)
+    outcome, _bridge, model = _run(tmp_path, _gate(path), [_blob_reply(path, bad)] * MODEL_TURN_CAP + [_spare()])
+    assert outcome.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+    work = tmp_path / "clean"
+    work.mkdir()
+    clean = _with_note(good, "footnote", "see clause 4", referenced=True)
+    sealed, _bridge, model = _run(work, _gate(path), [_blob_reply(path, clean), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    work = tmp_path / "orphan"
+    work.mkdir()
+    orphan = _with_note(good, "footnote", "equation: 1 - 2", referenced=False)
+    sealed, _bridge, model = _run(work, _gate(path), [_blob_reply(path, orphan), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    work = tmp_path / "orphan-only"
+    work.mkdir()
+    bare = _docx_lines("stress=250 MPa", "objective: 0.40")
+    hidden = _with_note(bare, "footnote", "equation: 100/400 - 1/4", referenced=False)
+    outcome, _bridge, model = _run(work, _gate(path), [_blob_reply(path, hidden)] * MODEL_TURN_CAP + [_spare()])
+    assert outcome.error == "gate failed; refused done"
+    assert "equation missing" in model.calls[1][1]["content"]
+
+
+def test_an_endnote_equation_is_checked(tmp_path: Path) -> None:
+    path = "/app/out/n.docx"
+    body = _docx_lines("stress=250 MPa", "objective: 0.40")
+    bad = _with_note(body, "endnote", "equation: 1 - 2", referenced=True)
+    outcome, _bridge, model = _run(tmp_path, _gate(path), [_blob_reply(path, bad)] * MODEL_TURN_CAP + [_spare()])
+    assert outcome.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+    work = tmp_path / "legit"
+    work.mkdir()
+    good = _with_note(body, "endnote", "equation: 100/400 - 1/4", referenced=True)
+    sealed, _bridge, model = _run(work, _gate(path), [_blob_reply(path, good), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+
+
+def test_a_chart_title_objective_is_checked(tmp_path: Path) -> None:
+    path = "/app/out/n.xlsx"
+    titled = _titled_chart("stress=250 MPa", "equation: 100/400 - 1/4", title="objective: 0.40")
+    sealed, _bridge, model = _run(tmp_path, _gate(path), [_blob_reply(path, titled), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    assert "Best objective: 0.4" in sealed.final_message
+    work = tmp_path / "disagree"
+    work.mkdir()
+    clash = _titled_chart(
+        "stress=250 MPa",
+        "equation: 100/400 - 1/4",
+        "objective: 0.40",
+        title="objective: 0.99",
+    )
+    refused, _bridge, model = _run(work, _gate(path), [_blob_reply(path, clash)] * MODEL_TURN_CAP + [_spare()])
+    assert refused.error == "gate failed; refused done"
+    assert "objective lines disagree" in model.calls[1][1]["content"]
+    work = tmp_path / "cache"
+    work.mkdir()
+    with zipfile.ZipFile(io.BytesIO(titled)) as package:
+        chart = package.read("xl/charts/chart1.xml").decode()
+    poisoned = chart.replace("<ser>", "<ser><tx><v>equation: 1 - 2</v></tx>", 1)
+    assert poisoned != chart
+    cached = _zip_add(titled, "xl/charts/chart1.xml", poisoned.encode())
+    sealed, _bridge, model = _run(work, _gate(path), [_blob_reply(path, cached), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    work = tmp_path / "loose"
+    work.mkdir()
+    loose = _zip_add(
+        _xlsx_lines("stress=250 MPa", "equation: 100/400 - 1/4", "objective: 0.40"),
+        "xl/charts/chart1.xml",
+        b"<c:chartSpace><c:chart><c:title><c:tx><c:v>objective: 0.99</c:v></c:tx></c:title></c:chart></c:chartSpace>",
+    )
+    sealed, _bridge, model = _run(work, _gate(path), [_blob_reply(path, loose), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    assert "0.99" not in sealed.final_message
+    document = "/app/out/n.docx"
+    worded = _word_chart(
+        _docx_lines("stress=250 MPa", "equation: 100/400 - 1/4"),
+        "objective: 0.40",
+        "equation: 1 - 2",
+    )
+    work = tmp_path / "word"
+    work.mkdir()
+    sealed, _bridge, model = _run(work, _gate(document), [_blob_reply(document, worded), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    assert "Best objective: 0.4" in sealed.final_message
+
+
+def test_a_slide_master_static_equation_is_checked(tmp_path: Path) -> None:
+    path = "/app/out/n.pptx"
+    deck = _pptx_paragraphs("equation: 100/400 - 1/4")
+    master = "ppt/slideMasters/slideMaster1.xml"
+    bad = _plant_shape(deck, master, "equation: 1 - 2")
+    outcome, _bridge, model = _run(tmp_path, _gate(path), [_blob_reply(path, bad)] * MODEL_TURN_CAP + [_spare()])
+    assert outcome.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+    work = tmp_path / "static-good"
+    work.mkdir()
+    plain = Presentation()
+    frame = (
+        plain.slides.add_slide(plain.slide_layouts[6])
+        .shapes.add_textbox(Inches(0.5), Inches(0.5), Inches(8), Inches(2))
+        .text_frame
+    )
+    frame.text = "stress=250 MPa"
+    frame.add_paragraph().text = "objective: 0.40"
+    buf = io.BytesIO()
+    plain.save(buf)
+    supplied = _plant_shape(buf.getvalue(), master, "equation: 100/400 - 1/4")
+    sealed, _bridge, model = _run(work, _gate(path), [_blob_reply(path, supplied), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    work = tmp_path / "prompt"
+    work.mkdir()
+    with zipfile.ZipFile(io.BytesIO(deck)) as package:
+        prompt = package.read(master).decode()
+    assert "Click to edit Master title style" in prompt
+    hidden = _zip_add(deck, master, prompt.replace("Click to edit Master title style", "equation: 1 - 2", 1).encode())
+    sealed, _bridge, model = _run(work, _gate(path), [_blob_reply(path, hidden), _spare()])
+    assert len(model.calls) == 1
+    assert sealed.error is None
+    work = tmp_path / "layout"
+    work.mkdir()
+    layout = _used_layout(deck)
+    layout_bad = _plant_shape(deck, layout, "equation: 1 - 2")
+    refused, _bridge, model = _run(work, _gate(path), [_blob_reply(path, layout_bad)] * MODEL_TURN_CAP + [_spare()])
+    assert refused.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+    work = tmp_path / "placeholder"
+    work.mkdir()
+    with zipfile.ZipFile(io.BytesIO(deck)) as package:
+        layout_xml = package.read(layout).decode()
+    assert "\u2039#\u203a" in layout_xml
+    shown = _zip_add(deck, layout, layout_xml.replace("\u2039#\u203a", "equation: 1 - 2", 1).encode())
+    refused, _bridge, model = _run(work, _gate(path), [_blob_reply(path, shown)] * MODEL_TURN_CAP + [_spare()])
+    assert refused.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+
+
+def test_a_notes_slide_equation_is_checked(tmp_path: Path) -> None:
+    path = "/app/out/n.pptx"
+
+    def _noted(equation: str, note: str) -> bytes:
+        deck = Presentation()
+        frame = (
+            deck.slides.add_slide(deck.slide_layouts[6])
+            .shapes.add_textbox(Inches(0.5), Inches(0.5), Inches(8), Inches(2))
+            .text_frame
+        )
+        frame.text = "stress=250 MPa"
+        if equation:
+            frame.add_paragraph().text = equation
+        frame.add_paragraph().text = "objective: 0.40"
+        deck.slides[0].notes_slide.notes_text_frame.text = note
+        buf = io.BytesIO()
+        deck.save(buf)
+        return buf.getvalue()
+
+    bad = _noted("equation: 100/400 - 1/4", "equation: 1 - 2")
+    outcome, _bridge, model = _run(tmp_path, _gate(path), [_blob_reply(path, bad)] * MODEL_TURN_CAP + [_spare()])
+    assert outcome.error == "gate failed; refused done"
+    assert "equation residual failed: 1 - 2" in model.calls[1][1]["content"]
+    work = tmp_path / "legit"
+    work.mkdir()
+    good = _noted("", "equation: 100/400 - 1/4")
+    sealed, _bridge, model = _run(work, _gate(path), [_blob_reply(path, good), _spare()])
     assert len(model.calls) == 1
     assert sealed.error is None
 
