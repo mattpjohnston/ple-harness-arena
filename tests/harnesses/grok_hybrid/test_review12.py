@@ -15,9 +15,11 @@ from ple_arena.harnesses.grok_hybrid import HARNESS
 from ple_arena.harnesses.grok_hybrid import toolbelt as toolbelt_module
 from ple_arena.harnesses.grok_hybrid.cross_check import deliverable_paths, run_cross_check
 from ple_arena.harnesses.grok_hybrid.gate import _deliverable_report
-from ple_arena.harnesses.grok_hybrid.office import render_deliverable
+from ple_arena.harnesses.grok_hybrid.office import docx_bytes, render_deliverable
+from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import check_deliverable_bytes
 from ple_arena.harnesses.grok_hybrid.ple_diag.units import check_units_data
-from ple_arena.harnesses.grok_hybrid.toolbelt import packages_needed
+from ple_arena.harnesses.grok_hybrid.runtime import task_shell
+from ple_arena.harnesses.grok_hybrid.toolbelt import packages_needed, stage_solver_wheels
 from ple_arena.interface import ExecResult, ModelReply, TaskMessage, ToolCall
 from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
 
@@ -107,10 +109,13 @@ class _Recording(LocalBridge):
         super().__init__(workdir, task)
         self.commands: list[str] = []
         self.writes: list[str] = []
+        self.results: list[ExecResult] = []
 
     async def exec(self, command: str, timeout_sec: int | None = None) -> ExecResult:
         self.commands.append(command)
-        return await super().exec(command, timeout_sec)
+        result = await super().exec(command, timeout_sec)
+        self.results.append(result)
+        return result
 
     async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
         self.writes.append(path)
@@ -192,5 +197,152 @@ def test_agent_exec_can_import_a_staged_wheel(tmp_path: Path, monkeypatch: pytes
         ]
     )
     asyncio.run(HARNESS.run(task, bridge, model, FakeClock()))
-    assert any("PYTHONPATH=.wheels/site" in command for command in bridge.commands)
     assert (tmp_path / ".wheels" / "site" / "pulp" / "__init__.py").is_file()
+    assert any(result.exit_code == 0 and ".wheels/site" in result.output for result in bridge.results)
+
+
+_COMPOUND = (
+    "python3 -c 'import pulp; print(pulp.__file__)'",
+    "FOO=1 python3 -c 'import pulp; print(pulp.__file__)'",
+    "if true; then python3 -c 'import pulp; print(pulp.__file__)'; fi",
+    "for i in 1; do python3 -c 'import pulp; print(pulp.__file__)'; done",
+    "(python3 -c 'import pulp; print(pulp.__file__)')",
+    "{ python3 -c 'import pulp; print(pulp.__file__)'; }",
+    "mkdir -p sub && cd sub && python3 -c 'import pulp; print(pulp.__file__)'",
+    "true && python3 -c 'import pulp; print(pulp.__file__)'",
+    "true; python3 -c 'import pulp; print(pulp.__file__)'",
+    "echo hi | python3 -c 'import pulp; print(pulp.__file__)'",
+    "cat <<'EOF' > s.py\nimport pulp\nprint(pulp.__file__)\nEOF\npython3 s.py",
+    "set -e\npython3 -c 'import pulp; print(pulp.__file__)'",
+    "export FOO=1\npython3 -c 'import pulp; print(pulp.__file__)'",
+    "# comment\npython3 -c 'import pulp; print(pulp.__file__)'",
+)
+
+
+def test_compound_bash_can_import_a_staged_wheel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _plant(tmp_path / "cache", monkeypatch)
+    task = TaskMessage(instruction="Use pulp. Write plan.md.", workdir="/app")
+    bridge = LocalBridge(tmp_path, task)
+    assert asyncio.run(stage_solver_wheels(bridge, task, FakeClock()))
+    for command in _COMPOUND:
+        result = asyncio.run(bridge.exec(task_shell(command), timeout_sec=30))
+        assert result.exit_code == 0, command
+        assert ".wheels/site" in result.output
+
+
+def test_filename_dots_and_bare_without_do_not_misfire() -> None:
+    assert packages_needed("Do not read /app/spec.pdf with pypdf.") == ()
+    assert packages_needed("Do not build /app/out.xlsx with openpyxl.") == ()
+    assert packages_needed("Do not run /app/solve.py with pulp.") == ()
+    assert packages_needed("Do not use version 3.3 of pulp.") == ()
+    assert packages_needed("Use pulp to solve the dispatch without slack variables.") == ("pulp",)
+    assert packages_needed("Use shapely to compute polygon area without holes.") == ("shapely",)
+    assert packages_needed("Solve the linear programming model.") == ("pulp",)
+    assert packages_needed("Solve the integer programming model.") == ("pulp",)
+    assert packages_needed("Solve the LP.") == ("pulp",)
+
+
+def test_failed_import_stages_the_wheel_unless_forbidden(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _plant(tmp_path / "cache", monkeypatch)
+    allowed = TaskMessage(instruction="Write plan.md.", workdir="/app")
+    bridge = _Recording(tmp_path, allowed)
+    asyncio.run(HARNESS.run(allowed, bridge, _import_then_finish(), FakeClock()))
+    assert any(result.exit_code == 0 and ".wheels/site" in result.output for result in bridge.results)
+
+    forbidden_dir = tmp_path / "forbidden"
+    forbidden_dir.mkdir()
+    forbidden = TaskMessage(instruction="Do not use pulp. Write plan.md.", workdir="/app")
+    quiet = _Recording(forbidden_dir, forbidden)
+    asyncio.run(HARNESS.run(forbidden, quiet, _import_then_finish(), FakeClock()))
+    assert not (forbidden_dir / ".wheels" / "site" / "pulp" / "__init__.py").is_file()
+
+
+def test_many_office_parts_and_capped_text_open(tmp_path: Path) -> None:
+    del tmp_path
+    base = docx_bytes("The span is 12 m.\n")
+    packed = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(base)) as source, zipfile.ZipFile(packed, "w") as target:
+        for info in source.infolist():
+            target.writestr(info.filename, source.read(info.filename))
+        extra = 65 - len(source.infolist())
+        for index in range(extra):
+            target.writestr(f"word/media/figure-{index}.xml", b"<figure/>")
+    report = check_deliverable_bytes(".docx", packed.getvalue())
+    assert report.ok, report.findings[0].detail
+
+    book = Workbook()
+    active = book.active
+    assert active is not None
+    active["A1"] = 48
+    for index in range(2, 62):
+        book.create_sheet(f"S{index}")
+    payload = io.BytesIO()
+    book.save(payload)
+    opened = check_deliverable_bytes(".xlsx", payload.getvalue())
+    assert opened.ok, opened.findings[0].detail
+
+    truncated = b'{"note":"' + (b"a" * 10_000_000)
+    capped = _deliverable_report("notes.json", truncated[:10_000_000])
+    assert capped.ok, capped.findings[0].detail
+    markdown = b"# Notes\n" + (b"a" * 9_999_990) + b"\xe2"
+    text = _deliverable_report("notes.md", markdown[:10_000_000])
+    assert text.ok, text.findings[0].detail
+
+
+def test_empty_or_draft_xlsx_does_not_pass(tmp_path: Path) -> None:
+    del tmp_path
+    empty = Workbook()
+    raw = io.BytesIO()
+    empty.save(raw)
+    report = _deliverable_report("book.xlsx", raw.getvalue())
+    assert not report.ok
+
+    draft = Workbook()
+    sheet = draft.active
+    assert sheet is not None
+    sheet["A1"] = "Draft pending diagnostic review."
+    saved = io.BytesIO()
+    draft.save(saved)
+    again = _deliverable_report("book.xlsx", saved.getvalue())
+    assert not again.ok
+
+    real = Workbook()
+    cell = real.active
+    assert cell is not None
+    cell["A1"] = 48
+    body = io.BytesIO()
+    real.save(body)
+    assert _deliverable_report("book.xlsx", body.getvalue()).ok
+
+
+def _import_then_finish() -> ScriptedModel:
+    return ScriptedModel(
+        [
+            ModelReply(
+                content=None,
+                tool_calls=(
+                    ToolCall(
+                        id="e1",
+                        name="exec",
+                        arguments=json.dumps({"command": "python3 -c 'import pulp; print(pulp.__file__)'"}),
+                    ),
+                    ToolCall(
+                        id="w1",
+                        name="write_file",
+                        arguments=json.dumps({"path": "plan.md", "content": "Plan.\n"}),
+                    ),
+                    ToolCall(id="f1", name="finish", arguments=json.dumps({"summary": "Wrote plan.md."})),
+                ),
+                input_tokens=2,
+                output_tokens=1,
+                model="scripted",
+            )
+        ]
+    )
+
+
+def _plant(cache: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache.mkdir()
+    with zipfile.ZipFile(cache / "pulp-3.3.2-py3-none-any.whl", "w") as archive:
+        archive.writestr("pulp/__init__.py", "VERSION = '3.3.2'\n")
+    monkeypatch.setattr(toolbelt_module, "_ROOT", cache)
