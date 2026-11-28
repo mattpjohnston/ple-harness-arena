@@ -15,17 +15,19 @@ import zipfile
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
-from tokenize import NAME, OP, TokenError
+from tokenize import NAME, NUMBER, OP, TokenError
 from typing import NamedTuple, cast
 
 from sympy import Add, Basic, Expr, Float, Function, Integer, Mul, Pow, Rational, Symbol
 from sympy.core.function import FunctionClass, UndefinedFunction
+from sympy.core.parameters import evaluate as evaluate_mode
 from sympy.parsing.sympy_parser import (
     convert_xor,
     implicit_multiplication,
     parse_expr,
     standard_transformations,
 )
+from sympy.utilities.exceptions import SymPyDeprecationWarning
 
 from ple_arena.harnesses.constraint_ledger.ledger import Ledger
 
@@ -46,10 +48,46 @@ _NOT_MATH = {
     "Equivalent",
     "ITE",
 }
-_HELPERS = {"Add", "Mul", "Pow", "Integer", "Float", "Rational", "Symbol", "Function", "Number"}
+_HELPERS = {
+    "Add",
+    "Mul",
+    "Pow",
+    "Integer",
+    "Float",
+    "Rational",
+    "Symbol",
+    "Function",
+    "Number",
+    "_FloorDiv",
+}
 _KEYWORDS = {"True", "False", "None"}
 _MAGNITUDE_CAP = 10_000
+_GROWTH_CAP = 1_000
 _EVAL_BUDGET_S = 0.5
+# Names absent from this table evaluate in constant time and take no argument cap.
+_GROWTH_NAMES = (
+    "bell",
+    "bernoulli",
+    "catalan",
+    "digamma",
+    "euler",
+    "factorial",
+    "factorial2",
+    "fibonacci",
+    "gamma",
+    "genocchi",
+    "harmonic",
+    "loggamma",
+    "lowergamma",
+    "lucas",
+    "polygamma",
+    "primepi",
+    "subfactorial",
+    "trigamma",
+    "uppergamma",
+    "zeta",
+)
+_GROWTH: dict[str, int] = dict.fromkeys(_GROWTH_NAMES, _GROWTH_CAP)
 
 
 def _math_functions() -> dict[str, Callable[..., Expr]]:
@@ -69,6 +107,12 @@ def _math_functions() -> dict[str, Callable[..., Expr]]:
     return found
 
 
+class _FloorDiv(Function):
+    @classmethod
+    def eval(cls, *_args: Expr) -> None:
+        return None
+
+
 _MATH = _math_functions()
 _GLOBALS: dict[str, object] = {
     "__builtins__": {},
@@ -80,6 +124,7 @@ _GLOBALS: dict[str, object] = {
     "Rational": Rational,
     "Symbol": Symbol,
     "Function": Function,
+    "_FloorDiv": _FloorDiv,
 }
 _GLOBALS.update(_MATH)
 _PDF = ".pdf"
@@ -373,14 +418,20 @@ def _solve(parts: list[tuple[str, str]]) -> tuple[tuple[tuple[str, float], ...],
 
 def _classify(rhs: str, known: dict[str, float], assigned: set[str]) -> tuple[str, float | None]:
     try:
-        value = _parsed_expr(rhs, known, assigned)
-        if isinstance(value, str):
-            return value, None
-        if value.free_symbols or _undefined(value):
-            return "symbol", None
-        if _over_cap(value):
-            return "residual", None
-        return _as_number(_timed(value.doit))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            warnings.simplefilter("ignore", SymPyDeprecationWarning)
+            value = _parsed_expr(rhs, known, assigned)
+            if isinstance(value, str):
+                return value, None
+            if value.free_symbols or _undefined(value):
+                return "symbol", None
+            if _over_cap(value):
+                return "residual", None
+            forced = _timed(lambda: _force(value))
+            if not isinstance(forced, Expr):
+                return "malformed", None
+            return _as_number(forced)
     except Exception:
         return "residual", None
 
@@ -396,7 +447,7 @@ def _as_number(value: Expr) -> tuple[str, float | None]:
     return "value", number
 
 
-def _timed(compute: Callable[[], Expr]) -> Expr:
+def _timed(compute: Callable[[], Basic]) -> Basic:
     if threading.current_thread() is not threading.main_thread():
         return compute()
 
@@ -405,12 +456,25 @@ def _timed(compute: Callable[[], Expr]) -> Expr:
         raise TimeoutError
 
     previous = signal.signal(signal.SIGALRM, handler)
+    remaining, interval = signal.getitimer(signal.ITIMER_REAL)
     signal.setitimer(signal.ITIMER_REAL, _EVAL_BUDGET_S)
     try:
         return compute()
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.setitimer(signal.ITIMER_REAL, remaining, interval)
         signal.signal(signal.SIGALRM, previous)
+
+
+def _force(expr: Basic) -> Basic:
+    if isinstance(expr, _FloorDiv):
+        left, right = (_force(arg) for arg in expr.args)
+        if not isinstance(left, Expr) or not isinstance(right, Expr):
+            return expr
+        return left // right
+    if not isinstance(expr, Expr) or not expr.args:
+        return expr
+    args = tuple(_force(arg) if isinstance(arg, Basic) else arg for arg in expr.args)
+    return expr.func(*args)
 
 
 def _undefined(value: Expr) -> bool:
@@ -422,8 +486,9 @@ def _parsed_expr(rhs: str, known: dict[str, float], assigned: set[str]) -> Expr 
         return "malformed"
     local = _bindings(rhs, known, assigned)
     try:
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), evaluate_mode(False):
             warnings.simplefilter("ignore", SyntaxWarning)
+            warnings.simplefilter("ignore", SymPyDeprecationWarning)
             value = parse_expr(
                 rhs,
                 local_dict=local,
@@ -532,40 +597,167 @@ def _over_cap(expr: Expr) -> bool:
     for power in expr.atoms(Pow):
         if power.free_symbols:
             continue
-        exponent = _abs_number(power.exp)
-        if exponent is None or exponent > _MAGNITUDE_CAP:
-            base = _abs_number(power.base)
-            if base is None or base > 1:
-                return True
+        if _power_too_big(power):
+            return True
     for call in expr.atoms(Function):
         if isinstance(call.func, UndefinedFunction):
+            continue
+        limit = _GROWTH.get(getattr(call.func, "__name__", ""))
+        if limit is None:
             continue
         for arg in call.args:
             if arg.free_symbols:
                 continue
             magnitude = _abs_number(arg)
-            if magnitude is None or magnitude > _MAGNITUDE_CAP:
+            if magnitude is None or magnitude > limit:
                 return True
     return False
+
+
+def _power_too_big(power: Pow) -> bool:
+    exponent = _abs_number(power.exp)
+    if exponent is not None and exponent <= _MAGNITUDE_CAP:
+        return False
+    base = _abs_number(power.base)
+    return base is None or base > 1
 
 
 def _abs_number(expr: Basic) -> float | None:
     if not isinstance(expr, Expr) or expr.free_symbols:
         return None
-    if isinstance(expr, Pow):
-        exponent = _abs_number(expr.exp)
-        base = _abs_number(expr.base)
-        if exponent is None or base is None:
-            return None
-        if exponent > _MAGNITUDE_CAP and base > 1:
-            return None
     try:
-        return abs(float(expr.doit()))
+        if isinstance(expr, Pow):
+            if _power_too_big(expr):
+                return None
+            base = _abs_number(expr.base)
+            exponent = _abs_number(expr.exp)
+            number = None if base is None or exponent is None else abs(float(base**exponent))
+        elif _contains_growth(expr):
+            return None
+        else:
+            forced = _force(expr)
+            number = abs(float(forced)) if isinstance(forced, Expr) else None
     except Exception:
         return None
+    return number
 
 
-_TRANSFORMS = (_shield, convert_xor, *standard_transformations, _bare_called, implicit_multiplication)
+def _contains_growth(expr: Expr) -> bool:
+    return any(getattr(call.func, "__name__", "") in _GROWTH for call in expr.atoms(Function))
+
+
+def _floor_div(
+    tokens: list[tuple[int, str]],
+    local_dict: dict[str, object],
+    global_dict: dict[str, object],
+) -> list[tuple[int, str]]:
+    del local_dict, global_dict
+    while True:
+        index = next((i for i, token in enumerate(tokens) if token == (OP, "//")), None)
+        if index is None:
+            return tokens
+        left = _mul_start(tokens, index - 1)
+        right = _tight_end(tokens, index + 1)
+        wrapped = [
+            (NAME, "_FloorDiv"),
+            (OP, "("),
+            (OP, "("),
+            *tokens[left:index],
+            (OP, ")"),
+            (OP, ","),
+            (OP, "("),
+            *tokens[index + 1 : right],
+            (OP, ")"),
+            (OP, ")"),
+        ]
+        tokens = [*tokens[:left], *wrapped, *tokens[right:]]
+
+
+def _mul_start(tokens: list[tuple[int, str]], last: int) -> int:
+    start = _atom_start(tokens, last)
+    while start > 0 and tokens[start - 1][1] in {"*", "/", "//", "%", "**", "^"}:
+        start = _atom_start(tokens, start - 2)
+    return start
+
+
+def _tight_end(tokens: list[tuple[int, str]], first: int) -> int:
+    index = first
+    while index < len(tokens) and tokens[index][1] in "+-" and not _ends_operand(tokens, index - 1):
+        index += 1
+    end = _atom_end(tokens, index)
+    if end < len(tokens) and tokens[end][1] in {"**", "^"}:
+        return _tight_end(tokens, end + 1)
+    return end
+
+
+def _atom_start(tokens: list[tuple[int, str]], last: int) -> int:
+    if tokens[last][1] == "!":
+        return _atom_start(tokens, last - 1)
+    if tokens[last][1] in ")]}":
+        start = _match_open(tokens, last)
+        if start > 0 and tokens[start][1] == "(" and tokens[start - 1][0] == NAME:
+            start -= 1
+    else:
+        start = last
+    while start > 0 and tokens[start - 1][1] in "+-" and not _ends_operand(tokens, start - 2):
+        start -= 1
+    return start
+
+
+def _atom_end(tokens: list[tuple[int, str]], first: int) -> int:
+    token = tokens[first]
+    if token[0] == NAME and first + 1 < len(tokens) and tokens[first + 1][1] == "(":
+        end = _match_close(tokens, first + 1) + 1
+    elif token[1] in "([{":
+        end = _match_close(tokens, first) + 1
+    else:
+        end = first + 1
+    while end < len(tokens) and tokens[end][1] == "!":
+        end += 1
+    return end
+
+
+def _match_open(tokens: list[tuple[int, str]], close: int) -> int:
+    want = {")": "(", "]": "[", "}": "{"}[tokens[close][1]]
+    depth = 0
+    for index in range(close, -1, -1):
+        if tokens[index][1] == tokens[close][1]:
+            depth += 1
+        elif tokens[index][1] == want:
+            depth -= 1
+            if depth == 0:
+                return index
+    return 0
+
+
+def _match_close(tokens: list[tuple[int, str]], open_at: int) -> int:
+    want = {"(": ")", "[": "]", "{": "}"}[tokens[open_at][1]]
+    depth = 0
+    for index in range(open_at, len(tokens)):
+        if tokens[index][1] == tokens[open_at][1]:
+            depth += 1
+        elif tokens[index][1] == want:
+            depth -= 1
+            if depth == 0:
+                return index
+    return len(tokens) - 1
+
+
+def _ends_operand(tokens: list[tuple[int, str]], index: int) -> bool:
+    if index < 0:
+        return False
+    token = tokens[index]
+    return token[0] in {NAME, NUMBER} or token[1] in {")", "]", "}", "!"}
+
+
+_TRANSFORMS = (
+    _shield,
+    convert_xor,
+    *standard_transformations,
+    _bare_called,
+    implicit_multiplication,
+    _floor_div,
+)
 
 
 def _called(rhs: str, name: str) -> bool:
