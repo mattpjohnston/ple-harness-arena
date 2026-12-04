@@ -332,6 +332,17 @@ def test_extreme_shaft_diameter_scores_a_failure(diameter_mm: float, tmp_path: P
     assert result.hard_constraints_met is False
 
 
+def test_integer_past_float_range_scores_zero(tmp_path: Path) -> None:
+    work = _workspace("bolt-shear", tmp_path)
+    reference = json.loads((SUITE / "bolt-shear" / "reference" / "design.json").read_text(encoding="utf-8"))
+    draft = dict(reference)
+    draft["area_mm2"] = 10**400
+    (work / "design.json").write_text(json.dumps(draft), encoding="utf-8")
+    result = _load("bolt-shear").grade(work)
+    assert result.score == 0.0
+    assert result.hard_constraints_met is False
+
+
 def test_nonfinite_numbers_score_zero(tmp_path: Path) -> None:
     assert minimize(10.0, float("nan")) == 0.0
     assert minimize(10.0, float("inf")) == 0.0
