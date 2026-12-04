@@ -84,10 +84,13 @@ def number(data: dict[str, Any], key: str) -> float | None:
     value = data.get(key)
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    value = float(value)
-    if not math.isfinite(value):
+    try:
+        converted = float(value)
+    except OverflowError:
         return None
-    return value
+    if not math.isfinite(converted):
+        return None
+    return converted
 
 
 def minimize(certified: float, actual: float) -> float:
