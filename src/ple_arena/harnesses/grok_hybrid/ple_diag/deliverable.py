@@ -13,6 +13,7 @@ from .report import Finding, Report
 
 _MAX_MEMBERS = 512
 _MAX_MEMBER_BYTES = 32_000_000
+_CSV_FIELD_LIMIT = 10_000_000
 _CONTENT_TYPES = "[Content_Types].xml"
 _DOCX_MAIN = "word/document.xml"
 _XLSX_WORKBOOK = "xl/workbook.xml"
@@ -97,8 +98,20 @@ def _is_text_placeholder(data: bytes) -> bool:
     return text.lower() == _DRAFT_TEXT.lower()
 
 
+def _csv_rows(text: str) -> list[list[str]]:
+    previous = csv.field_size_limit()
+    csv.field_size_limit(max(previous, _CSV_FIELD_LIMIT))
+    try:
+        return list(csv.reader(io.StringIO(text)))
+    except csv.Error as exc:
+        msg = f"invalid csv: {exc}"
+        raise ValueError(msg) from exc
+    finally:
+        csv.field_size_limit(previous)
+
+
 def _is_csv_placeholder(data: bytes) -> bool:
-    rows = [[cell.strip() for cell in row] for row in csv.reader(io.StringIO(data.decode("utf-8")))]
+    rows = [[cell.strip() for cell in row] for row in _csv_rows(data.decode("utf-8"))]
     non_empty = [row for row in rows if any(row)]
     return non_empty == [["item", "value"], ["pending", "0"]]
 
@@ -140,7 +153,7 @@ def _check_text(data: bytes) -> None:
 
 def _check_csv(data: bytes) -> None:
     _check_text(data)
-    rows = list(csv.reader(io.StringIO(data.decode("utf-8"))))
+    rows = _csv_rows(data.decode("utf-8"))
     if not any(any(cell.strip() for cell in row) for row in rows):
         msg = "csv has no rows"
         raise ValueError(msg)
