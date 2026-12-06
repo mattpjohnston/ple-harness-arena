@@ -27,12 +27,14 @@ _PATH = re.compile(
 )
 _INPUT_LINE = re.compile(r"^\s*(?:inputs?|sources?|given|supplied|data)\s*[:=]\s*(.+?)\s*$", re.IGNORECASE)
 _OUTPUT_LINE = re.compile(r"^\s*(?:deliverables?|outputs?|write|save)\s*[:=]\s*(.+?)\s*$", re.IGNORECASE)
-_SENTENCE_SPLIT = re.compile(r"[;!?]\s+|\.(?=\s|$)")
-_OUTPUT_CUE = re.compile(
-    r"\b(?:write|writes|writing|save|saves|saving|output|outputs|deliverables?|deliver|delivers|"
-    r"produce|produces|create|creates|generate|generates|export|exports|store|stores|emit|emits|render|renders)\b",
-    re.IGNORECASE,
+_OUTPUT_WORDS = (
+    r"write|writes|writing|save|saves|saving|output|outputs|deliverables?|deliver|delivers|"
+    r"produce|produces|create|creates|generate|generates|export|exports|store|stores|emit|emits|render|renders"
 )
+_OUTPUT_HEADING = re.compile(rf"^\s*(?:#{{1,6}}\s*)?(?:{_OUTPUT_WORDS})\s*:?\s*$", re.IGNORECASE)
+_SENTENCE_SPLIT = re.compile(r"[;!?]\s+|\.(?=\s|$)")
+_OUTPUT_CUE = re.compile(rf"\b(?:{_OUTPUT_WORDS})\b", re.IGNORECASE)
+_LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 _TRANSFORM_CUE = re.compile(r"\b(?:convert|converts|transform|transforms)\b", re.IGNORECASE)
 _INPUT_CUE = re.compile(
     r"\b(?:read|reads|reading|from|of|given|supplied|provided|existing|inputs?|sources?|"
@@ -89,15 +91,28 @@ def parse_plan(instruction: str, workdir: str = "/app") -> TaskPlan:
     raw_outputs: list[str] = [spec.path for spec in explicit if spec.kind == "deliverable"]
     raw_inputs: list[str] = []
 
+    in_output_list = False
     for line in prose_lines:
+        if not line.strip():
+            in_output_list = False
+            continue
         input_line = _INPUT_LINE.match(line)
         if input_line:
+            in_output_list = False
             raw_inputs.extend(_paths_in(input_line.group(1), workdir))
             continue
         output_line = _OUTPUT_LINE.match(line)
         if output_line:
+            in_output_list = True
             raw_outputs.extend(_paths_in(output_line.group(1), workdir))
             continue
+        if _OUTPUT_HEADING.match(line):
+            in_output_list = True
+            continue
+        if in_output_list and _LIST_ITEM.match(line):
+            raw_outputs.extend(_paths_in(line, workdir))
+            continue
+        in_output_list = False
         line_outputs, line_inputs = _classify_prose_line(line, workdir)
         raw_outputs.extend(line_outputs)
         raw_inputs.extend(line_inputs)

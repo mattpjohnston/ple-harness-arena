@@ -76,6 +76,8 @@ def magnitude_in(expression: str, bindings: tuple[tuple[str, str], ...], units: 
     unit_expr = _parse(units, UNIT_NAMES)
     _require_consistent(expr)
     _require_consistent(unit_expr)
+    if expr.is_zero is True:
+        return 0.0
     if _dim(expr) != _dim(unit_expr):
         msg = "expression dimension does not match the requested units"
         raise UnitMismatchError(msg)
