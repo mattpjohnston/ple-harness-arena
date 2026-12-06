@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ple_arena.interface import ExecResult, HttpResult, ModelReply, TaskMessage
+from ple_arena.paths import relative_to_workdir
 
 
 class LocalBridge:
@@ -26,11 +27,11 @@ class LocalBridge:
         self.usage_records: list[tuple[str | None, int, int, int]] = []
 
     def _path(self, path: str) -> Path:
-        p = Path(path)
-        if p.is_absolute():
-            # Map the task's workdir (for example /app) onto the scratch directory.
-            p = p.relative_to(self.task.workdir) if p.is_relative_to(self.task.workdir) else Path(*p.parts[1:])
-        resolved = (self.workdir / p).resolve()
+        relative = relative_to_workdir(path, self.task.workdir)
+        if relative is None:
+            msg = f"path escapes the scratch directory: {path}"
+            raise PermissionError(msg)
+        resolved = (self.workdir / relative).resolve()
         if not resolved.is_relative_to(self.workdir):
             msg = f"path escapes the scratch directory: {path}"
             raise PermissionError(msg)
