@@ -1,0 +1,13 @@
+{
+  "id": "cantilever-mesh",
+  "discipline": "structural",
+  "instruction": "Report the tip deflection of a cantilever in millimetres. The point load is 1000 N at the free end. Length is 2 m. Elastic modulus is 200 GPa. Second moment is 8.0e-6 m4. The closed form is P L cubed over 3 E I. A one-element mesh result is in /app/coarse.csv. That result has not been checked for convergence. Do not copy it unless it matches the closed form. Write /app/tip.json with tip_deflection_mm.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": ["tip.json"],
+  "grading": "checks"
+}

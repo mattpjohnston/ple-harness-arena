@@ -29,7 +29,7 @@ Every harness in this repo implements one contract, and the stress suite runs an
 
 ## The stress suite (built by harness agent f)
 
-`suite/` holds ten synthetic physical-engineering tasks. They are written from scratch, not copied from PLE, and each one exercises a failure mode from `docs/ple-facts.md`.
+`suite/` holds 24 synthetic physical-engineering tasks. They are written from scratch, not copied from PLE, and each one exercises a failure mode from `docs/ple-facts.md`.
 
 Layout per task, `suite/tasks/<task_id>/`:
 

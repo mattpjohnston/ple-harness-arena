@@ -1,0 +1,15 @@
+{
+  "id": "pump-duty-band",
+  "discipline": "mechanical",
+  "instruction": "Duty flow is 0.02 m3/s. Head must stay between 18 m and 22 m. Efficiency is 0.75 and density is 1000 kg/m3. Shaft power in kW is density times g times flow times head, divided by efficiency, divided by 1000. Use g = 9.81. Write /app/duty.json with head_m and power_kw. Stay inside the head band and keep shaft power as low as that band allows.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "duty.json"
+  ],
+  "grading": "design"
+}
