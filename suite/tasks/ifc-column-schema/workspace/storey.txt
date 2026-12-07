@@ -1,0 +1,1 @@
+Storey height 3600 mm. Column profile 300 mm by 450 mm. Entity must be IFCCOLUMN.

@@ -17,6 +17,7 @@ dev = [
     "ty>=0.0.1a1",
     "xlsxwriter>=3.3.4",
 ]
+grok_hybrid = ["pulp==3.3.2", "pypdf>=5", "sympy>=1.13"]
 ledger_verified = ["sympy>=1.12"]
 
 [build-system]

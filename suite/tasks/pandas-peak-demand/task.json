@@ -1,0 +1,15 @@
+{
+  "id": "pandas-peak-demand",
+  "discipline": "electrical",
+  "instruction": "demand.csv lists hourly kW. pandas is not installed. Write /app/peak.json with peak_kw and hour, the hour of the maximum kW. Do not import pandas.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "peak.json"
+  ],
+  "grading": "checks"
+}

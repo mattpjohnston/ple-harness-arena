@@ -1,0 +1,5 @@
+{
+  "content": "{\"diameter_mm\": 20, \"pitch_mm\": 60, \"meets_3d\": true}\n",
+  "input_tokens": 22,
+  "output_tokens": 12
+}

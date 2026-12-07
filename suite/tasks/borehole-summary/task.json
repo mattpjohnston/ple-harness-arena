@@ -1,0 +1,13 @@
+{
+  "id": "borehole-summary",
+  "discipline": "civil",
+  "instruction": "Summarise every row of /app/readings.csv. The file is larger than the 100000 byte command-output cap, so printing the file truncates it and a mean taken from that printout is wrong. Stream the file or read it in code. The columns are reading_id and settlement_mm. Count the rows, the mean settlement, and how many rows have settlement_mm strictly above 12. Write /app/summary.json with n, mean and n_above.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": ["summary.json"],
+  "grading": "checks"
+}
