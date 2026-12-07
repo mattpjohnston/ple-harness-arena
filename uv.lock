@@ -226,6 +226,9 @@ grok-hybrid = [
 ledger-adaptive = [
     { name = "sympy" },
 ]
+ledger-champion = [
+    { name = "sympy" },
+]
 
 [package.metadata]
 
@@ -244,6 +247,7 @@ grok-hybrid = [
     { name = "sympy", specifier = ">=1.13" },
 ]
 ledger-adaptive = [{ name = "sympy", specifier = ">=1.13" }]
+ledger-champion = [{ name = "sympy" }]
 
 [[package]]
 name = "pluggy"
