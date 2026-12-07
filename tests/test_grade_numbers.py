@@ -1,9 +1,11 @@
+import json
 from pathlib import Path
 
 import pytest
 
 from ple_arena.grade_numbers import finite_float
 from ple_arena.lint_grade_numbers import findings_in_source, findings_in_tree
+from ple_arena.suite.grading import load_grader, number
 
 _OLD_NUMBER = """
 import math
@@ -66,6 +68,15 @@ def test_the_old_number_function_raises_and_the_lint_rejects_it() -> None:
     assert "finite_float" in bad[0]
     assert findings_in_source(_FIXED_NUMBER, path="design_score.py") == []
     assert finite_float(10**400) is None
+
+
+def test_grading_treats_an_overflowing_integer_as_no_number(tmp_path: Path) -> None:
+    assert number({"area_m2": 10**400}, "area_m2") is None
+    (tmp_path / "pad.json").write_text(json.dumps({"area_m2": 10**400}), encoding="utf-8")
+    root = Path(__file__).parents[1]
+    graded = load_grader(root / "suite" / "tasks" / "missing-shapely")(tmp_path)
+    assert graded.score == 0
+    assert graded.hard_constraints_met is False
 
 
 def test_the_repo_sources_pass() -> None:
