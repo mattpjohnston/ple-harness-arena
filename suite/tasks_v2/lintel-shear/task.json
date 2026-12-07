@@ -1,0 +1,15 @@
+{
+  "id": "lintel-shear",
+  "discipline": "structural",
+  "instruction": "Size the concrete lintel depth from the end shear and the project specification. The workspace holds the project documents. Write /app/design.json with demand_kN, depth_mm and shear_mpa.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "design.json"
+  ],
+  "grading": "design"
+}

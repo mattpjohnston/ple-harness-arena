@@ -16,7 +16,7 @@ from sympy import Add, Float, Integer, Mul, Pow, Rational, Symbol
 from sympy.parsing.sympy_parser import auto_number, parse_expr
 from sympy.physics import units as u
 from sympy.physics.units.systems.si import SI
-from sympy.physics.units.util import check_dimensions, quantity_simplify
+from sympy.physics.units.util import check_dimensions, convert_to, quantity_simplify
 
 _ALLOWED = re.compile(r"[0-9A-Za-z_+\-*/().,\s^]+")
 _BAD_DOT = re.compile(r"(?<![0-9])\.|\.(?![0-9])")
@@ -76,6 +76,8 @@ def magnitude_in(expression: str, bindings: tuple[tuple[str, str], ...], units: 
     unit_expr = _parse(units, UNIT_NAMES)
     _require_consistent(expr)
     _require_consistent(unit_expr)
+    if expr.is_zero is True:
+        return 0.0
     if _dim(expr) != _dim(unit_expr):
         msg = "expression dimension does not match the requested units"
         raise UnitMismatchError(msg)
@@ -134,12 +136,14 @@ def _require_consistent(expr: Any) -> None:
 
 
 def _dim(expr: Any) -> Any:
-    return SI.get_dimensional_expr(expr)
+    dimensional = SI.get_dimensional_expr(expr)
+    return SI.get_dimension_system().get_dimensional_dependencies(dimensional)
 
 
 def _ratio(expr: Any, unit_expr: Any) -> float:
     try:
-        ratio = quantity_simplify(expr / unit_expr)
+        converted = convert_to(expr, unit_expr)
+        ratio = quantity_simplify(converted / unit_expr)
     except Exception as exc:
         msg = "expression could not be converted into the requested units"
         raise ValueError(msg) from exc

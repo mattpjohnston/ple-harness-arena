@@ -1,0 +1,15 @@
+{
+  "id": "reducer-pick",
+  "discipline": "mechanical",
+  "instruction": "Select a gear reducer for the duty. The MCP catalogue stream is catalogue.sse. The workspace holds the project documents. Write /app/design.json with tag, torque_nm, rating_nm and cost.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "design.json"
+  ],
+  "grading": "design"
+}
