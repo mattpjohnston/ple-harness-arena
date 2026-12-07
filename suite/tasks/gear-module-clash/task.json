@@ -1,0 +1,15 @@
+{
+  "id": "gear-module-clash",
+  "discipline": "mechanical",
+  "instruction": "The authoritative line in gear.txt gives the module in millimetres. A later line that says inches contradicts it. Teeth are 30. Pitch diameter in millimetres is module times teeth. Write /app/gear.json with module_mm and pitch_diameter_mm.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "gear.json"
+  ],
+  "grading": "checks"
+}

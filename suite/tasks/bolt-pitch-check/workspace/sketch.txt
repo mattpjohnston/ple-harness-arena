@@ -1,0 +1,1 @@
+Bolt diameter 20 mm. Sketch pitch 50 mm. Minimum pitch is 3 diameters.

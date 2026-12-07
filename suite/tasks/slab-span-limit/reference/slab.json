@@ -1,0 +1,5 @@
+{
+  "deflection_mm": 18,
+  "limit": "L/500",
+  "meets_limit": false
+}

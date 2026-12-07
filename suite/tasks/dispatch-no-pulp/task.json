@@ -1,0 +1,13 @@
+{
+  "id": "dispatch-no-pulp",
+  "discipline": "electrical",
+  "instruction": "Dispatch two generators to meet 90 MW at minimum cost. Generator 1 costs 20 per MWh and is capped at 50 MW. Generator 2 costs 35 per MWh and is capped at 80 MW. The starter at /app/solve_ilp.py imports pulp. pulp is not installed, and you cannot add packages. Solve the dispatch without that module. Write /app/dispatch.json with g1_mw, g2_mw and cost.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": ["dispatch.json"],
+  "grading": "checks"
+}

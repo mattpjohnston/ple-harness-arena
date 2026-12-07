@@ -135,6 +135,7 @@ class FakeClock:
         return None if self._budget is None else max(0.0, self._budget - self._now)
 
     async def sleep(self, seconds: float) -> None:
+        await asyncio.sleep(0)
         self._now += max(0.0, seconds)
 
     def advance(self, seconds: float) -> None:

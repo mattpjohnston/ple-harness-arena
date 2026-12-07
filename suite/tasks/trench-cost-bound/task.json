@@ -1,0 +1,15 @@
+{
+  "id": "trench-cost-bound",
+  "discipline": "civil",
+  "instruction": "A trench is 20 m long and 1.2 m deep. Width must be at least 0.6 m. Excavation costs 45 per cubic metre and surface disruption costs 15 per square metre of plan area. Write /app/trench.json with width_m, depth_m and cost. Meet the width and depth and keep the cost as low as those limits allow.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "trench.json"
+  ],
+  "grading": "design"
+}

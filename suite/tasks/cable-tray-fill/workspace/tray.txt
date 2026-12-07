@@ -1,0 +1,1 @@
+Installed: 3 cables, 120 mm2 each. Tray area 1000 mm2. Spare not installed: 200 mm2. Fill limit 0.40.
