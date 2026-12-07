@@ -1,0 +1,4 @@
+water_kg 180
+cement_kg 360
+max_water_cement_ratio 0.45
+agent_timeout_sec 120

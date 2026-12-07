@@ -1,0 +1,7 @@
+pressure_mpa 2
+inner_radius_mm 500
+length_m 2
+density_kg_m3 7850
+allowable_hoop_mpa 120
+max_thickness_mm 30
+naive_thickness_mm 16
