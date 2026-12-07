@@ -1,0 +1,11 @@
+# google-research/ple docs/models.md at 5cf736f8b6e6f28eea71cae52de0c3bedaa88fa2
+# (committed 2026-11-23, fetched 2026-11-28) lists eleven google-cloud models.
+# claude-opus-5-5 is one of them. The server calls MODEL_NAME, which the
+# evaluator sets from model_api.
+name: ple-arena
+model_api: google-cloud/claude-opus-5-5
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python {src}
+  && /opt/harness/venv/bin/python {src}/kit_entry/build_wheels.py
+serve: PLE_HARNESS=grok_hybrid /opt/harness/venv/bin/python -m ple_arena.serve
