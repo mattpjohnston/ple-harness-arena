@@ -1,0 +1,6 @@
+power_kw 75
+voltage_v 400
+power_factor 0.9
+length_m 55
+resistivity_ohm_m 1.724e-8
+voltage_drop_fraction 0.025

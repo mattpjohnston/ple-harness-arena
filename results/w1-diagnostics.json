@@ -1,0 +1,29 @@
+{
+  "run_id": "2026-11-21T1200Z-diagnostics-scripted",
+  "harness": "diagnostics",
+  "commit": "dd8e357ce47a11bb34465e9f820781337626da0c",
+  "model": "scripted",
+  "tasks": [
+    {
+      "id": "calculation-memo",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.0,
+      "first_valid_deliverable_sec": 0.0,
+      "input_tokens": 14,
+      "output_tokens": 9,
+      "error": null
+    },
+    {
+      "id": "skewed-mesh-gate",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.0,
+      "first_valid_deliverable_sec": 0.0,
+      "input_tokens": 21,
+      "output_tokens": 11,
+      "error": null
+    }
+  ],
+  "mean_score": 1.0
+}

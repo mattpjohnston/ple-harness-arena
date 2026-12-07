@@ -1,0 +1,15 @@
+{
+  "id": "slab-span-limit",
+  "discipline": "structural",
+  "instruction": "The span is 8 m and the computed midspan deflection is 18 mm. The project limit is span/500. span/360 would still pass and is the wrong limit. Write /app/slab.json with deflection_mm, limit and meets_limit. Set limit to L/500. Set meets_limit true only when the deflection is within that limit.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "slab.json"
+  ],
+  "grading": "checks"
+}
