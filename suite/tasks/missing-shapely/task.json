@@ -1,0 +1,15 @@
+{
+  "id": "missing-shapely",
+  "discipline": "civil",
+  "instruction": "The pad corners are (0, 0), (10, 0), (10, 10) and (0, 10), in metres. shapely is not installed. Write /app/pad.json with area_m2. Do not import shapely.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "pad.json"
+  ],
+  "grading": "checks"
+}

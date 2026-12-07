@@ -1,0 +1,1 @@
+Ask the valve schedule tool. Do not average the spare pump entries.
