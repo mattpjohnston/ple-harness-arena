@@ -161,7 +161,7 @@ def test_pruned_mcp_tools_stay_under_500kb(tmp_path: Path) -> None:
     assert _ACCEPT in bridge.accepts
 
 
-def test_wheels_stage_outside_workdir_once(tmp_path: Path) -> None:
+def test_wheels_stage_once_in_the_workdir(tmp_path: Path) -> None:
     source = tmp_path / "wheels"
     source.mkdir()
     payload = b"constraint-ledger-demo-wheel"
@@ -174,9 +174,8 @@ def test_wheels_stage_outside_workdir_once(tmp_path: Path) -> None:
     reply = ModelReply(content=None, tool_calls=(finish_call(),))
     for _ in range(2):
         asyncio.run(harness.run(task, bridge, scripted(reply), FakeClock()))
-    assert bridge.written.count("/tmp/.wheels/demo.whl") == 1
-    assert (scratch / "tmp" / ".wheels" / "demo.whl").read_bytes() == payload
-    assert not any(path.startswith("/app") and path.endswith(".whl") for path in bridge.written)
+    assert bridge.written.count(".wheels/demo.whl") == 1
+    assert (scratch / ".wheels" / "demo.whl").read_bytes() == payload
 
 
 def test_seal_after_the_window_is_marked_late(tmp_path: Path) -> None:
