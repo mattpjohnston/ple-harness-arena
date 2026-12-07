@@ -1,0 +1,15 @@
+{
+  "id": "room-lux",
+  "discipline": "electrical",
+  "instruction": "Select the fixture count for the room and the project specification. The workspace holds the project documents. Write /app/design.json with area_m2, fixtures and lux.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "design.json"
+  ],
+  "grading": "design"
+}

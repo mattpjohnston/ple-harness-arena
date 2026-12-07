@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ple_arena.grade_numbers import finite_float
+
 
 @dataclass(frozen=True)
 class GradeResult:
@@ -37,10 +39,7 @@ def read_json(path: Path) -> dict[str, Any] | None:
 
 
 def number(data: dict[str, Any], key: str) -> float | None:
-    value = data.get(key)
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    return float(value)
+    return finite_float(data.get(key))
 
 
 def rel_close(actual: float, expected: float, tol: float) -> bool:

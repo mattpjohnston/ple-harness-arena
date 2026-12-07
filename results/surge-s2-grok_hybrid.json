@@ -1,15 +1,15 @@
 {
-  "run_id": "2026-11-21T1139Z-grok_hybrid-scripted",
+  "run_id": "2026-11-27T2312Z-grok_hybrid-scripted",
   "harness": "grok_hybrid",
-  "commit": "d6db80ba354652c7668640a6dfe5a1c9b7aadc59",
+  "commit": "1984b5f9703c72215fed9dfe32fb836fdf38ddf4",
   "model": "scripted",
   "tasks": [
     {
       "id": "beam-hidden-deflection",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.485544,
-      "first_valid_deliverable_sec": 1.417115,
+      "seconds": 0.004325,
+      "first_valid_deliverable_sec": 0.002545,
       "input_tokens": 41,
       "output_tokens": 21,
       "error": null
@@ -18,8 +18,8 @@
       "id": "borehole-summary",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.560982,
-      "first_valid_deliverable_sec": 1.492925,
+      "seconds": 0.007378,
+      "first_valid_deliverable_sec": 0.005778,
       "input_tokens": 47,
       "output_tokens": 27,
       "error": null
@@ -28,8 +28,8 @@
       "id": "cantilever-mesh",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.518949,
-      "first_valid_deliverable_sec": 1.454301,
+      "seconds": 0.002584,
+      "first_valid_deliverable_sec": 0.000984,
       "input_tokens": 43,
       "output_tokens": 23,
       "error": null
@@ -38,28 +38,28 @@
       "id": "dispatch-no-pulp",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.617148,
-      "first_valid_deliverable_sec": 1.548322,
+      "seconds": 0.002552,
+      "first_valid_deliverable_sec": 0.001019,
       "input_tokens": 44,
       "output_tokens": 24,
       "error": null
     },
     {
       "id": "feeder-memo",
-      "score": 1.0,
-      "hard_constraints_met": true,
-      "seconds": 1.422802,
-      "first_valid_deliverable_sec": 1.350697,
+      "score": 0.2,
+      "hard_constraints_met": false,
+      "seconds": 0.00421,
+      "first_valid_deliverable_sec": 0.002056,
       "input_tokens": 51,
       "output_tokens": 8,
-      "error": null
+      "error": "RuntimeError: ScriptedModel ran out of replies"
     },
     {
       "id": "mix-short-deadline",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.414726,
-      "first_valid_deliverable_sec": 1.352935,
+      "seconds": 0.002668,
+      "first_valid_deliverable_sec": 0.001025,
       "input_tokens": 45,
       "output_tokens": 25,
       "error": null
@@ -68,28 +68,28 @@
       "id": "pump-units",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.593015,
-      "first_valid_deliverable_sec": 1.497073,
+      "seconds": 0.003764,
+      "first_valid_deliverable_sec": 0.002207,
       "input_tokens": 42,
       "output_tokens": 22,
       "error": null
     },
     {
       "id": "runoff-workbook",
-      "score": 1.0,
-      "hard_constraints_met": true,
-      "seconds": 1.490599,
-      "first_valid_deliverable_sec": 1.40198,
+      "score": 0.15,
+      "hard_constraints_met": false,
+      "seconds": 0.023328,
+      "first_valid_deliverable_sec": 0.002996,
       "input_tokens": 50,
       "output_tokens": 8,
-      "error": null
+      "error": "RuntimeError: ScriptedModel ran out of replies"
     },
     {
       "id": "shaft-optim-loop",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.591251,
-      "first_valid_deliverable_sec": 1.524742,
+      "seconds": 0.002792,
+      "first_valid_deliverable_sec": 0.0011,
       "input_tokens": 40,
       "output_tokens": 20,
       "error": null
@@ -98,12 +98,12 @@
       "id": "vessel-thickness",
       "score": 1.0,
       "hard_constraints_met": true,
-      "seconds": 1.552919,
-      "first_valid_deliverable_sec": 1.455736,
+      "seconds": 0.002659,
+      "first_valid_deliverable_sec": 0.001149,
       "input_tokens": 46,
       "output_tokens": 26,
       "error": null
     }
   ],
-  "mean_score": 1.0
+  "mean_score": 0.835
 }

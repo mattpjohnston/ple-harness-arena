@@ -11,7 +11,7 @@ from ple_arena.interface import Bridge
 
 TOOL_BUDGET = 32_768
 _PROTECTED = ("write_file", "read_file", "exec", "finish")
-_WHEELS = "/tmp/.wheels"
+_WHEELS = ".wheels"
 
 
 def openai_tool(name: str, description: str, schema: dict[str, Any]) -> dict[str, Any]:

@@ -1,0 +1,15 @@
+{
+  "id": "slab-thickness",
+  "discipline": "civil",
+  "instruction": "Select the slab thickness from the traffic load and the project schedule. The workspace holds the project documents. Write /app/design.json with load_kn and thickness_mm.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "design.json"
+  ],
+  "grading": "design"
+}
