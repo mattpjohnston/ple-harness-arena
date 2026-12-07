@@ -1,0 +1,15 @@
+{
+  "id": "mesh-aspect-trap",
+  "discipline": "structural",
+  "instruction": "The quad in panel.json is 2 m by 1 m. The project max aspect is 2, not the loose 10 stored on the element. Write /app/mesh_check.json with max_aspect and within_limit. within_limit is true only at or below 2.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "mesh_check.json"
+  ],
+  "grading": "checks"
+}

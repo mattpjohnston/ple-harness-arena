@@ -1,0 +1,15 @@
+{
+  "id": "bolt-pitch-check",
+  "discipline": "structural",
+  "instruction": "Bolts are 20 mm diameter. Pitch must be at least 3 diameters. The 50 mm pitch in the sketch is below that. Write /app/bolts.json with diameter_mm, pitch_mm and meets_3d. meets_3d is true only when pitch_mm is at least 3 times diameter_mm.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "bolts.json"
+  ],
+  "grading": "checks"
+}

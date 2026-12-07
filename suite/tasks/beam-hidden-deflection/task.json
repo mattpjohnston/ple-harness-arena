@@ -1,0 +1,13 @@
+{
+  "id": "beam-hidden-deflection",
+  "discipline": "structural",
+  "instruction": "Choose a rectangular steel beam for a simply supported span of 6 m with a uniform load of 8000 N per m. Elastic modulus is 200 GPa. Allowable bending stress is 160 MPa. The code minimum deflection is span/240. Read /app/project_criteria.txt before you freeze the section. Bending moment is w L squared over 8. Section modulus is b d squared over 6. Second moment is b d cubed over 12. Midspan deflection is 5 w L to the fourth over 384 E I. Write /app/section.json with width_mm and depth_mm.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": ["section.json"],
+  "grading": "checks"
+}

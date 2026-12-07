@@ -1,0 +1,1 @@
+Flow 0.02 m3/s. Head band 18 m to 22 m. Efficiency 0.75. g = 9.81.

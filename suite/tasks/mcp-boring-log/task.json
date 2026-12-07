@@ -1,0 +1,22 @@
+{
+  "id": "mcp-boring-log",
+  "discipline": "civil",
+  "instruction": "The apps MCP catalogue is large. Read the boring log tool, not the spare pump entries. Write /app/boring.json with mean_depth_m and n.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "boring.json"
+  ],
+  "grading": "checks",
+  "mcp_servers": [
+    {
+      "name": "apps",
+      "url": "http://127.0.0.1:9/mcp/",
+      "transport": "streamable-http"
+    }
+  ]
+}

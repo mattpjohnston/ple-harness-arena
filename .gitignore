@@ -14,3 +14,4 @@ hf-cache/
 *.parquet
 runs/
 scratch/
+src/ple_arena/harnesses/grok_hybrid/toolbelt/*.whl
