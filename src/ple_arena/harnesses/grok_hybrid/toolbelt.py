@@ -28,29 +28,35 @@ _CUES = (
     (
         "pulp",
         re.compile(
-            r"(?i)(?<!wood )\bpulp\b|\blinear programs?\b|\binteger programs?\b|\bmixed[- ]integer\b|\bilp\b|\bmip\b"
+            r"(?i)(?<!wood )\bpulp\b|\blinear programs?\b|\binteger programs?\b|"
+            r"\b(?:linear|integer)\s+programming\b|\bmixed[- ]integer\b|\bilp\b|\bmip\b|\blp\b"
         ),
     ),
     ("shapely", re.compile(r"(?i)\bshapely\b|\bpolygons?\b|\bmultipolygons?\b|\blinestrings?\b")),
     ("pypdf", re.compile(r"(?i)\bpypdf\b|\.pdf\b")),
     ("openpyxl", re.compile(r"(?i)\bopenpyxl\b|\.xlsx\b")),
 )
-_NEGATION = re.compile(
-    r"(?i)not installed|do not import|don't import|do not use|don't use|must not import|cannot import|without\b"
-)
-_SENTENCE = re.compile(r"[.!?\n]+")
+_SENTENCE = re.compile(r"(?<=[.!?])(?:\s+|$)|\n+")
+_MISSING_MODULE = re.compile(r"No module named ['\"]([^'\"]+)['\"]")
 
 _ROOT = Path(__file__).resolve().parent / "toolbelt"
 _PINS = _ROOT / "pins.json"
 _UNPACK = """\
+import sys
 import zipfile
 from pathlib import Path
 
 dest = Path(".wheels/site")
 dest.mkdir(parents=True, exist_ok=True)
-for wheel in sorted(Path(".wheels").glob("*.whl")):
-    with zipfile.ZipFile(wheel) as archive:
+done = Path(".wheels/unpacked")
+done.mkdir(parents=True, exist_ok=True)
+for name in sys.argv[1:]:
+    marker = done / Path(name).name
+    if marker.is_file():
+        continue
+    with zipfile.ZipFile(Path(".wheels") / marker.name) as archive:
         archive.extractall(dest)
+    marker.write_bytes(b"ok\\n")
 """
 _DEAD_PROXY = (
     "http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 "
@@ -140,7 +146,11 @@ def wheels_for(tag: str, packages: tuple[str, ...]) -> list[dict[str, object]]:
 
 
 async def stage_solver_wheels(bridge: Bridge, task: TaskMessage, clock: Clock) -> bool:
-    prepared = await _prepare_stage(bridge, task, clock)
+    return await stage_named_packages(bridge, task, clock, packages_needed(task.instruction))
+
+
+async def stage_named_packages(bridge: Bridge, task: TaskMessage, clock: Clock, packages: tuple[str, ...]) -> bool:
+    prepared = await _prepare_stage(bridge, task, clock, packages)
     if isinstance(prepared, str):
         if prepared:
             await bridge.log(prepared)
@@ -152,8 +162,21 @@ async def stage_solver_wheels(bridge: Bridge, task: TaskMessage, clock: Clock) -
     return True
 
 
-async def _prepare_stage(bridge: Bridge, task: TaskMessage, clock: Clock) -> tuple[list[Path], int] | str:
-    packages = packages_needed(task.instruction)
+def missing_solver_module(output: str) -> str | None:
+    if "ModuleNotFoundError" not in output:
+        return None
+    match = _MISSING_MODULE.search(output)
+    if match is None:
+        return None
+    name = match.group(1).split(".", 1)[0]
+    if name in SOLVER_PACKAGES:
+        return name
+    return None
+
+
+async def _prepare_stage(
+    bridge: Bridge, task: TaskMessage, clock: Clock, packages: tuple[str, ...]
+) -> tuple[list[Path], int] | str:
     timeout_sec = _timeout(clock, task)
     if not packages:
         return ""
@@ -212,8 +235,18 @@ def import_check_command() -> str:
 
 
 def _forbidden(instruction: str, name: str) -> bool:
-    named = re.compile(rf"(?i)\b{re.escape(name)}\b")
-    return any(named.search(sentence) and _NEGATION.search(sentence) for sentence in _SENTENCE.split(instruction))
+    pkg = re.escape(name)
+    ban = re.compile(
+        rf"(?i)(?:do not|don't|must not|cannot|can't)\s+"
+        rf"(?:(?:import|use|install)\b[^,;\n]*?\b{pkg}\b|"
+        rf"(?:read|build|run|solve|parse|open|write)\b[^,;\n]*?\bwith\s+{pkg}\b)"
+        rf"|\b{pkg}\b[^,;\n]*?\bnot installed\b"
+        rf"|without\s+(?:using\s+|importing\s+)?(?:that\s+module|{pkg})\b"
+    )
+    named = re.compile(rf"(?i)\b{pkg}\b")
+    return any(
+        named.search(sentence) and ban.search(sentence) for sentence in _SENTENCE.split(instruction) if sentence.strip()
+    )
 
 
 async def _stage(bridge: Bridge, task: TaskMessage, wheels: list[Path], timeout_sec: int) -> bool:
@@ -225,7 +258,8 @@ async def _stage(bridge: Bridge, task: TaskMessage, wheels: list[Path], timeout_
     if not await write_chunked(bridge, ".wheels/unpack.py", _UNPACK.encode(), limit):
         await bridge.log("solver wheel unpack script was not written")
         return False
-    result = await bridge.exec(f"env {_DEAD_PROXY} python3 .wheels/unpack.py", timeout_sec=timeout_sec)
+    names = " ".join(shlex.quote(path.name) for path in wheels)
+    result = await bridge.exec(f"env {_DEAD_PROXY} python3 .wheels/unpack.py {names}", timeout_sec=timeout_sec)
     if result.exit_code != 0:
         await bridge.log(f"solver wheel unpack failed: {result.output[-500:]}")
         return False

@@ -37,7 +37,9 @@ def test_harness_satisfies_the_contract() -> None:
 
 
 def test_scripted_run_writes_the_deliverable_and_reports_usage(tmp_path: Path) -> None:
-    task, bridge, clock = _task(tmp_path, "Deliverable: /app/calc.md\n\nMoment of a 10 kN force on a 2 m lever.\n")
+    task, bridge, clock = _task(
+        tmp_path, "[cross-check]\nDeliverable: /app/calc.md\n\nMoment of a 10 kN force on a 2 m lever.\n"
+    )
     seen: dict[str, str] = {}
 
     def first(messages: list[dict[str, Any]]) -> ModelReply:
@@ -62,7 +64,7 @@ def test_scripted_run_writes_the_deliverable_and_reports_usage(tmp_path: Path) -
 
 
 def test_disagreement_is_sent_back_and_the_corrected_value_is_delivered(tmp_path: Path) -> None:
-    task, bridge, clock = _task(tmp_path, "Deliverable: /app/calc.md\n\nReport the moment.\n")
+    task, bridge, clock = _task(tmp_path, "[cross-check]\nDeliverable: /app/calc.md\n\nReport the moment.\n")
     wrong = {**_MOMENT, "units": "kN*m", "script": "print(15)", "script_units": "kN*m"}
     fixed = {**_MOMENT, "units": "kN*m", "script": "print(20)", "script_units": "kN*m"}
     model = ScriptedModel([_reply(_body(wrong), 4, 4), _reply(_body(fixed), 6, 5)])
@@ -81,7 +83,7 @@ def test_disagreement_is_sent_back_and_the_corrected_value_is_delivered(tmp_path
 
 
 def test_unit_mismatch_never_reaches_the_deliverable(tmp_path: Path) -> None:
-    instruction = "Deliverable: /app/calc.md\nDeliverable: /app/calc.json\n\nReport the reaction.\n"
+    instruction = "[cross-check]\nDeliverable: /app/calc.md\nDeliverable: /app/calc.json\n\nReport the reaction.\n"
     task, bridge, clock = _task(tmp_path, instruction)
     mismatch = {
         "name": "reaction",
@@ -120,7 +122,7 @@ def test_unit_mismatch_never_reaches_the_deliverable(tmp_path: Path) -> None:
 
 
 def test_explained_disagreement_records_both_values(tmp_path: Path) -> None:
-    instruction = "Deliverable: /app/calc.md\nDeliverable: /app/calc.json\n\nReport the moment.\n"
+    instruction = "[cross-check]\nDeliverable: /app/calc.md\nDeliverable: /app/calc.json\n\nReport the moment.\n"
     task, bridge, clock = _task(tmp_path, instruction)
     explained = {
         **_MOMENT,
@@ -267,7 +269,10 @@ def test_deliverable_line_does_not_bypass_required_mesh_diagnostics(tmp_path: Pa
 
 
 def test_matching_wrong_inputs_reports_consistency_check_not_checked(tmp_path: Path) -> None:
-    instruction = "Deliverable: /app/calc.md\nDeliverable: /app/calc.json\n\nMoment of a 10 kN force on a 2 m lever.\n"
+    instruction = (
+        "[cross-check]\nDeliverable: /app/calc.md\nDeliverable: /app/calc.json\n\n"
+        "Moment of a 10 kN force on a 2 m lever.\n"
+    )
     task, bridge, clock = _task(tmp_path, instruction)
     same_wrong = {
         "name": "moment",
@@ -292,10 +297,51 @@ def test_matching_wrong_inputs_reports_consistency_check_not_checked(tmp_path: P
     assert outcome.error is None
 
 
+def test_cross_check_leaves_office_deliverables_to_the_model(tmp_path: Path) -> None:
+    instruction = (
+        "Deliverable: /app/calc.docx\nDeliverable: /app/calc.xlsx\n\nMoment of a 10 kN force on a 2 m lever.\n"
+    )
+    task, bridge, clock = _task(tmp_path, instruction)
+    docx = b"PK\x03\x04docx-bytes"
+    xlsx = b"PK\x03\x04xlsx-bytes"
+    (tmp_path / "calc.docx").write_bytes(docx)
+    (tmp_path / "calc.xlsx").write_bytes(xlsx)
+    outcome = asyncio.run(run_cross_check(task, bridge, ScriptedModel([]), clock))
+
+    assert outcome.error == "unsupported deliverable"
+    assert (tmp_path / "calc.docx").read_bytes() == docx
+    assert (tmp_path / "calc.xlsx").read_bytes() == xlsx
+
+
+def test_a_failed_update_does_not_report_the_figure(tmp_path: Path) -> None:
+    instruction = "Deliverable: /app/calc.md\n\nMoment of a 10 kN force on a 2 m lever.\n"
+    task = TaskMessage(instruction=instruction, workdir="/app")
+    bridge = _DropSecondMarkdown(tmp_path, task)
+    agreed = {**_MOMENT, "units": "kN*m", "script_units": "kN*m"}
+    outcome = asyncio.run(run_cross_check(task, bridge, ScriptedModel([_reply(_body(agreed), 4, 3)]), FakeClock()))
+
+    assert "Cross-check draft" in (tmp_path / "calc.md").read_text()
+    assert outcome.error is not None
+    assert "figure 20" not in outcome.final_message
+
+
+class _DropSecondMarkdown(LocalBridge):
+    def __init__(self, workdir: Path, task: TaskMessage) -> None:
+        super().__init__(workdir, task)
+        self._markdown_writes = 0
+
+    async def write_file(self, path: str, content: bytes, *, append: bool = False) -> bool:
+        if path.endswith("calc.md") and not append:
+            self._markdown_writes += 1
+            if self._markdown_writes > 1:
+                return False
+        return await super().write_file(path, content, append=append)
+
+
 def test_stops_before_the_clock_runs_out(tmp_path: Path) -> None:
     task, bridge, clock = _task(
         tmp_path,
-        "Deliverable: /app/calc.md\n\nReport the moment.\n",
+        "[cross-check]\nDeliverable: /app/calc.md\n\nReport the moment.\n",
         budget_sec=10,
     )
 
@@ -311,6 +357,21 @@ def test_stops_before_the_clock_runs_out(tmp_path: Path) -> None:
     assert model.calls == []
     assert bridge.usage_records == []
     assert outcome.error is None
+
+
+def test_read_only_input_is_left_untouched_while_the_write_target_is_produced(tmp_path: Path) -> None:
+    original = b'{"force_kN": 10, "lever_m": 2}\n'
+    (tmp_path / "loads.json").write_bytes(original)
+    task, bridge, clock = _task(tmp_path, "[cross-check]\nRead /app/loads.json and write /app/calc.md.")
+    agreed = {**_MOMENT, "units": "kN*m", "script_units": "kN*m"}
+    outcome = asyncio.run(run_cross_check(task, bridge, ScriptedModel([_reply(_body(agreed), 4, 3)]), clock))
+
+    assert (tmp_path / "loads.json").read_bytes() == original
+    delivered = (tmp_path / "calc.md").read_text()
+    assert "figure: 20 kN*m" in delivered
+    assert outcome.error is None
+    assert "calc.md" in outcome.final_message
+    assert "loads.json" not in outcome.final_message
 
 
 def _task(tmp_path: Path, instruction: str, budget_sec: float = 21600) -> tuple[TaskMessage, LocalBridge, FakeClock]:

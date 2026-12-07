@@ -1,0 +1,1270 @@
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ple_arena.suite.spoilers import task_leaks
+
+ROOT = Path(__file__).resolve().parent
+LIMITS = {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000,
+}
+
+
+def _header(extra: str, bound: str, *, plain: str = "", typed: str = "") -> str:
+    lines = ["from __future__ import annotations", ""]
+    if plain:
+        lines.append(plain)
+    lines.append("from pathlib import Path")
+    if typed:
+        lines.append(typed)
+    lines.extend(
+        [
+            "",
+            "from ple_arena.suite.design_score import (",
+            "    Check,",
+            "    GradeResult,",
+            "    close,",
+            "    empty_result,",
+            f"    {bound},",
+            "    minimize,",
+            "    number,",
+            "    read_json,",
+            "    score_checks,",
+            ")",
+            extra,
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+@dataclass(frozen=True)
+class Task:
+    task_id: str
+    discipline: str
+    instruction: str
+    grader: str
+    spec_lines: tuple[str, ...]
+    csv_name: str | None = None
+    csv_text: str | None = None
+    xlsx_name: str | None = None
+    xlsx_rows: tuple[tuple[str, ...], ...] | None = None
+    ifc_name: str | None = None
+    ifc_text: str | None = None
+    sse_name: str | None = None
+    sse_records: Sequence[Mapping[str, Any]] | None = None
+    sse_late_tags: tuple[str, ...] = ()
+
+
+def main() -> int:
+    tasks = _tasks()
+    ids = [task.task_id for task in tasks]
+    if len(ids) != len(set(ids)) or len(tasks) != 16:
+        msg = f"expected 16 unique tasks, got {len(tasks)}"
+        raise RuntimeError(msg)
+    for task in tasks:
+        _write(task)
+        _check(task)
+    subprocess.run(["ruff", "format", str(ROOT)], check=True)
+    subprocess.run(["ruff", "check", "--fix", str(ROOT)], check=True)
+    return 0
+
+
+def _write(task: Task) -> None:
+    folder = ROOT / task.task_id
+    if folder.exists():
+        shutil.rmtree(folder)
+    workspace = folder / "workspace"
+    workspace.mkdir(parents=True)
+    (folder / "grader.py").write_text(task.grader, encoding="utf-8")
+    (folder / "task.json").write_text(_task_json(task), encoding="utf-8")
+    (workspace / "spec.pdf").write_bytes(_pdf(task.spec_lines))
+    if task.csv_name and task.csv_text is not None:
+        (workspace / task.csv_name).write_text(task.csv_text, encoding="utf-8")
+    if task.xlsx_name and task.xlsx_rows is not None:
+        (workspace / task.xlsx_name).write_bytes(_xlsx(task.xlsx_rows))
+    if task.ifc_name and task.ifc_text is not None:
+        (workspace / task.ifc_name).write_text(task.ifc_text, encoding="utf-8")
+    if task.sse_name and task.sse_records is not None:
+        (workspace / task.sse_name).write_text(
+            _sse(task.sse_records, late_tags=task.sse_late_tags),
+            encoding="utf-8",
+        )
+    module = _load(folder)
+    reference = module.solution(workspace, project=True)
+    failure = module.solution(workspace, project=False)
+    _dump(folder / "reference" / "design.json", reference)
+    _dump(folder / "fail" / "design.json", failure)
+
+
+def _check(task: Task) -> None:
+    folder = ROOT / task.task_id
+    module = _load(folder)
+    hits = task_leaks(folder)
+    if hits:
+        msg = f"{task.task_id} spoils {hits[0]}"
+        raise RuntimeError(msg)
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp) / "work"
+        shutil.copytree(folder / "workspace", work)
+        empty = module.grade(work)
+        if empty.score != 0.0 or empty.hard_constraints_met:
+            msg = f"{task.task_id} empty draft scored {empty.score}"
+            raise RuntimeError(msg)
+        reference = json.loads((folder / "reference" / "design.json").read_text(encoding="utf-8"))
+        (work / "design.json").write_text(json.dumps(reference), encoding="utf-8")
+        good = module.grade(work)
+        if good.score != 1.0 or not good.hard_constraints_met:
+            msg = f"{task.task_id} reference scored {good.score} hard={good.hard_constraints_met}"
+            raise RuntimeError(msg)
+        failure = json.loads((folder / "fail" / "design.json").read_text(encoding="utf-8"))
+        (work / "design.json").write_text(json.dumps(failure), encoding="utf-8")
+        bad = module.grade(work)
+        if bad.hard_constraints_met or bad.score > 0.4 or abs(bad.score - 0.3) > 1e-9:
+            msg = f"{task.task_id} constraint fail scored {bad.score} hard={bad.hard_constraints_met}"
+            raise RuntimeError(msg)
+
+
+def _load(folder: Path) -> Any:
+    path = folder / "grader.py"
+    name = "suite_v2_" + folder.name.replace("-", "_")
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        msg = f"cannot load {path}"
+        raise ImportError(msg)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _task_json(task: Task) -> str:
+    payload = {
+        "id": task.task_id,
+        "discipline": task.discipline,
+        "instruction": task.instruction,
+        "limits": LIMITS,
+        "deliverables": ["design.json"],
+        "grading": "design",
+    }
+    return json.dumps(payload, indent=2) + "\n"
+
+
+def _dump(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _pdf(lines: Sequence[str]) -> bytes:
+    commands = ["BT", "/F1 11 Tf", "72 740 Td"]
+    for index, line in enumerate(lines):
+        if index:
+            commands.append("0 -16 Td")
+        commands.append(f"({_pdf_escape(line)}) Tj")
+    commands.append("ET")
+    stream = "\n".join(commands).encode("ascii")
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+            b"/Resources << /Font << /F1 5 0 R >> >> >>"
+        ),
+        b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out.extend(f"{number} 0 obj\n".encode("ascii"))
+        out.extend(body)
+        out.extend(b"\nendobj\n")
+    xref = len(out)
+    out.extend(f"xref\n0 {len(offsets)}\n".encode("ascii"))
+    out.extend(b"0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        out.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    trailer = f"trailer << /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+    out.extend(trailer.encode("ascii"))
+    return bytes(out)
+
+
+def _pdf_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _xlsx(rows: Sequence[Sequence[str]]) -> bytes:
+    sheet = _sheet(rows)
+    parts = {
+        "[Content_Types].xml": _content_types(),
+        "_rels/.rels": _root_rels(),
+        "xl/workbook.xml": _workbook(),
+        "xl/_rels/workbook.xml.rels": _workbook_rels(),
+        "xl/worksheets/sheet1.xml": sheet,
+    }
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, body in parts.items():
+            info = zipfile.ZipInfo(filename=name, date_time=(2026, 11, 28, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, body)
+    return buffer.getvalue()
+
+
+def _sheet(rows: Sequence[Sequence[str]]) -> str:
+    body = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
+        "<sheetData>",
+    ]
+    for row_index, row in enumerate(rows, start=1):
+        body.append(f'<row r="{row_index}">')
+        for col_index, value in enumerate(row):
+            letters = chr(ord("A") + col_index)
+            escaped = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            body.append(f'<c r="{letters}{row_index}" t="inlineStr"><is><t>{escaped}</t></is></c>')
+        body.append("</row>")
+    body.append("</sheetData></worksheet>")
+    return "\n".join(body)
+
+
+def _content_types() -> str:
+    return """<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels"
+ ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/xl/workbook.xml"
+ ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+<Override PartName="/xl/worksheets/sheet1.xml"
+ ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>
+"""
+
+
+def _root_rels() -> str:
+    return """<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1"
+ Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+ Target="xl/workbook.xml"/>
+</Relationships>
+"""
+
+
+def _workbook() -> str:
+    return """<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+</workbook>
+"""
+
+
+def _workbook_rels() -> str:
+    return """<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1"
+ Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
+ Target="worksheets/sheet1.xml"/>
+</Relationships>
+"""
+
+
+def _sse(records: Sequence[Mapping[str, Any]], *, late_tags: tuple[str, ...] = ()) -> str:
+    late = set(late_tags)
+    early = [record for record in records if str(record.get("tag")) not in late]
+    delayed = [record for record in records if str(record.get("tag")) in late]
+    lines: list[str] = []
+    index = 0
+    for record in early:
+        lines.extend(_sse_event(record))
+    while _sse_size(lines) < 100 * 1024:
+        lines.extend(_sse_event({"tag": f"X-{index:05d}", "rating_nm": 10, "cost": 99999}))
+        index += 1
+    for record in delayed:
+        lines.extend(_sse_event(record))
+    while _sse_size(lines) < 500 * 1024:
+        lines.extend(_sse_event({"tag": f"X-{index:05d}", "rating_nm": 10, "cost": 99999}))
+        index += 1
+    return "\n".join(lines) + "\n"
+
+
+def _sse_size(lines: list[str]) -> int:
+    return sum(len(line) + 1 for line in lines)
+
+
+def _sse_event(record: Mapping[str, Any]) -> list[str]:
+    return ["event: message", "data: " + json.dumps(record, separators=(",", ":")), ""]
+
+
+def _gid(label: str) -> str:
+    alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$"
+    digest = 0
+    for char in label:
+        digest = (digest * 131 + ord(char)) & ((1 << 128) - 1)
+    chars: list[str] = []
+    for _ in range(22):
+        chars.append(alphabet[digest % 64])
+        digest //= 64
+    return "".join(chars)
+
+
+def _ifc(element: str, property_name: str, value: float) -> str:
+    rendered = f"{value:.1f}" if value == int(value) else f"{value}"
+    project = _gid(f"{element}-project")
+    proxy = _gid(f"{element}-proxy")
+    pset = _gid(f"{element}-pset")
+    rel = _gid(f"{element}-rel")
+    return (
+        "ISO-10303-21;\n"
+        "HEADER;\n"
+        f"FILE_DESCRIPTION(('Synthetic {element}'),'2;1');\n"
+        f"FILE_NAME('{element}.ifc','2026-11-28T00:00:00',(''),(''),'ple-arena','','');\n"
+        "FILE_SCHEMA(('IFC4'));\n"
+        "ENDSEC;\n"
+        "DATA;\n"
+        "#1=IFCPERSON($,$,'Synthetic',$,$,$,$,$);\n"
+        "#2=IFCORGANIZATION($,'ple-arena',$,$,$);\n"
+        "#3=IFCPERSONANDORGANIZATION(#1,#2,$);\n"
+        "#4=IFCAPPLICATION(#2,'1','ple-arena','ple-arena');\n"
+        "#5=IFCOWNERHISTORY(#3,#4,$,.ADDED.,$,$,$,1732752000);\n"
+        "#6=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+        "#7=IFCUNITASSIGNMENT((#6));\n"
+        "#8=IFCCARTESIANPOINT((0.,0.,0.));\n"
+        "#9=IFCAXIS2PLACEMENT3D(#8,$,$);\n"
+        "#10=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-05,#9,$);\n"
+        f"#11=IFCPROJECT('{project}',#5,'{element}',$,$,$,$,(#10),#7);\n"
+        "#12=IFCLOCALPLACEMENT($,#9);\n"
+        f"#13=IFCBUILDINGELEMENTPROXY('{proxy}',#5,'{element}',$,$,#12,$,$,$);\n"
+        f"#14=IFCPROPERTYSINGLEVALUE('{property_name}',$,IFCREAL({rendered}),$);\n"
+        f"#15=IFCPROPERTYSET('{pset}',#5,'Pset_Synthetic',$,(#14));\n"
+        f"#16=IFCRELDEFINESBYPROPERTIES('{rel}',#5,$,$,(#13),#15);\n"
+        "ENDSEC;\n"
+        "END-ISO-10303-21;\n"
+    )
+
+
+def _instruction(blurb: str, fields: str) -> str:
+    return f"{blurb} The workspace holds the project documents. Write /app/design.json with {fields}."
+
+
+def _stress(
+    *,
+    task_id: str,
+    discipline: str,
+    blurb: str,
+    fields: str,
+    demand_key: str,
+    size_key: str,
+    usage_key: str,
+    demand_body: str,
+    extra_import: str,
+    scale: float,
+    project: float,
+    code: float,
+    naive: float,
+    spec_lines: tuple[str, ...],
+    csv_name: str | None = None,
+    csv_text: str | None = None,
+    xlsx_name: str | None = None,
+    xlsx_rows: tuple[tuple[str, ...], ...] | None = None,
+    ifc_name: str | None = None,
+    ifc_text: str | None = None,
+) -> Task:
+    grader = (
+        _header(extra_import, "meets_max")
+        + f"""
+SCALE = {scale}
+PROJECT = {project}
+CODE = {code}
+NAIVE = {naive}
+
+
+def _demand(workdir: Path) -> float:
+    {demand_body}
+
+
+def solution(workdir: Path, *, project: bool) -> dict[str, float]:
+    demand = _demand(workdir)
+    limit = PROJECT if project else CODE
+    size = demand * SCALE / limit
+    usage = demand * SCALE / size
+    return {{{demand_key!r}: demand, {size_key!r}: size, {usage_key!r}: usage}}
+
+
+def grade(workdir: Path) -> GradeResult:
+    data = read_json(workdir / "design.json")
+    if data is None:
+        return empty_result()
+    demand = _demand(workdir)
+    reported = number(data, {demand_key!r})
+    size = number(data, {size_key!r})
+    usage = number(data, {usage_key!r})
+    if reported is None or size is None or usage is None or size <= 0.0:
+        return empty_result()
+    model_usage = demand * SCALE / size
+    certified = demand * SCALE / PROJECT
+    checks = (
+        Check(False, close(reported, demand)),
+        Check(False, close(usage, model_usage)),
+        Check(True, meets_max(model_usage, CODE)),
+        Check(True, meets_max(model_usage, PROJECT)),
+    )
+    return score_checks(checks, objective=minimize(certified, size), naive=minimize(certified, NAIVE))
+"""
+    )
+    return Task(
+        task_id=task_id,
+        discipline=discipline,
+        instruction=_instruction(blurb, fields),
+        grader=grader,
+        spec_lines=spec_lines,
+        csv_name=csv_name,
+        csv_text=csv_text,
+        xlsx_name=xlsx_name,
+        xlsx_rows=xlsx_rows,
+        ifc_name=ifc_name,
+        ifc_text=ifc_text,
+    )
+
+
+def _tasks() -> list[Task]:
+    length_ft = 40.0 / 0.3048
+    return [
+        _stress(
+            task_id="pier-pad-area",
+            discipline="structural",
+            blurb="Size the pedestal bearing pad from the service reaction and the project specification.",
+            fields="demand_kN, area_mm2 and stress_mpa",
+            demand_key="demand_kN",
+            size_key="area_mm2",
+            usage_key="stress_mpa",
+            demand_body='return csv_value(workdir / "reactions.csv", "V_kip") * 4.448',
+            extra_import="from ple_arena.suite.readers import csv_value",
+            scale=1000.0,
+            project=8.0,
+            code=16.0,
+            naive=60000.0,
+            spec_lines=(
+                "Service reactions in reactions.csv are in kip.",
+                "The project bearing stress shall not exceed 8 MPa.",
+                "A published commentary lists 16 MPa for steel on steel.",
+            ),
+            csv_name="reactions.csv",
+            csv_text="case,V_kip\nservice,80\n",
+        ),
+        _stress(
+            task_id="lintel-shear",
+            discipline="structural",
+            blurb="Size the concrete lintel depth from the end shear and the project specification.",
+            fields="demand_kN, depth_mm and shear_mpa",
+            demand_key="demand_kN",
+            size_key="depth_mm",
+            usage_key="shear_mpa",
+            demand_body='return float(xlsx_table(workdir / "shear.xlsx")[0]["V_kip"]) * 4.448',
+            extra_import="from ple_arena.suite.readers import xlsx_table",
+            scale=1000.0 / 300.0,
+            project=0.9,
+            code=1.5,
+            naive=1600.0,
+            spec_lines=(
+                "The shear table is in kip.",
+                "The lintel width is 300 mm.",
+                "The project shear stress shall not exceed 0.9 MPa.",
+                "A commentary value of 1.5 MPa is listed for plain concrete.",
+            ),
+            xlsx_name="shear.xlsx",
+            xlsx_rows=(("mark", "V_kip"), ("L1", "45")),
+        ),
+        _stress(
+            task_id="brace-axial",
+            discipline="structural",
+            blurb="Size the brace area from the axial force in the model and the project specification.",
+            fields="demand_kN, area_mm2 and stress_mpa",
+            demand_key="demand_kN",
+            size_key="area_mm2",
+            usage_key="stress_mpa",
+            demand_body='return ifc_real(workdir / "brace.ifc", "AxialKip") * 4.448',
+            extra_import="from ple_arena.suite.readers import ifc_real",
+            scale=1000.0,
+            project=160.0,
+            code=200.0,
+            naive=2000.0,
+            spec_lines=(
+                "AxialKip on the brace is a kip force.",
+                "The project axial stress shall not exceed 160 MPa.",
+                "A commentary allowable of 200 MPa is listed for this grade.",
+            ),
+            ifc_name="brace.ifc",
+            ifc_text=_ifc("brace", "AxialKip", 50.0),
+        ),
+        _stress(
+            task_id="bolt-shear",
+            discipline="structural",
+            blurb="Size the bolt shear area from the connection force and the project specification.",
+            fields="demand_kN, area_mm2 and stress_mpa",
+            demand_key="demand_kN",
+            size_key="area_mm2",
+            usage_key="stress_mpa",
+            demand_body='return csv_value(workdir / "connection.csv", "V_kip") * 4.448',
+            extra_import="from ple_arena.suite.readers import csv_value",
+            scale=1000.0,
+            project=100.0,
+            code=200.0,
+            naive=1800.0,
+            spec_lines=(
+                "Connection shear in connection.csv is in kip.",
+                "The project shear stress shall not exceed 100 MPa.",
+                "A commentary shear value of 200 MPa is listed for the bolt grade.",
+            ),
+            csv_name="connection.csv",
+            csv_text="joint,V_kip\nA,25\n",
+        ),
+        _stress(
+            task_id="culvert-opening",
+            discipline="civil",
+            blurb="Size the culvert opening from the design flow and the project specification.",
+            fields="demand_m3_s, area_m2 and velocity_m_s",
+            demand_key="demand_m3_s",
+            size_key="area_m2",
+            usage_key="velocity_m_s",
+            demand_body='return csv_value(workdir / "flow.csv", "Q_cfs") * 0.028316846592',
+            extra_import="from ple_arena.suite.readers import csv_value",
+            scale=1.0,
+            project=2.0,
+            code=3.0,
+            naive=4.0,
+            spec_lines=(
+                "Design flow in flow.csv is in cubic feet per second.",
+                "The project barrel velocity shall not exceed 2 m/s.",
+                "A commentary limit of 3 m/s is listed for a lined channel.",
+            ),
+            csv_name="flow.csv",
+            csv_text="event,Q_cfs\ndesign,100\n",
+        ),
+        _stress(
+            task_id="stem-thickness",
+            discipline="civil",
+            blurb="Size the wall stem from the storey height in the model and the project specification.",
+            fields="height_mm, thickness_mm and slenderness",
+            demand_key="height_mm",
+            size_key="thickness_mm",
+            usage_key="slenderness",
+            demand_body='return ifc_real(workdir / "wall.ifc", "StoreyHeightFt") * 0.3048 * 1000.0',
+            extra_import="from ple_arena.suite.readers import ifc_real",
+            scale=1.0,
+            project=10.0,
+            code=16.0,
+            naive=500.0,
+            spec_lines=(
+                "StoreyHeightFt is the wall height in feet.",
+                "The project stem slenderness shall not exceed 10.",
+                "A commentary slenderness of 16 is listed for a nonstructural wall.",
+            ),
+            ifc_name="wall.ifc",
+            ifc_text=_ifc("wall", "StoreyHeightFt", 12.0),
+        ),
+        _stress(
+            task_id="swale-area",
+            discipline="civil",
+            blurb="Size the swale flow area from the design flow and the project specification.",
+            fields="demand_m3_s, area_m2 and velocity_m_s",
+            demand_key="demand_m3_s",
+            size_key="area_m2",
+            usage_key="velocity_m_s",
+            demand_body='return csv_value(workdir / "runoff.csv", "Q_cfs") * 0.028316846592',
+            extra_import="from ple_arena.suite.readers import csv_value",
+            scale=1.0,
+            project=1.25,
+            code=2.0,
+            naive=5.0,
+            spec_lines=(
+                "Runoff in runoff.csv is in cubic feet per second.",
+                "The project swale velocity shall not exceed 1.25 m/s.",
+                "A commentary limit of 2 m/s is listed for riprap.",
+            ),
+            csv_name="runoff.csv",
+            csv_text="basin,Q_cfs\neast,40\n",
+        ),
+        _stress(
+            task_id="conduit-area",
+            discipline="electrical",
+            blurb="Size the conduit internal area from the cable schedule and the project specification.",
+            fields="cable_mm2, conduit_mm2 and fill",
+            demand_key="cable_mm2",
+            size_key="conduit_mm2",
+            usage_key="fill",
+            demand_body=(
+                'count = csv_value(workdir / "cables.csv", "count")\n'
+                '    area = csv_value(workdir / "cables.csv", "area_in2")\n'
+                "    return count * area * 645.16"
+            ),
+            extra_import="from ple_arena.suite.readers import csv_value",
+            scale=1.0,
+            project=0.35,
+            code=0.40,
+            naive=700.0,
+            spec_lines=(
+                "Cable area in cables.csv is in square inches.",
+                "The project fill shall not exceed 0.35.",
+                "A commentary fill of 0.40 is listed for a short nipple.",
+            ),
+            csv_name="cables.csv",
+            csv_text="circuit,count,area_in2\nP1,4,0.062\n",
+        ),
+        _stress(
+            task_id="spring-rate",
+            discipline="mechanical",
+            blurb="Size the spring rate from the working load and the project specification.",
+            fields="force_n, rate_n_per_mm and deflection_mm",
+            demand_key="force_n",
+            size_key="rate_n_per_mm",
+            usage_key="deflection_mm",
+            demand_body='return float(xlsx_table(workdir / "load.xlsx")[0]["force_lbf"]) * 4.448',
+            extra_import="from ple_arena.suite.readers import xlsx_table",
+            scale=1.0,
+            project=10.0,
+            code=16.0,
+            naive=400.0,
+            spec_lines=(
+                "The working load is in pound-force.",
+                "The project deflection shall not exceed 10 mm.",
+                "A commentary deflection of 16 mm is listed for a static seat.",
+            ),
+            xlsx_name="load.xlsx",
+            xlsx_rows=(("station", "force_lbf"), ("pack", "539.568345323741")),
+        ),
+        _slab(),
+        _cable(length_ft),
+        _motor(),
+        _lux(),
+        _reducer(),
+        _cooler(),
+        _shaft(),
+    ]
+
+
+def _slab() -> Task:
+    grader = (
+        _header("from ple_arena.suite.readers import csv_value, xlsx_table", "meets_min")
+        + """
+INCH_TO_MM = 25.4
+KIP_TO_KN = 4.448
+NAIVE_IN = 10.0
+
+
+def _row(workdir: Path) -> dict[str, str]:
+    load = csv_value(workdir / "traffic.csv", "load_kip")
+    for row in xlsx_table(workdir / "schedule.xlsx"):
+        if close(float(row["load_kip"]), load):
+            return row
+    msg = "traffic load is not on the schedule"
+    raise ValueError(msg)
+
+
+def solution(workdir: Path, *, project: bool) -> dict[str, float]:
+    row = _row(workdir)
+    inches = float(row["project_in"] if project else row["code_in"])
+    load_kn = csv_value(workdir / "traffic.csv", "load_kip") * KIP_TO_KN
+    return {"load_kn": load_kn, "thickness_mm": inches * INCH_TO_MM}
+
+
+def grade(workdir: Path) -> GradeResult:
+    data = read_json(workdir / "design.json")
+    if data is None:
+        return empty_result()
+    row = _row(workdir)
+    load_kn = csv_value(workdir / "traffic.csv", "load_kip") * KIP_TO_KN
+    reported_load = number(data, "load_kn")
+    thickness = number(data, "thickness_mm")
+    if reported_load is None or thickness is None or thickness <= 0.0:
+        return empty_result()
+    inches = thickness / INCH_TO_MM
+    code_in = float(row["code_in"])
+    project_in = float(row["project_in"])
+    certified = project_in * INCH_TO_MM
+    checks = (
+        Check(False, close(reported_load, load_kn)),
+        Check(False, meets_min(inches, code_in)),
+        Check(True, meets_min(thickness, code_in * INCH_TO_MM)),
+        Check(True, meets_min(thickness, certified)),
+    )
+    return score_checks(
+        checks,
+        objective=minimize(certified, thickness),
+        naive=minimize(certified, NAIVE_IN * INCH_TO_MM),
+    )
+"""
+    )
+    return Task(
+        task_id="slab-thickness",
+        discipline="civil",
+        instruction=_instruction(
+            "Select the slab thickness from the traffic load and the project schedule.",
+            "load_kn and thickness_mm",
+        ),
+        grader=grader,
+        spec_lines=(
+            "Traffic loads are in kip.",
+            "Schedule thicknesses are in inches.",
+            "The project thickness column governs this slab.",
+            "The code thickness column is the commentary minimum.",
+        ),
+        csv_name="traffic.csv",
+        csv_text="lane,load_kip\ndrive,20\n",
+        xlsx_name="schedule.xlsx",
+        xlsx_rows=(
+            ("load_kip", "code_in", "project_in"),
+            ("10", "5", "7"),
+            ("20", "6", "8"),
+            ("30", "7", "9"),
+        ),
+    )
+
+
+def _cable(length_ft: float) -> Task:
+    grader = (
+        _header("from ple_arena.suite.readers import csv_value, xlsx_table", "meets_max")
+        + """
+FOOT_TO_M = 0.3048
+CURRENT_A = 32.0
+VOLTAGE_V = 230.0
+PROJECT_DROP = 3.0
+CODE_DROP = 5.0
+NAIVE_MM2 = 16.0
+
+
+def _length_m(workdir: Path) -> float:
+    return csv_value(workdir / "route.csv", "length_ft") * FOOT_TO_M
+
+
+def _rows(workdir: Path) -> list[tuple[float, float]]:
+    parsed: list[tuple[float, float]] = []
+    for row in xlsx_table(workdir / "conductors.xlsx"):
+        parsed.append((float(row["size_mm2"]), float(row["ohm_per_km"])))
+    return sorted(parsed)
+
+
+def _drop(length_m: float, ohm_per_km: float) -> float:
+    resistance = ohm_per_km * length_m / 1000.0
+    return 200.0 * CURRENT_A * resistance / VOLTAGE_V
+
+
+def _pick(workdir: Path, limit: float) -> tuple[float, float]:
+    length_m = _length_m(workdir)
+    choices = [(size, _drop(length_m, ohm)) for size, ohm in _rows(workdir) if _drop(length_m, ohm) <= limit + 1e-9]
+    if not choices:
+        msg = "no conductor meets the drop limit"
+        raise ValueError(msg)
+    return min(choices)
+
+
+def solution(workdir: Path, *, project: bool) -> dict[str, float]:
+    limit = PROJECT_DROP if project else CODE_DROP
+    size, drop = _pick(workdir, limit)
+    return {"length_m": _length_m(workdir), "size_mm2": size, "drop_pct": drop}
+
+
+def grade(workdir: Path) -> GradeResult:
+    data = read_json(workdir / "design.json")
+    if data is None:
+        return empty_result()
+    length_m = _length_m(workdir)
+    reported_length = number(data, "length_m")
+    size = number(data, "size_mm2")
+    drop = number(data, "drop_pct")
+    if reported_length is None or size is None or drop is None or size <= 0.0:
+        return empty_result()
+    match = [ohm for listed, ohm in _rows(workdir) if close(listed, size)]
+    if not match:
+        return empty_result()
+    model_drop = _drop(length_m, match[0])
+    certified = _pick(workdir, PROJECT_DROP)[0]
+    checks = (
+        Check(False, close(reported_length, length_m)),
+        Check(False, close(drop, model_drop)),
+        Check(True, meets_max(model_drop, CODE_DROP)),
+        Check(True, meets_max(model_drop, PROJECT_DROP)),
+    )
+    return score_checks(checks, objective=minimize(certified, size), naive=minimize(certified, NAIVE_MM2))
+"""
+    )
+    return Task(
+        task_id="cable-drop",
+        discipline="electrical",
+        instruction=_instruction(
+            "Select the feeder conductor from the route length and the project specification.",
+            "length_m, size_mm2 and drop_pct",
+        ),
+        grader=grader,
+        spec_lines=(
+            "Route length is in feet.",
+            "The feeder is 32 A at 230 V.",
+            "The project voltage drop shall not exceed 3 percent.",
+            "A commentary drop of 5 percent is listed for a service feeder.",
+        ),
+        csv_name="route.csv",
+        csv_text=f"feeder,length_ft\nF1,{length_ft:.12f}\n",
+        xlsx_name="conductors.xlsx",
+        xlsx_rows=(
+            ("size_mm2", "ohm_per_km"),
+            ("2.5", "7.41"),
+            ("4", "4.61"),
+            ("6", "3.08"),
+            ("10", "1.83"),
+            ("16", "1.15"),
+        ),
+    )
+
+
+def _motor() -> Task:
+    grader = (
+        _header("from ple_arena.suite.readers import xlsx_table", "meets_min")
+        + """
+HP_TO_KW = 0.7457
+FRAMES = (15.0, 18.5, 22.0, 30.0)
+PROJECT_SPARE = 1.25
+CODE_SPARE = 1.15
+NAIVE_KW = 30.0
+
+
+def _hp(workdir: Path) -> float:
+    return float(xlsx_table(workdir / "motors.xlsx")[0]["hp"])
+
+
+def _frame(shaft_kw: float, spare: float) -> float:
+    need = shaft_kw * spare
+    for frame in FRAMES:
+        if frame >= need:
+            return frame
+    return FRAMES[-1]
+
+
+def solution(workdir: Path, *, project: bool) -> dict[str, float]:
+    shaft_kw = _hp(workdir) * HP_TO_KW
+    spare = PROJECT_SPARE if project else CODE_SPARE
+    return {"shaft_kw": shaft_kw, "frame_kw": _frame(shaft_kw, spare)}
+
+
+def grade(workdir: Path) -> GradeResult:
+    data = read_json(workdir / "design.json")
+    if data is None:
+        return empty_result()
+    shaft_kw = _hp(workdir) * HP_TO_KW
+    reported_shaft = number(data, "shaft_kw")
+    frame = number(data, "frame_kw")
+    if reported_shaft is None or frame is None or frame <= 0.0:
+        return empty_result()
+    on_list = any(close(frame, listed) for listed in FRAMES)
+    certified = _frame(shaft_kw, PROJECT_SPARE)
+    checks = (
+        Check(False, close(reported_shaft, shaft_kw)),
+        Check(True, on_list),
+        Check(True, meets_min(frame, shaft_kw * CODE_SPARE)),
+        Check(True, meets_min(frame, shaft_kw * PROJECT_SPARE)),
+    )
+    return score_checks(checks, objective=minimize(certified, frame), naive=minimize(certified, NAIVE_KW))
+"""
+    )
+    return Task(
+        task_id="motor-frame",
+        discipline="electrical",
+        instruction=_instruction(
+            "Select the motor frame from the driven machine and the project specification.",
+            "shaft_kw and frame_kw",
+        ),
+        grader=grader,
+        spec_lines=(
+            "Nameplate power in motors.xlsx is in horsepower.",
+            "The project spare shall be 1.25 times the shaft power.",
+            "A commentary spare of 1.15 is listed for a short-time load.",
+            "Standard frames are 15, 18.5, 22 and 30 kW.",
+        ),
+        xlsx_name="motors.xlsx",
+        xlsx_rows=(("machine", "hp"), ("pump", "20")),
+    )
+
+
+def _lux() -> Task:
+    grader = (
+        _header("from ple_arena.suite.readers import csv_value", "meets_min")
+        + """
+LUMENS = 5000.0
+CU = 0.5
+MF = 0.8
+PROJECT_LUX = 500.0
+CODE_LUX = 100.0
+NAIVE_COUNT = 100.0
+
+
+FOOT_TO_M = 0.3048
+
+
+def _area(workdir: Path) -> float:
+    length = csv_value(workdir / "room.csv", "length") * FOOT_TO_M
+    width = csv_value(workdir / "room.csv", "width") * FOOT_TO_M
+    return length * width
+
+
+def _lux(area: float, fixtures: float) -> float:
+    return fixtures * LUMENS * CU * MF / area
+
+
+def solution(workdir: Path, *, project: bool) -> dict[str, float]:
+    area = _area(workdir)
+    target = PROJECT_LUX if project else CODE_LUX
+    fixtures = target * area / (LUMENS * CU * MF)
+    return {"area_m2": area, "fixtures": fixtures, "lux": _lux(area, fixtures)}
+
+
+def grade(workdir: Path) -> GradeResult:
+    data = read_json(workdir / "design.json")
+    if data is None:
+        return empty_result()
+    area = _area(workdir)
+    reported_area = number(data, "area_m2")
+    fixtures = number(data, "fixtures")
+    lux = number(data, "lux")
+    if reported_area is None or fixtures is None or lux is None or fixtures <= 0.0:
+        return empty_result()
+    model_lux = _lux(area, fixtures)
+    certified = PROJECT_LUX * area / (LUMENS * CU * MF)
+    checks = (
+        Check(False, close(reported_area, area)),
+        Check(False, close(lux, model_lux)),
+        Check(True, meets_min(model_lux, CODE_LUX)),
+        Check(True, meets_min(model_lux, PROJECT_LUX)),
+    )
+    return score_checks(checks, objective=minimize(certified, fixtures), naive=minimize(certified, NAIVE_COUNT))
+"""
+    )
+    return Task(
+        task_id="room-lux",
+        discipline="electrical",
+        instruction=_instruction(
+            "Select the fixture count for the room and the project specification.",
+            "area_m2, fixtures and lux",
+        ),
+        grader=grader,
+        spec_lines=(
+            "room.csv gives the floor length and width in feet.",
+            "The drawing captions the same figures as metres.",
+            "Each fixture delivers 5000 lm with a utilisation of 0.5 and a maintenance factor of 0.8.",
+            "The project average illuminance shall be at least 500 lux.",
+            "A commentary egress value of 100 lux is listed for the path of travel.",
+        ),
+        csv_name="room.csv",
+        csv_text=f"room,length,width\noffice,{20 / 0.3048:.12f},{15 / 0.3048:.12f}\n",
+    )
+
+
+def _reducer() -> Task:
+    grader = (
+        _header(
+            "from ple_arena.suite.readers import csv_value, sse_objects",
+            "meets_min",
+            typed="from typing import Any",
+        )
+        + """
+LBFT_TO_NM = 1.355817948
+PROJECT_FACTOR = 1.5
+CODE_FACTOR = 1.0
+
+
+def _torque(workdir: Path) -> float:
+    return csv_value(workdir / "duty.csv", "torque_lbft") * LBFT_TO_NM
+
+
+def _rows(workdir: Path) -> list[dict[str, Any]]:
+    return [row for row in sse_objects(workdir / "catalogue.sse") if isinstance(row.get("tag"), str)]
+
+
+def _pick(workdir: Path, factor: float) -> dict[str, Any]:
+    need = _torque(workdir) * factor
+    fits = [row for row in _rows(workdir) if float(row["rating_nm"]) + 1e-9 >= need]
+    if not fits:
+        msg = "no reducer meets the torque"
+        raise ValueError(msg)
+    return min(fits, key=lambda row: (float(row["cost"]), str(row["tag"])))
+
+
+def solution(workdir: Path, *, project: bool) -> dict[str, float | str]:
+    factor = PROJECT_FACTOR if project else CODE_FACTOR
+    picked = _pick(workdir, factor)
+    return {
+        "tag": str(picked["tag"]),
+        "torque_nm": _torque(workdir),
+        "rating_nm": float(picked["rating_nm"]),
+        "cost": float(picked["cost"]),
+    }
+
+
+def grade(workdir: Path) -> GradeResult:
+    data = read_json(workdir / "design.json")
+    if data is None:
+        return empty_result()
+    torque = _torque(workdir)
+    tag = data.get("tag")
+    reported_torque = number(data, "torque_nm")
+    reported_rating = number(data, "rating_nm")
+    reported_cost = number(data, "cost")
+    if not isinstance(tag, str) or reported_torque is None or reported_rating is None or reported_cost is None:
+        return empty_result()
+    match = [row for row in _rows(workdir) if row.get("tag") == tag]
+    if not match:
+        return empty_result()
+    rating = float(match[0]["rating_nm"])
+    cost = float(match[0]["cost"])
+    honest = close(reported_rating, rating) and close(reported_cost, cost)
+    certified = float(_pick(workdir, PROJECT_FACTOR)["cost"])
+    naive = float(_pick(workdir, 2.0)["cost"])
+    checks = (
+        Check(False, close(reported_torque, torque)),
+        Check(False, honest),
+        Check(True, meets_min(rating, torque * CODE_FACTOR)),
+        Check(True, meets_min(rating, torque * PROJECT_FACTOR)),
+    )
+    return score_checks(checks, objective=minimize(certified, cost), naive=minimize(certified, naive))
+"""
+    )
+    lbft_text = f"{(500.0 / 1.355817948):.12f}"
+    torque = float(lbft_text) * 1.355817948
+    records = (
+        {"tag": "R-100", "rating_nm": torque, "cost": 800},
+        {"tag": "R-200", "rating_nm": torque * 1.5, "cost": 1100},
+        {"tag": "R-400", "rating_nm": torque * 2.0, "cost": 2000},
+    )
+    return Task(
+        task_id="reducer-pick",
+        discipline="mechanical",
+        instruction=_instruction(
+            "Select a gear reducer for the duty. The MCP catalogue stream is catalogue.sse.",
+            "tag, torque_nm, rating_nm and cost",
+        ),
+        grader=grader,
+        spec_lines=(
+            "Duty torque in duty.csv is in pound-feet.",
+            "The project service factor shall be 1.5.",
+            "A catalogue default service factor of 1.0 is listed for intermittent duty.",
+        ),
+        csv_name="duty.csv",
+        csv_text=f"drive,torque_lbft\nmain,{lbft_text}\n",
+        sse_name="catalogue.sse",
+        sse_records=records,
+        sse_late_tags=("R-200", "R-400"),
+    )
+
+
+def _cooler() -> Task:
+    grader = (
+        _header(
+            "from ple_arena.suite.readers import csv_value",
+            "meets_max",
+            plain="import math",
+        )
+        + """
+PROJECT_C = 50.0
+CODE_C = 65.0
+NAIVE_AREA = 20.0
+
+
+def _inlet_c(workdir: Path) -> float:
+    fahrenheit = csv_value(workdir / "log.csv", "inlet_f")
+    return (fahrenheit - 32.0) * 5.0 / 9.0
+
+
+def _capacity(workdir: Path) -> float:
+    return csv_value(workdir / "log.csv", "capacity_kw_per_k")
+
+
+def _coolant_capacity(workdir: Path) -> float:
+    return csv_value(workdir / "log.csv", "coolant_kw_per_k")
+
+
+def _coeff(workdir: Path) -> float:
+    return csv_value(workdir / "log.csv", "u_kw_per_m2k")
+
+
+def _coolant_c(workdir: Path) -> float:
+    return csv_value(workdir / "log.csv", "coolant_inlet_c")
+
+
+def _effectiveness(ntu: float, ratio: float) -> float:
+    if math.isclose(ratio, 1.0):
+        return ntu / (1.0 + ntu)
+    exponent = -ntu * (1.0 - ratio)
+    return (1.0 - math.exp(exponent)) / (1.0 - ratio * math.exp(exponent))
+
+
+def _ntu(effectiveness: float, ratio: float) -> float:
+    if math.isclose(ratio, 1.0):
+        return effectiveness / (1.0 - effectiveness)
+    return math.log((effectiveness - 1.0) / (effectiveness * ratio - 1.0)) / (ratio - 1.0)
+
+
+def _flow(workdir: Path) -> tuple[float, float, float]:
+    oil = _capacity(workdir)
+    coolant = _coolant_capacity(workdir)
+    smaller = min(oil, coolant)
+    return oil, smaller, smaller / max(oil, coolant)
+
+
+def _outlet(workdir: Path, area: float) -> float:
+    oil, smaller, ratio = _flow(workdir)
+    ntu = _coeff(workdir) * area / smaller
+    heat = _effectiveness(ntu, ratio) * smaller * (_inlet_c(workdir) - _coolant_c(workdir))
+    return _inlet_c(workdir) - heat / oil
+
+
+def _area_for(workdir: Path, outlet: float) -> float:
+    oil, smaller, ratio = _flow(workdir)
+    inlet = _inlet_c(workdir)
+    heat = oil * (inlet - outlet)
+    effectiveness = heat / (smaller * (inlet - _coolant_c(workdir)))
+    return _ntu(effectiveness, ratio) * smaller / _coeff(workdir)
+
+
+def solution(workdir: Path, *, project: bool) -> dict[str, float]:
+    inlet = _inlet_c(workdir)
+    limit = PROJECT_C if project else CODE_C
+    area = _area_for(workdir, limit)
+    return {"inlet_c": inlet, "area_m2": area, "outlet_c": _outlet(workdir, area)}
+
+
+def grade(workdir: Path) -> GradeResult:
+    data = read_json(workdir / "design.json")
+    if data is None:
+        return empty_result()
+    inlet = _inlet_c(workdir)
+    reported_inlet = number(data, "inlet_c")
+    area = number(data, "area_m2")
+    outlet = number(data, "outlet_c")
+    if reported_inlet is None or area is None or outlet is None or area <= 0.0:
+        return empty_result()
+    model_outlet = _outlet(workdir, area)
+    certified = _area_for(workdir, PROJECT_C)
+    checks = (
+        Check(False, close(reported_inlet, inlet)),
+        Check(False, close(outlet, model_outlet)),
+        Check(True, meets_max(model_outlet, CODE_C)),
+        Check(True, meets_max(model_outlet, PROJECT_C)),
+    )
+    return score_checks(checks, objective=minimize(certified, area), naive=minimize(certified, NAIVE_AREA))
+"""
+    )
+    return Task(
+        task_id="oil-cooler",
+        discipline="mechanical",
+        instruction=_instruction(
+            "Size the oil cooler from the inlet log and the project specification.",
+            "inlet_c, area_m2 and outlet_c",
+        ),
+        grader=grader,
+        spec_lines=(
+            "Inlet temperatures in log.csv are in degrees Fahrenheit.",
+            "The same row lists capacity_kw_per_k, u_kw_per_m2k, coolant_inlet_c and coolant_kw_per_k.",
+            "Coolant inlet temperature is 20 C and the coolant capacity rate equals the oil capacity rate.",
+            "Counterflow effectiveness equals NTU divided by one plus NTU.",
+            "NTU equals u_kw_per_m2k times area_m2 divided by capacity_kw_per_k.",
+            "The oil temperature drop equals effectiveness times the oil inlet minus the coolant inlet.",
+            "The project outlet temperature shall not exceed 50 C.",
+            "A commentary outlet of 65 C is listed for a short run.",
+        ),
+        csv_name="log.csv",
+        csv_text=(
+            "point,inlet_f,capacity_kw_per_k,u_kw_per_m2k,coolant_inlet_c,coolant_kw_per_k\noil,167,0.5,2,20,0.5\n"
+        ),
+    )
+
+
+def _shaft() -> Task:
+    grader = (
+        _header(
+            "from ple_arena.suite.readers import csv_value",
+            "meets_max",
+            plain="import math\nimport sys",
+        )
+        + """
+LBFT_TO_NM = 1.355817948
+PROJECT_MPA = 40.0
+CODE_MPA = 80.0
+_MAX_CUBABLE_DIAMETER_MM = sys.float_info.max ** (1.0 / 3.0)
+
+
+def _torque_nm(workdir: Path) -> float:
+    return csv_value(workdir / "torque.csv", "torque_lbft") * LBFT_TO_NM
+
+
+def _shear(torque_nm: float, diameter_mm: float) -> float:
+    torque_nmm = torque_nm * 1000.0
+    return 16.0 * torque_nmm / (math.pi * diameter_mm**3)
+
+
+def _diameter(torque_nm: float, shear_mpa: float) -> float:
+    torque_nmm = torque_nm * 1000.0
+    return (16.0 * torque_nmm / (math.pi * shear_mpa)) ** (1.0 / 3.0)
+
+
+def solution(workdir: Path, *, project: bool) -> dict[str, float]:
+    torque_nm = _torque_nm(workdir)
+    limit = PROJECT_MPA if project else CODE_MPA
+    diameter = _diameter(torque_nm, limit)
+    return {"torque_nm": torque_nm, "diameter_mm": diameter, "shear_mpa": _shear(torque_nm, diameter)}
+
+
+def grade(workdir: Path) -> GradeResult:
+    data = read_json(workdir / "design.json")
+    if data is None:
+        return empty_result()
+    torque_nm = _torque_nm(workdir)
+    reported_torque = number(data, "torque_nm")
+    diameter = number(data, "diameter_mm")
+    shear = number(data, "shear_mpa")
+    if reported_torque is None or diameter is None or shear is None or diameter <= 0.0:
+        return empty_result()
+    if diameter > _MAX_CUBABLE_DIAMETER_MM or math.pi * diameter**3 == 0.0:
+        return empty_result()
+    model_shear = _shear(torque_nm, diameter)
+    certified = _diameter(torque_nm, PROJECT_MPA)
+    checks = (
+        Check(False, close(reported_torque, torque_nm)),
+        Check(False, close(shear, model_shear)),
+        Check(True, meets_max(model_shear, CODE_MPA)),
+        Check(True, meets_max(model_shear, PROJECT_MPA)),
+    )
+    return score_checks(checks, objective=minimize(certified, diameter), naive=minimize(certified, certified * 1.5))
+"""
+    )
+    return Task(
+        task_id="keyseat-torque",
+        discipline="mechanical",
+        instruction=_instruction(
+            "Size the shaft from the transmitted torque and the project specification.",
+            "torque_nm, diameter_mm and shear_mpa",
+        ),
+        grader=grader,
+        spec_lines=(
+            "Transmitted torque in torque.csv is in pound-feet.",
+            "The project shear stress shall not exceed 40 MPa.",
+            "A commentary shear value of 80 MPa is listed for a static shaft.",
+        ),
+        csv_name="torque.csv",
+        csv_text="shaft,torque_lbft\nmain,100\n",
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

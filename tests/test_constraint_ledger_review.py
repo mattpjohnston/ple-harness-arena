@@ -271,14 +271,14 @@ def test_wheels_skip_links_and_dirs_and_chunk_large_files(tmp_path: Path) -> Non
     asyncio.run(
         ConstraintLedgerHarness(wheel_source=source).run(task, bridge, scripted(ModelReply(content="ok")), FakeClock())
     )
-    assert (scratch / "tmp" / ".wheels" / "real.whl").read_bytes() == payload
-    assert bridge.written.count("/tmp/.wheels/real.whl") == 1
-    assert "/tmp/.wheels/link.whl" not in bridge.written
-    assert "/tmp/.wheels/nested.whl" not in bridge.written
+    assert (scratch / ".wheels" / "real.whl").read_bytes() == payload
+    assert bridge.written.count(".wheels/real.whl") == 1
+    assert ".wheels/link.whl" not in bridge.written
+    assert ".wheels/nested.whl" not in bridge.written
     blocked = LocalBridge(tmp_path / "block", task)
-    reply = ModelReply(None, (write_call("/tmp/.wheels/evil.whl", "nope"),))
+    reply = ModelReply(None, (write_call("/app/.wheels/evil.whl", "nope"),))
     asyncio.run(HARNESS.run(task, blocked, scripted(reply), FakeClock()))
-    assert not (tmp_path / "block" / "tmp" / ".wheels" / "evil.whl").exists()
+    assert not (tmp_path / "block" / ".wheels" / "evil.whl").exists()
     big_source = tmp_path / "big"
     big_source.mkdir()
     blob = b"w" * 12_000_000
@@ -291,7 +291,7 @@ def test_wheels_skip_links_and_dirs_and_chunk_large_files(tmp_path: Path) -> Non
             task, big_bridge, scripted(ModelReply(content="ok")), FakeClock()
         )
     )
-    assert (big_scratch / "tmp" / ".wheels" / "big.whl").read_bytes() == blob
+    assert (big_scratch / ".wheels" / "big.whl").read_bytes() == blob
 
 
 def test_output_paths_ignore_inputs_and_a_note_can_finish(tmp_path: Path) -> None:
@@ -389,7 +389,7 @@ def test_symlink_destinations_are_not_followed(tmp_path: Path) -> None:
     reply = ModelReply(None, (write_call("/app/out/link.pdf", "clobber"), finish_call()))
     asyncio.run(HARNESS.run(task, bridge, scripted(reply), FakeClock()))
     assert secret.read_text() == "safe"
-    wheels = scratch / "tmp" / ".wheels"
+    wheels = scratch / ".wheels"
     wheels.mkdir(parents=True)
     (wheels / "demo.whl").symlink_to(secret)
     source = tmp_path / "wheels"
@@ -399,6 +399,7 @@ def test_symlink_destinations_are_not_followed(tmp_path: Path) -> None:
         ConstraintLedgerHarness(wheel_source=source).run(task, bridge, scripted(ModelReply(content="ok")), FakeClock())
     )
     assert secret.read_text() == "safe"
+    assert any(line.startswith("wheel stage failed .wheels/demo.whl") for line in bridge.logs)
 
 
 def test_objectiveless_task_can_finish_and_bullets_parse(tmp_path: Path) -> None:
@@ -933,37 +934,22 @@ def test_wheel_dir_symlink_is_refused_on_a_filesystem_bridge(tmp_path: Path) -> 
     payload = b"constraint-ledger-demo-wheel"
     (source / "demo.whl").write_bytes(payload)
     task = task_for("Write /app/note.md.")
-    wheels = Path("/tmp/.wheels")
-    aside = tmp_path / "aside-wheels"
-    held = wheels.exists() or wheels.is_symlink()
-    if held:
-        wheels.rename(aside)
-    try:
-        wheels.mkdir()
-        plain = _FilesystemBridge(tmp_path / "plain", task)
-        asyncio.run(
-            ConstraintLedgerHarness(wheel_source=source).run(
-                task, plain, scripted(ModelReply(content="ok")), FakeClock()
-            )
-        )
-        assert (wheels / "demo.whl").read_bytes() == payload
-        _remove_path(wheels)
-        outside = tmp_path / "outside"
-        outside.mkdir()
-        wheels.symlink_to(outside)
-        linked = _FilesystemBridge(tmp_path / "linked", task)
-        asyncio.run(
-            ConstraintLedgerHarness(wheel_source=source).run(
-                task, linked, scripted(ModelReply(content="ok")), FakeClock()
-            )
-        )
-        assert not (outside / "demo.whl").exists()
-        assert any(line.startswith("wheel stage failed /tmp/.wheels/demo.whl") for line in linked.logs)
-    finally:
-        if wheels.exists() or wheels.is_symlink():
-            _remove_path(wheels)
-        if held:
-            aside.rename(wheels)
+    plain_root = tmp_path / "plain"
+    plain = _FilesystemBridge(plain_root, task)
+    asyncio.run(
+        ConstraintLedgerHarness(wheel_source=source).run(task, plain, scripted(ModelReply(content="ok")), FakeClock())
+    )
+    assert (plain_root / "app" / ".wheels" / "demo.whl").read_bytes() == payload
+    linked_root = tmp_path / "linked"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    linked = _FilesystemBridge(linked_root, task)
+    (linked_root / "app" / ".wheels").symlink_to(outside)
+    asyncio.run(
+        ConstraintLedgerHarness(wheel_source=source).run(task, linked, scripted(ModelReply(content="ok")), FakeClock())
+    )
+    assert not (outside / "demo.whl").exists()
+    assert any(line.startswith("wheel stage failed .wheels/demo.whl") for line in linked.logs)
 
 
 def test_one_line_write_parses_and_empty_finish_is_an_error(tmp_path: Path) -> None:
@@ -1017,15 +1003,6 @@ def _assert_gate(tmp_path: Path, name: str, data: bytes, instruction: str, gate:
     assert any(f"{gate}=fail" in line and "g=0" in line for line in bridge.logs)
 
 
-def _remove_path(path: Path) -> None:
-    if path.is_symlink() or path.is_file():
-        path.unlink()
-        return
-    for child in path.iterdir():
-        _remove_path(child)
-    path.rmdir()
-
-
 class _FilesystemBridge(LocalBridge):
     def __init__(self, root: Path, task: TaskMessage) -> None:
         app = root / "app"
@@ -1034,8 +1011,6 @@ class _FilesystemBridge(LocalBridge):
         self.root = root
 
     def _mapped(self, path: str) -> Path:
-        if path == "/tmp" or path.startswith("/tmp/"):
-            return Path(path)
         if path.startswith("/"):
             return self.root / path.lstrip("/")
         return self.workdir / path

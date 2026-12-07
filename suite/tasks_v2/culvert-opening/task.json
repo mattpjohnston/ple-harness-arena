@@ -1,0 +1,15 @@
+{
+  "id": "culvert-opening",
+  "discipline": "civil",
+  "instruction": "Size the culvert opening from the design flow and the project specification. The workspace holds the project documents. Write /app/design.json with demand_m3_s, area_m2 and velocity_m_s.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "design.json"
+  ],
+  "grading": "design"
+}

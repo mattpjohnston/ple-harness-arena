@@ -1,0 +1,15 @@
+{
+  "id": "brace-axial",
+  "discipline": "structural",
+  "instruction": "Size the brace area from the axial force in the model and the project specification. The workspace holds the project documents. Write /app/design.json with demand_kN, area_mm2 and stress_mpa.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "design.json"
+  ],
+  "grading": "design"
+}
