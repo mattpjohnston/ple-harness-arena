@@ -8,6 +8,7 @@ license = "Apache-2.0"
 dependencies = []
 
 [dependency-groups]
+constraint_ledger = ["sympy"]
 dev = [
     "openpyxl>=3.1.5",
     "pytest>=8",
@@ -24,6 +25,7 @@ grok_hybrid = [
     "pypdf>=5",
     "sympy>=1.13",
 ]
+ledger_adaptive = ["sympy>=1.13"]
 ledger_verified = ["sympy>=1.12"]
 
 [build-system]

@@ -394,6 +394,9 @@ version = "0.1.0"
 source = { editable = "." }
 
 [package.dev-dependencies]
+constraint-ledger = [
+    { name = "sympy" },
+]
 dev = [
     { name = "openpyxl" },
     { name = "pytest" },
@@ -410,6 +413,9 @@ grok-hybrid = [
     { name = "pypdf" },
     { name = "sympy" },
 ]
+ledger-adaptive = [
+    { name = "sympy" },
+]
 ledger-verified = [
     { name = "sympy" },
 ]
@@ -417,6 +423,7 @@ ledger-verified = [
 [package.metadata]
 
 [package.metadata.requires-dev]
+constraint-ledger = [{ name = "sympy" }]
 dev = [
     { name = "openpyxl", specifier = ">=3.1.5" },
     { name = "pytest", specifier = ">=8" },
@@ -433,6 +440,7 @@ grok-hybrid = [
     { name = "pypdf", specifier = ">=5" },
     { name = "sympy", specifier = ">=1.13" },
 ]
+ledger-adaptive = [{ name = "sympy", specifier = ">=1.13" }]
 ledger-verified = [{ name = "sympy", specifier = ">=1.12" }]
 
 [[package]]
