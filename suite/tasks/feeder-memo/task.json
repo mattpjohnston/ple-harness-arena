@@ -1,0 +1,13 @@
+{
+  "id": "feeder-memo",
+  "discipline": "electrical",
+  "instruction": "Write a short cable-sizing memo as a Word document. The feeder is three-phase, 75 kW, 400 V line to line, power factor 0.9, and 55 m of copper with resistivity 1.724e-8 ohm metres. Hold the voltage drop to 2.5 percent of 400 V. Line current is power divided by the square root of 3, the voltage and the power factor. Area comes from the drop equation, square root of 3 times current times resistivity times length, divided by the allowed drop. State the line current in amperes and the minimum copper area in mm2. Write /app/memo.docx.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": ["memo.docx"],
+  "grading": "checks"
+}

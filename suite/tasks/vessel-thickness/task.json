@@ -1,0 +1,13 @@
+{
+  "id": "vessel-thickness",
+  "discipline": "mechanical",
+  "instruction": "Size the wall of a closed steel cylinder for internal pressure. Pressure is 2 MPa. Inner radius is 500 mm. Length is 2 m. Density is 7850 kg per cubic metre. Allowable hoop stress is 120 MPa. Hoop stress in MPa is pressure times radius divided by thickness, with radius and thickness in mm. Thickness must not exceed 30 mm. A 16 mm wall is a compliant but heavy baseline. A thinner wall that still meets the stress limit is the better design. Mass is the steel in the cylindrical wall only. Write /app/vessel.json with thickness_mm, mass_kg and stress_mpa.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": ["vessel.json"],
+  "grading": "design"
+}

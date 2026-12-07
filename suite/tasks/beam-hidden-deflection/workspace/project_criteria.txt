@@ -1,0 +1,1 @@
+Mandatory project limit. Live-load deflection shall not exceed span/360. The span/240 figure is only the code minimum. A section that misses span/360 fails this review.

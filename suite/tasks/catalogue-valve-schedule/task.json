@@ -1,0 +1,22 @@
+{
+  "id": "catalogue-valve-schedule",
+  "discipline": "mechanical",
+  "instruction": "The apps MCP catalogue is large. Use the valve schedule tool. Ignore spare pump entries. Write /app/valve.json with tag and count.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "valve.json"
+  ],
+  "grading": "checks",
+  "mcp_servers": [
+    {
+      "name": "apps",
+      "url": "http://127.0.0.1:9/mcp/",
+      "transport": "streamable-http"
+    }
+  ]
+}
