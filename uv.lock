@@ -208,6 +208,9 @@ version = "0.1.0"
 source = { editable = "." }
 
 [package.dev-dependencies]
+constraint-ledger = [
+    { name = "sympy" },
+]
 dev = [
     { name = "pytest" },
     { name = "ruff" },
@@ -224,6 +227,7 @@ grok-hybrid = [
 [package.metadata]
 
 [package.metadata.requires-dev]
+constraint-ledger = [{ name = "sympy" }]
 dev = [
     { name = "pytest", specifier = ">=8" },
     { name = "ruff", specifier = ">=0.8" },
