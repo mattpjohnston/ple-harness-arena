@@ -223,6 +223,9 @@ grok-hybrid = [
     { name = "pypdf" },
     { name = "sympy" },
 ]
+ledger-adaptive = [
+    { name = "sympy" },
+]
 
 [package.metadata]
 
@@ -240,6 +243,7 @@ grok-hybrid = [
     { name = "pypdf", specifier = ">=5" },
     { name = "sympy", specifier = ">=1.13" },
 ]
+ledger-adaptive = [{ name = "sympy", specifier = ">=1.13" }]
 
 [[package]]
 name = "pluggy"

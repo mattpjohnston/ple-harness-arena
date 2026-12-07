@@ -17,6 +17,7 @@ grok_hybrid = [
     "pypdf>=5",
     "sympy>=1.13",
 ]
+ledger_adaptive = ["sympy>=1.13"]
 
 [build-system]
 requires = ["hatchling"]
