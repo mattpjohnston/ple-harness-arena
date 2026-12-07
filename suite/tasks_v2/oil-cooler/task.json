@@ -1,0 +1,15 @@
+{
+  "id": "oil-cooler",
+  "discipline": "mechanical",
+  "instruction": "Size the oil cooler from the inlet log and the project specification. The workspace holds the project documents. Write /app/design.json with inlet_c, area_m2 and outlet_c.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "design.json"
+  ],
+  "grading": "design"
+}

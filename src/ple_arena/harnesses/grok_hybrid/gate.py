@@ -36,15 +36,18 @@ from ple_arena.harnesses.grok_hybrid.ple_diag.stability import (
 )
 from ple_arena.harnesses.grok_hybrid.ple_diag.units import check_units_data
 from ple_arena.harnesses.grok_hybrid.runtime import (
+    DIAGNOSTIC_STOP_MARGIN_SEC,
     PROTOCOL_READ_LIMIT,
     out_of_time,
     report_usage,
     task_shell,
     write_chunked,
 )
+from ple_arena.harnesses.grok_hybrid.toolbelt import _forbidden, missing_solver_module, stage_named_packages
+from ple_arena.harnesses.grok_hybrid.verify import Verification, verify_bytes
 from ple_arena.interface import Bridge, Clock, ModelClient, ModelReply, Outcome, TaskMessage, ToolCall
 
-_STOP_MARGIN_SEC = 90.0
+_STOP_MARGIN_SEC = DIAGNOSTIC_STOP_MARGIN_SEC
 _MAX_TURNS = 24
 _READ_CAP = 12_000
 _AUTO_RENDER_SUFFIXES: frozenset[str] = frozenset({".json", ".docx", ".xlsx"})
@@ -528,9 +531,45 @@ async def _evaluate_check(bridge: Bridge, spec: CheckSpec, trusted: TrustedLimit
 
 def _deliverable_report(path: str, raw: bytes) -> Report:
     suffix = Path(path).suffix.lower()
-    if len(raw) >= PROTOCOL_READ_LIMIT and _capped_magic(suffix, raw):
+    if len(raw) >= PROTOCOL_READ_LIMIT and (_capped_magic(suffix, raw) or _capped_text(suffix, raw)):
         return Report.from_findings((Finding("open", True, "read_file capped the file"),))
+    if suffix == ".xlsx":
+        draft = draft_bytes(suffix)
+        if draft is not None and raw == draft:
+            return check_deliverable_bytes(suffix, raw)
+        return _from_verification(verify_bytes("xlsx", raw))
     return check_deliverable_bytes(suffix, raw)
+
+
+def _capped_text(suffix: str, raw: bytes) -> bool:
+    if suffix not in {".json", ".csv", ".md", ".txt"}:
+        return False
+    try:
+        text = _decode_capped(raw).strip()
+    except UnicodeError:
+        return False
+    if not text:
+        return False
+    return not _capped_draft(suffix, text)
+
+
+def _capped_draft(suffix: str, text: str) -> bool:
+    if suffix in {".md", ".txt"}:
+        return text.lstrip("#").strip().lower() == "draft pending diagnostic review."
+    if suffix == ".json":
+        return text == '{"status":"draft"}'
+    if suffix == ".csv":
+        return text.replace(" ", "") in {"item,value\npending,0", "item,value\r\npending,0"}
+    return False
+
+
+def _decode_capped(raw: bytes) -> str:
+    end = len(raw)
+    while end > 0 and raw[end - 1] & 0xC0 == 0x80:
+        end -= 1
+    if end > 0 and raw[end - 1] >= 0xC0:
+        end -= 1
+    return raw[:end].decode("utf-8")
 
 
 def _capped_magic(suffix: str, raw: bytes) -> bool:
@@ -541,6 +580,10 @@ def _capped_magic(suffix: str, raw: bytes) -> bool:
     if suffix == ".ifc":
         return raw.startswith(b"ISO-10303-21")
     return False
+
+
+def _from_verification(result: Verification) -> Report:
+    return Report.from_findings((Finding("open", result.ok, result.detail),))
 
 
 def _decode_json(path: str, raw: bytes) -> object:
@@ -761,6 +804,17 @@ async def _read_tool(bridge: Bridge, task: TaskMessage, call: ToolCall) -> str:
     return text
 
 
+def _command_timeout(clock: Clock, task: TaskMessage) -> int | None:
+    cap = task.limits.exec_timeout_sec
+    left = clock.remaining()
+    if left is None:
+        return cap
+    usable = int(left - _STOP_MARGIN_SEC)
+    if usable < 1:
+        return None
+    return min(cap, usable)
+
+
 async def _exec_tool(
     bridge: Bridge,
     task: TaskMessage,
@@ -771,7 +825,21 @@ async def _exec_tool(
     command = _object_args(call).get("command")
     if not isinstance(command, str) or not command.strip():
         return "exec needs a command"
-    result = await bridge.exec(task_shell(command), timeout_sec=task.limits.exec_timeout_sec)
+    timeout = _command_timeout(clock, task)
+    if timeout is None:
+        return "Time left is below the stop margin."
+    result = await bridge.exec(task_shell(command), timeout_sec=timeout)
+    missing = missing_solver_module(result.output)
+    if (
+        result.exit_code != 0
+        and missing
+        and not _forbidden(task.instruction, missing)
+        and await stage_named_packages(bridge, task, clock, (missing,))
+    ):
+        timeout = _command_timeout(clock, task)
+        if timeout is None:
+            return "Time left is below the stop margin."
+        result = await bridge.exec(task_shell(command), timeout_sec=timeout)
     if not cancelled(clock):
         await capture_existing(bridge, checkpoint)
     body = result.output

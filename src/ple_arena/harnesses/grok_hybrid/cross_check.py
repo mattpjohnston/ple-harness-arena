@@ -11,7 +11,7 @@ import shlex
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ple_arena.harnesses.grok_hybrid.checkpoint import (
     BaselineCheckpoint,
@@ -26,7 +26,7 @@ from ple_arena.harnesses.grok_hybrid.cross_units import (
     same_dimension,
 )
 from ple_arena.harnesses.grok_hybrid.heartbeat import cancelled, complete_with_heartbeat
-from ple_arena.harnesses.grok_hybrid.plan import has_diagnostics
+from ple_arena.harnesses.grok_hybrid.plan import has_diagnostics, mention_role
 from ple_arena.harnesses.grok_hybrid.runtime import out_of_time, report_usage, task_shell, write_chunked
 from ple_arena.interface import Bridge, Clock, ModelClient, Outcome, TaskMessage
 
@@ -133,6 +133,11 @@ async def run_cross_check(
 ) -> Outcome:
     tol_rel, tol_abs = _validate_tolerances(tolerance_rel, tolerance_abs)
     paths = deliverable_paths(task.instruction, task.workdir)
+    if any(Path(path).suffix.lower() not in _RENDER_SUFFIXES for path in paths):
+        return Outcome(
+            final_message="Cross-check cannot build one of the requested deliverables.",
+            error="unsupported deliverable",
+        )
     checkpoint = BaselineCheckpoint(tuple(paths), baseline_deadline(clock, task.limits.agent_timeout_sec))
     if cancelled(clock):
         return Outcome(final_message="Cancelled. Files already written were left in place.")
@@ -153,7 +158,11 @@ async def run_cross_check(
     if cancelled(clock):
         return Outcome(final_message="Cancelled. Files already written were left in place.")
     rendered = {path: _render(path, verdicts) for path in paths}
-    await _write(bridge, paths, rendered, task.limits.max_write_bytes, checkpoint=checkpoint, clock=clock)
+    if not await _write(bridge, paths, rendered, task.limits.max_write_bytes, checkpoint=checkpoint, clock=clock):
+        return Outcome(
+            final_message="Could not update a deliverable after the cross-check.",
+            error="write failed",
+        )
     return Outcome(final_message=_final_message(paths, verdicts, stopped=stopped))
 
 
@@ -164,8 +173,7 @@ def deliverable_paths(instruction: str, workdir: str) -> list[str]:
         if marked:
             found.extend(_PATH.findall(marked.group(1)))
     if not found:
-        for match in _PATH.findall(instruction):
-            found.append(match)
+        found.extend(_write_targets(instruction))
     found = [path for path in found if ".." not in Path(path).parts]
     if not found:
         root = workdir.rstrip("/") or "/app"
@@ -175,6 +183,23 @@ def deliverable_paths(instruction: str, workdir: str) -> list[str]:
         if path not in unique:
             unique.append(path)
     return unique
+
+
+def _write_targets(instruction: str) -> list[str]:
+    found: list[str] = []
+    role: Literal["input", "output"] | None = None
+    saw_output = False
+    cursor = 0
+    for match in _PATH.finditer(instruction):
+        role, saw_output = mention_role(
+            instruction[cursor : match.start()],
+            saw_output=saw_output,
+            current=role,
+        )
+        cursor = match.end()
+        if role == "output":
+            found.append(match.group(1))
+    return found
 
 
 def parse_proposals(text: str) -> list[Proposal]:
@@ -696,11 +721,13 @@ async def _write(
 ) -> bool:
     if clock is not None and cancelled(clock):
         return False
-    wrote = False
+    ok = True
     for path in paths:
         data = bodies[path].encode()
         if checkpoint is None:
-            wrote = await write_chunked(bridge, path, data, limit) or wrote
+            wrote = await write_chunked(bridge, path, data, limit)
         else:
-            wrote = await write_guarded(bridge, checkpoint, path, data, limit) or wrote
-    return wrote
+            wrote = await write_guarded(bridge, checkpoint, path, data, limit)
+        if not wrote:
+            ok = False
+    return ok
