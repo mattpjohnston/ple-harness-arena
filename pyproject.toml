@@ -18,6 +18,7 @@ grok_hybrid = [
     "sympy>=1.13",
 ]
 ledger_adaptive = ["sympy>=1.13"]
+ledger_voi = ["sympy"]
 
 [build-system]
 requires = ["hatchling"]

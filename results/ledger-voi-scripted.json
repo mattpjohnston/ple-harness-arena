@@ -1,0 +1,19 @@
+{
+  "run_id": "2026-11-28T1626Z-ledger_voi-scripted",
+  "harness": "ledger_voi",
+  "commit": "b103df0537b8b97251f4c288f927dfa6cfa23df9",
+  "model": "scripted",
+  "tasks": [
+    {
+      "id": "ledger-voi-checkpoint",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.0,
+      "first_valid_deliverable_sec": 0.0,
+      "input_tokens": 310,
+      "output_tokens": 80,
+      "error": null
+    }
+  ],
+  "mean_score": 1.0
+}
