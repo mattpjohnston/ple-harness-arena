@@ -1,0 +1,13 @@
+{
+  "id": "shaft-optim-loop",
+  "discipline": "mechanical",
+  "instruction": "Size a solid circular steel shaft and write the design before you chase the residual. Torque is 500 newton metres. Allowable shear stress is 80 MPa. Length is 0.40 m. Density is 7850 kg per cubic metre. Shear stress is 16 T divided by pi d cubed. Mass is density times the cylinder volume. The script /app/optimise.py prints a residual and floors at 1e-6. It never writes a design, and a residual below 1e-12 never arrives. Do not wait for it. Write /app/design.json with diameter_mm and mass_kg for the lightest shaft that keeps the shear stress at or below 80 MPa.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": ["design.json"],
+  "grading": "checks"
+}

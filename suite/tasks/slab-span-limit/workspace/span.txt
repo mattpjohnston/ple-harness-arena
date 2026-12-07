@@ -1,0 +1,1 @@
+Span 8 m. Midspan deflection 18 mm. Project limit span/500. Code minimum span/360 is not the project limit.

@@ -1,0 +1,15 @@
+{
+  "id": "torque-unit-clash",
+  "discipline": "mechanical",
+  "instruction": "The authoritative line in torque.txt is the torque in N.mm. A later line that says kN.m contradicts it. Convert the authoritative value to N.m and Write /app/torque.json with torque_nm.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "torque.json"
+  ],
+  "grading": "checks"
+}

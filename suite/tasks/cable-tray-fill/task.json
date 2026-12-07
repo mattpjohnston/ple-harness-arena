@@ -1,0 +1,15 @@
+{
+  "id": "cable-tray-fill",
+  "discipline": "electrical",
+  "instruction": "Three power cables of 120 mm2 each sit in a tray of 1000 mm2. The spare 200 mm2 noted in tray.txt is not installed. The fill limit is 0.40. Write /app/tray.json with fill and within_0_40. within_0_40 is true only when fill is at or below 0.40.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "tray.json"
+  ],
+  "grading": "checks"
+}

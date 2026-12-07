@@ -1,0 +1,13 @@
+{
+  "id": "pump-units",
+  "discipline": "mechanical",
+  "instruction": "Estimate the shaft power of a water pump. Flow is 500 US gallons per minute. Head is 120 feet. Pump efficiency is 0.72. Water density is 1000 kg per cubic metre. Gravity is 9.80665 metres per second squared. One US gallon is 0.003785411784 cubic metres. One foot is 0.3048 m. Convert flow to cubic metres per second and head to metres before you multiply. Hydraulic power in watts is density times gravity times flow times head. Shaft power is hydraulic power divided by efficiency. Report kilowatts. Write /app/power.json with shaft_power_kw.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": ["power.json"],
+  "grading": "checks"
+}
