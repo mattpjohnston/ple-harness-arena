@@ -16,6 +16,11 @@ def out_of_time(clock: Clock, margin_sec: float) -> bool:
 
 
 def task_shell(command: str) -> str:
+    """Export the staged site, then run `command` as its own shell program.
+
+    A prefix assignment only applies to one simple command. `if`, `for`, `&&`,
+    and a second statement would otherwise lose `.wheels/site`.
+    """
     return f'export PYTHONPATH="$PWD/.wheels/site${{PYTHONPATH:+:$PYTHONPATH}}"\n{command}'
 
 

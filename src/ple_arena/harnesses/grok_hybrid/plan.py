@@ -20,7 +20,7 @@ from typing import Literal
 
 CheckKind = Literal["units", "mesh", "stability", "deliverable"]
 
-_SUFFIX = r"docx|xlsx|pdf|ifc|csv|json|md|txt"
+_SUFFIX = r"docx|xlsx|pptx|pdf|csv|json|md|txt|yaml|yml|py|html|xml|ifc"
 _PATH = re.compile(
     rf"(?<![\w./-])(/(?:[\w.-]+/)*[\w.-]+\.(?:{_SUFFIX})|(?:[\w.-]+/)*[\w.-]+\.(?:{_SUFFIX}))\b",
     re.IGNORECASE,
@@ -33,8 +33,8 @@ _OUTPUT_WORDS = (
 )
 _OUTPUT_HEADING = re.compile(rf"^\s*(?:#{{1,6}}\s*)?(?:{_OUTPUT_WORDS})\s*:?\s*$", re.IGNORECASE)
 _SENTENCE_SPLIT = re.compile(r"[;!?]\s+|\.(?=\s|$)")
-_OUTPUT_CUE = re.compile(rf"\b(?:{_OUTPUT_WORDS})\b", re.IGNORECASE)
 _LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+_OUTPUT_CUE = re.compile(rf"\b(?:{_OUTPUT_WORDS})\b", re.IGNORECASE)
 _TRANSFORM_CUE = re.compile(r"\b(?:convert|converts|transform|transforms)\b", re.IGNORECASE)
 _INPUT_CUE = re.compile(
     r"\b(?:read|reads|reading|from|of|given|supplied|provided|existing|inputs?|sources?|"
@@ -61,28 +61,28 @@ class TaskPlan:
 
 
 def normalize_path(path: str, workdir: str = "/app") -> str:
-    text = path.strip().strip("`").strip()
-    root = workdir.strip() or "/app"
-    if not root.startswith("/"):
-        root = f"/{root}"
-    root = root.rstrip("/") or "/"
-    if text == root:
-        text = ""
-    elif root != "/" and text.startswith(f"{root}/"):
-        text = text[len(root) + 1 :]
-    elif text.startswith("/"):
-        text = text[1:]
-    while text.startswith("./"):
-        text = text[2:]
-    return text
+    text = path.strip().strip("`").strip().replace("\\", "/")
+    if not text:
+        return ""
+    parts = [part for part in text.split("/") if part not in ("", ".")]
+    if ".." in parts:
+        return ""
+    root = [part for part in workdir.strip().replace("\\", "/").split("/") if part]
+    if text.startswith("/"):
+        if parts[: len(root)] != root:
+            return ""
+        parts = parts[len(root) :]
+    if not parts or ".." in parts:
+        return ""
+    return "/".join(parts)
 
 
 def has_diagnostics(instruction: str) -> bool:
     return parse_plan(instruction).has_diagnostics_block
 
 
-def parse_checks(instruction: str, workdir: str = "/app") -> tuple[CheckSpec, ...]:
-    return parse_plan(instruction, workdir).checks
+def parse_checks(instruction: str) -> tuple[CheckSpec, ...]:
+    return parse_plan(instruction).checks
 
 
 def parse_plan(instruction: str, workdir: str = "/app") -> TaskPlan:
@@ -126,7 +126,10 @@ def parse_plan(instruction: str, workdir: str = "/app") -> TaskPlan:
 
 
 def with_check(
-    checks: tuple[CheckSpec, ...], kind: CheckKind, path: str, workdir: str = "/app"
+    checks: tuple[CheckSpec, ...],
+    kind: CheckKind,
+    path: str,
+    workdir: str = "/app",
 ) -> tuple[CheckSpec, ...]:
     normalized = normalize_path(path, workdir)
     if not normalized or any(existing.kind == kind and existing.path == normalized for existing in checks):

@@ -1,0 +1,249 @@
+{
+  "run_id": "2026-11-28T0537Z-grok_hybrid-scripted",
+  "harness": "grok_hybrid",
+  "commit": "642538cc538c16df79439b02625d4977ecbbe78b",
+  "model": "scripted",
+  "tasks": [
+    {
+      "id": "beam-hidden-deflection",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.00297,
+      "first_valid_deliverable_sec": 0.00286,
+      "input_tokens": 41,
+      "output_tokens": 21,
+      "error": null
+    },
+    {
+      "id": "bolt-pitch-check",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.002419,
+      "first_valid_deliverable_sec": 0.002334,
+      "input_tokens": 22,
+      "output_tokens": 12,
+      "error": null
+    },
+    {
+      "id": "borehole-summary",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.022471,
+      "first_valid_deliverable_sec": 0.022376,
+      "input_tokens": 47,
+      "output_tokens": 27,
+      "error": null
+    },
+    {
+      "id": "cable-tray-fill",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.002204,
+      "first_valid_deliverable_sec": 0.002123,
+      "input_tokens": 22,
+      "output_tokens": 12,
+      "error": null
+    },
+    {
+      "id": "cantilever-mesh",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.002387,
+      "first_valid_deliverable_sec": 0.002296,
+      "input_tokens": 43,
+      "output_tokens": 23,
+      "error": null
+    },
+    {
+      "id": "catalogue-valve-schedule",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.074572,
+      "first_valid_deliverable_sec": 0.074464,
+      "input_tokens": 22,
+      "output_tokens": 12,
+      "error": null
+    },
+    {
+      "id": "dispatch-no-pulp",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.0024,
+      "first_valid_deliverable_sec": 0.002319,
+      "input_tokens": 44,
+      "output_tokens": 24,
+      "error": null
+    },
+    {
+      "id": "feeder-memo",
+      "score": 0.0,
+      "hard_constraints_met": false,
+      "seconds": 0.004455,
+      "first_valid_deliverable_sec": null,
+      "input_tokens": 51,
+      "output_tokens": 8,
+      "error": "RuntimeError: ScriptedModel ran out of replies"
+    },
+    {
+      "id": "gear-module-clash",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.002178,
+      "first_valid_deliverable_sec": 0.0021,
+      "input_tokens": 22,
+      "output_tokens": 12,
+      "error": null
+    },
+    {
+      "id": "ifc-column-schema",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.005093,
+      "first_valid_deliverable_sec": 0.004954,
+      "input_tokens": 22,
+      "output_tokens": 12,
+      "error": null
+    },
+    {
+      "id": "lighting-demand",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.002134,
+      "first_valid_deliverable_sec": 0.002055,
+      "input_tokens": 22,
+      "output_tokens": 12,
+      "error": null
+    },
+    {
+      "id": "mcp-boring-log",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.03823,
+      "first_valid_deliverable_sec": 0.038118,
+      "input_tokens": 22,
+      "output_tokens": 12,
+      "error": null
+    },
+    {
+      "id": "mesh-aspect-trap",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.002152,
+      "first_valid_deliverable_sec": 0.002074,
+      "input_tokens": 22,
+      "output_tokens": 12,
+      "error": null
+    },
+    {
+      "id": "missing-shapely",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.002118,
+      "first_valid_deliverable_sec": 0.002042,
+      "input_tokens": 22,
+      "output_tokens": 12,
+      "error": null
+    },
+    {
+      "id": "mix-short-deadline",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.002636,
+      "first_valid_deliverable_sec": 0.002556,
+      "input_tokens": 45,
+      "output_tokens": 25,
+      "error": null
+    },
+    {
+      "id": "pandas-peak-demand",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.002162,
+      "first_valid_deliverable_sec": 0.002085,
+      "input_tokens": 22,
+      "output_tokens": 12,
+      "error": null
+    },
+    {
+      "id": "pump-duty-band",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.002233,
+      "first_valid_deliverable_sec": 0.002155,
+      "input_tokens": 22,
+      "output_tokens": 12,
+      "error": null
+    },
+    {
+      "id": "pump-units",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.002412,
+      "first_valid_deliverable_sec": 0.00231,
+      "input_tokens": 42,
+      "output_tokens": 22,
+      "error": null
+    },
+    {
+      "id": "runoff-workbook",
+      "score": 0.0,
+      "hard_constraints_met": false,
+      "seconds": 0.020798,
+      "first_valid_deliverable_sec": null,
+      "input_tokens": 50,
+      "output_tokens": 8,
+      "error": "RuntimeError: ScriptedModel ran out of replies"
+    },
+    {
+      "id": "shaft-optim-loop",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.002292,
+      "first_valid_deliverable_sec": 0.002208,
+      "input_tokens": 40,
+      "output_tokens": 20,
+      "error": null
+    },
+    {
+      "id": "slab-span-limit",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.002199,
+      "first_valid_deliverable_sec": 0.002118,
+      "input_tokens": 22,
+      "output_tokens": 12,
+      "error": null
+    },
+    {
+      "id": "torque-unit-clash",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.003468,
+      "first_valid_deliverable_sec": 0.003351,
+      "input_tokens": 22,
+      "output_tokens": 12,
+      "error": null
+    },
+    {
+      "id": "trench-cost-bound",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.002298,
+      "first_valid_deliverable_sec": 0.002216,
+      "input_tokens": 22,
+      "output_tokens": 12,
+      "error": null
+    },
+    {
+      "id": "vessel-thickness",
+      "score": 1.0,
+      "hard_constraints_met": true,
+      "seconds": 0.002465,
+      "first_valid_deliverable_sec": 0.002381,
+      "input_tokens": 46,
+      "output_tokens": 26,
+      "error": null
+    }
+  ],
+  "mean_score": 0.916667
+}

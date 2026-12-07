@@ -13,6 +13,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
+from ple_arena.harnesses.grok_hybrid.checkpoint import (
+    BaselineCheckpoint,
+    baseline_deadline,
+    write_guarded,
+)
 from ple_arena.harnesses.grok_hybrid.cross_units import (
     UnitMismatchError,
     convert_magnitude,
@@ -20,8 +25,8 @@ from ple_arena.harnesses.grok_hybrid.cross_units import (
     normalise_units,
     same_dimension,
 )
+from ple_arena.harnesses.grok_hybrid.heartbeat import cancelled, complete_with_heartbeat
 from ple_arena.harnesses.grok_hybrid.plan import has_diagnostics, mention_role
-from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import text_document
 from ple_arena.harnesses.grok_hybrid.runtime import out_of_time, report_usage, task_shell, write_chunked
 from ple_arena.interface import Bridge, Clock, ModelClient, Outcome, TaskMessage
 
@@ -32,13 +37,12 @@ DEFAULT_TOLERANCE_ABS = 1e-9
 _EXEC_CAP_SEC = 30
 _SCRIPT_BYTES = 100_000
 
-_DELIVERABLE_LINE = re.compile(r"(?i)^\s*(?:deliverables?|write|output|save)\s*[:=]\s*(.+?)\s*$")
-_PATH_SUFFIX = r"md|txt|csv|json|yaml|yml|docx|xlsx|pdf|ifc"
-_PATH = re.compile(
-    rf"(?<![\w./-])((?:/[\w.-]+)+|(?:[\w.-]+/)*[\w.-]+\.(?:{_PATH_SUFFIX}))\b",
-)
 _OPT_IN = re.compile(r"(?im)^\s*\[cross-check\]\s*$")
-_RENDER_SUFFIXES = {".md", ".txt", ".csv", ".json", ".yaml", ".yml", ".docx", ".xlsx"}
+_RENDER_SUFFIXES = frozenset({".md", ".txt", ".csv", ".json", ".yaml", ".yml"})
+_DELIVERABLE_LINE = re.compile(r"(?i)^\s*(?:deliverables?|write|output|save)\s*[:=]\s*(.+?)\s*$")
+_PATH = re.compile(
+    r"(?<![\w./-])((?:/[\w.-]+)+|(?:[\w.-]+/)*[\w.-]+\.(?:md|txt|csv|json|yaml|yml|docx|xlsx|pdf|ifc|pptx))\b"
+)
 _QUANTITY_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,40}\Z")
 _PRINTED_NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\Z")
 
@@ -110,6 +114,14 @@ class Verdict:
         return self.status is Status.AGREED
 
 
+def cross_check_applies(instruction: str) -> bool:
+    """True only when the task opts in and every named deliverable can be rendered as text."""
+    if _OPT_IN.search(instruction) is None or has_diagnostics(instruction):
+        return False
+    paths = deliverable_paths(instruction, "/app")
+    return all(Path(path).suffix.lower() in _RENDER_SUFFIXES for path in paths)
+
+
 async def run_cross_check(
     task: TaskMessage,
     bridge: Bridge,
@@ -121,33 +133,37 @@ async def run_cross_check(
 ) -> Outcome:
     tol_rel, tol_abs = _validate_tolerances(tolerance_rel, tolerance_abs)
     paths = deliverable_paths(task.instruction, task.workdir)
-    limit = task.limits.max_write_bytes
-    drafts = _rendered(paths, [])
-    if drafts is None:
+    if any(Path(path).suffix.lower() not in _RENDER_SUFFIXES for path in paths):
         return Outcome(
             final_message="Cross-check cannot build one of the requested deliverables.",
             error="unsupported deliverable",
         )
-    if not await _write(bridge, paths, drafts, limit):
+    checkpoint = BaselineCheckpoint(tuple(paths), baseline_deadline(clock, task.limits.agent_timeout_sec))
+    if cancelled(clock):
+        return Outcome(final_message="Cancelled. Files already written were left in place.")
+    drafts = {path: _draft(path) for path in paths}
+    if not await _write(bridge, paths, drafts, task.limits.max_write_bytes, clock=clock):
         return Outcome(final_message="Could not write a deliverable.", error="write failed")
     verdicts: list[Verdict] = []
-    stopped = out_of_time(clock, STOP_MARGIN_SEC)
+    stopped = out_of_time(clock, STOP_MARGIN_SEC) or cancelled(clock)
     if not stopped:
-        verdicts, stopped = await _rounds(task, bridge, model, clock, tolerance_rel=tol_rel, tolerance_abs=tol_abs)
-    updated = _rendered(paths, verdicts)
-    if updated is None or not await _write(bridge, paths, updated, limit):
+        verdicts, stopped = await _rounds(
+            task,
+            bridge,
+            model,
+            clock,
+            tolerance_rel=tol_rel,
+            tolerance_abs=tol_abs,
+        )
+    if cancelled(clock):
+        return Outcome(final_message="Cancelled. Files already written were left in place.")
+    rendered = {path: _render(path, verdicts) for path in paths}
+    if not await _write(bridge, paths, rendered, task.limits.max_write_bytes, checkpoint=checkpoint, clock=clock):
         return Outcome(
             final_message="Could not update a deliverable after the cross-check.",
             error="write failed",
         )
     return Outcome(final_message=_final_message(paths, verdicts, stopped=stopped))
-
-
-def cross_check_applies(instruction: str) -> bool:
-    if _OPT_IN.search(instruction) is None or has_diagnostics(instruction):
-        return False
-    paths = deliverable_paths(instruction, "/app")
-    return all(Path(path).suffix.lower() in _RENDER_SUFFIXES for path in paths)
 
 
 def deliverable_paths(instruction: str, workdir: str) -> list[str]:
@@ -158,6 +174,7 @@ def deliverable_paths(instruction: str, workdir: str) -> list[str]:
             found.extend(_PATH.findall(marked.group(1)))
     if not found:
         found.extend(_write_targets(instruction))
+    found = [path for path in found if ".." not in Path(path).parts]
     if not found:
         root = workdir.rstrip("/") or "/app"
         found.append(f"{root}/deliverable.md")
@@ -269,10 +286,21 @@ async def _rounds(
     verdicts: list[Verdict] = []
     seen: set[str] = set()
     stopped = False
+    prompted = False
     for _ in range(MAX_MODEL_CALLS):
-        if out_of_time(clock, STOP_MARGIN_SEC):
+        if out_of_time(clock, STOP_MARGIN_SEC) or cancelled(clock):
             return verdicts, True
-        reply = await model.complete(messages)
+        if not prompted and clock.elapsed() >= baseline_deadline(clock, task.limits.agent_timeout_sec):
+            prompted = True
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "The 1.5 hour baseline is due. Reply with the quantities JSON now.",
+                }
+            )
+        reply = await complete_with_heartbeat(model, messages, None, clock, bridge)
+        if reply is None or cancelled(clock):
+            return verdicts, True
         await report_usage(bridge, reply)
         messages.append({"role": "assistant", "content": reply.content or ""})
         try:
@@ -400,7 +428,7 @@ async def _run_script(proposal: Proposal, bridge: Bridge, clock: Clock, task: Ta
     try:
         result = await bridge.exec(task_shell(f"python3 {quoted}"), timeout_sec=timeout)
     finally:
-        await bridge.exec(f"rm -f -- {quoted}", timeout_sec=timeout)
+        await bridge.exec(task_shell(f"rm -f -- {quoted}"), timeout_sec=timeout)
     if result.timed_out:
         msg = "numerical script timed out"
         raise ValueError(msg)
@@ -522,32 +550,22 @@ def _json_object(text: str) -> dict[str, Any]:
     return payload
 
 
-def _rendered(paths: list[str], verdicts: list[Verdict]) -> dict[str, bytes] | None:
-    ready: dict[str, bytes] = {}
-    for path in paths:
-        data = _render_bytes(path, verdicts)
-        if data is None:
-            return None
-        ready[path] = data
-    return ready
+def _draft(path: str) -> str:
+    if path.endswith(".json"):
+        return json.dumps({"status": "draft", "quantities": []}, indent=2) + "\n"
+    if path.endswith(".csv"):
+        return "name,status,symbolic,numerical,units,tolerance_rel,tolerance_abs,figure,explanation\n"
+    return _DRAFT
 
 
-def _render_bytes(path: str, verdicts: list[Verdict]) -> bytes | None:
-    suffix = Path(path).suffix.lower()
-    if suffix not in _RENDER_SUFFIXES:
-        return None
-    if suffix == ".json":
-        draft = json.dumps({"status": "draft", "quantities": []}, indent=2) + "\n"
-        text = _render_json(verdicts) if verdicts else draft
-    elif suffix == ".csv":
-        header = "name,status,symbolic,numerical,units,tolerance_rel,tolerance_abs,figure,explanation\n"
-        text = _render_csv(verdicts) if verdicts else header
-    else:
-        text = _render_text(verdicts) if verdicts else _DRAFT
-    packed = text_document(suffix, text)
-    if packed is not None:
-        return packed
-    return text.encode()
+def _render(path: str, verdicts: list[Verdict]) -> str:
+    if not verdicts:
+        return _draft(path)
+    if path.endswith(".json"):
+        return _render_json(verdicts)
+    if path.endswith(".csv"):
+        return _render_csv(verdicts)
+    return _render_text(verdicts)
 
 
 def _render_text(verdicts: list[Verdict]) -> str:
@@ -692,9 +710,24 @@ def _fmt(value: float) -> str:
     return format(value, ".12g")
 
 
-async def _write(bridge: Bridge, paths: list[str], bodies: dict[str, bytes], limit: int) -> bool:
+async def _write(
+    bridge: Bridge,
+    paths: list[str],
+    bodies: dict[str, str],
+    limit: int,
+    *,
+    checkpoint: BaselineCheckpoint | None = None,
+    clock: Clock | None = None,
+) -> bool:
+    if clock is not None and cancelled(clock):
+        return False
     ok = True
     for path in paths:
-        if not await write_chunked(bridge, path, bodies[path], limit):
+        data = bodies[path].encode()
+        if checkpoint is None:
+            wrote = await write_chunked(bridge, path, data, limit)
+        else:
+            wrote = await write_guarded(bridge, checkpoint, path, data, limit)
+        if not wrote:
             ok = False
     return ok

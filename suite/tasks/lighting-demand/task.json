@@ -1,0 +1,15 @@
+{
+  "id": "lighting-demand",
+  "discipline": "electrical",
+  "instruction": "The authoritative line in lights.txt is the lamp wattage. A later line that treats each lamp as 48 kW contradicts it. There are 20 lamps. Write /app/lighting.json with demand_kw.",
+  "limits": {
+    "agent_timeout_sec": 21600,
+    "exec_timeout_sec": 600,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": [
+    "lighting.json"
+  ],
+  "grading": "checks"
+}

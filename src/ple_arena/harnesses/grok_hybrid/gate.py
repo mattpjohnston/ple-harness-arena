@@ -3,10 +3,27 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ple_arena.harnesses.grok_hybrid.catalogue import (
+    SEARCH_NAME,
+    CatalogueTool,
+    prune_catalogue,
+    public_names,
+    search_hits,
+)
+from ple_arena.harnesses.grok_hybrid.checkpoint import (
+    BaselineCheckpoint,
+    baseline_deadline,
+    capture_existing,
+    restore_baseline,
+    write_guarded,
+)
+from ple_arena.harnesses.grok_hybrid.heartbeat import cancelled, complete_with_heartbeat
+from ple_arena.harnesses.grok_hybrid.mcp_client import CatalogueSnapshot, McpClient, call_tool, load_catalogue
 from ple_arena.harnesses.grok_hybrid.office import render_deliverable
 from ple_arena.harnesses.grok_hybrid.plan import CheckKind, CheckSpec, normalize_path, parse_plan, with_check
 from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import check_deliverable_bytes, draft_bytes
@@ -27,7 +44,7 @@ from ple_arena.harnesses.grok_hybrid.runtime import (
     write_chunked,
 )
 from ple_arena.harnesses.grok_hybrid.toolbelt import _forbidden, missing_solver_module, stage_named_packages
-from ple_arena.harnesses.grok_hybrid.verify import Kind, Verification, verify_bytes
+from ple_arena.harnesses.grok_hybrid.verify import Verification, verify_bytes
 from ple_arena.interface import Bridge, Clock, ModelClient, ModelReply, Outcome, TaskMessage, ToolCall
 
 _STOP_MARGIN_SEC = DIAGNOSTIC_STOP_MARGIN_SEC
@@ -45,15 +62,14 @@ _SYSTEM = """You solve one physical-engineering task in the workdir.
 Call check_units, check_mesh, check_stability, or check_deliverable on each file the task depends on.
 The harness runs the verifier and enforces required limits outside the workdir.
 write_file and read_file move UTF-8 files. exec runs a shell command.
+exec puts .wheels/site on PYTHONPATH so a staged solver imports from the task, not from the harness.
 Write UTF-8 deliverables with write_file.
 finish ends the task. It is refused until requested deliverables pass format checks and required diagnostics pass.
 Fix failing files and call finish again.
 A mesh file is JSON. Each element has 3 or 4 nodes as [x, y] pairs.
 A units file is JSON. Each item has a quantity and a dimension, or an op of add, sub, mul, or div with left and right.
 A stability file is JSON with a residuals list. Optional dt, dx, and speed test abs(speed) * dt / dx against CFL.
-check_deliverable checks .md, .txt, .csv, .json, .docx, and .xlsx and rejects draft placeholders.
-It also opens .pdf, .xlsx, and .ifc in the harness.
-exec puts .wheels/site on PYTHONPATH so a staged solver imports from the task, not from the harness.
+check_deliverable checks file format for text, Office, pdf, and ifc deliverables and rejects draft placeholders.
 """
 
 
@@ -122,7 +138,7 @@ _TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         "check_deliverable",
-        "Open a .md, .txt, .csv, .json, .docx, .xlsx, .pdf, or .ifc deliverable.",
+        "Open a text, Office, pdf, or ifc deliverable.",
         {"path": _string_prop("Path of the deliverable.")},
         ["path"],
     ),
@@ -150,22 +166,65 @@ async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient,
         await _draft(bridge, task, checks)
     except RuntimeError as exc:
         return Outcome(final_message=str(exc), error=str(exc))
-    if out_of_time(clock, _STOP_MARGIN_SEC):
-        return Outcome(final_message=_time_message(checks))
+    checkpoint = BaselineCheckpoint(
+        tuple(spec.path for spec in checks if spec.kind == "deliverable"),
+        baseline_deadline(clock, task.limits.agent_timeout_sec),
+    )
+    await capture_existing(bridge, checkpoint)
+    client = McpClient()
+    catalogue = await load_catalogue(bridge, task.mcp_servers, client)
+    pinned: set[str] = set()
+    return await _run_turns(
+        task,
+        bridge,
+        model,
+        clock,
+        checks=checks,
+        input_paths=input_paths,
+        trusted=trusted,
+        checkpoint=checkpoint,
+        catalogue=catalogue,
+        pinned=pinned,
+        client=client,
+    )
 
+
+async def _run_turns(
+    task: TaskMessage,
+    bridge: Bridge,
+    model: ModelClient,
+    clock: Clock,
+    *,
+    checks: tuple[CheckSpec, ...],
+    input_paths: frozenset[str],
+    trusted: TrustedLimits,
+    checkpoint: BaselineCheckpoint,
+    catalogue: CatalogueSnapshot,
+    pinned: set[str],
+    client: McpClient,
+) -> Outcome:
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _SYSTEM},
         {"role": "user", "content": task.instruction},
     ]
     last_detail = "The diagnostic gate did not run."
     for _turn in range(_MAX_TURNS):
-        if out_of_time(clock, _STOP_MARGIN_SEC):
-            return Outcome(final_message=_time_message(checks))
-        reply = await model.complete(messages, tools=_TOOLS)
+        reply = await _next_reply(
+            task,
+            bridge,
+            model,
+            clock,
+            messages,
+            checkpoint=checkpoint,
+            catalogue=catalogue,
+            pinned=pinned,
+        )
+        if reply is None or cancelled(clock):
+            return await _halt_outcome(bridge, task, checks, checkpoint, clock)
         await report_usage(bridge, reply)
         messages.append(_assistant(reply))
         if not reply.tool_calls:
-            await _apply_reply(bridge, task, checks, reply.content or "")
+            await _apply_reply(bridge, task, checks, reply.content or "", checkpoint)
             passed, last_detail = await _finish_gate(bridge, checks, trusted, reply.content or "")
             if passed:
                 return Outcome(final_message=last_detail)
@@ -174,12 +233,26 @@ async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient,
         ordinary = [call for call in reply.tool_calls if call.name != "finish"]
         finishes = [call for call in reply.tool_calls if call.name == "finish"]
         for call in ordinary:
+            if cancelled(clock):
+                return await _halt_outcome(bridge, task, checks, checkpoint, clock)
             text, checks = await _dispatch_tool(
-                bridge, task, checks, trusted, call, clock=clock, input_paths=input_paths
+                bridge,
+                task,
+                checks,
+                trusted,
+                call,
+                input_paths=input_paths,
+                checkpoint=checkpoint,
+                catalogue=catalogue,
+                pinned=pinned,
+                client=client,
+                clock=clock,
             )
             messages.append(_tool_result(call.id, text))
         if not finishes:
             continue
+        if cancelled(clock):
+            return await _halt_outcome(bridge, task, checks, checkpoint, clock)
         summary = _finish_summary(finishes[-1], reply.content or "")
         passed, last_detail = await _finish_gate(bridge, checks, trusted, summary)
         if passed:
@@ -192,13 +265,101 @@ async def run_diagnostics(task: TaskMessage, bridge: Bridge, model: ModelClient,
     )
 
 
-async def _must_write(bridge: Bridge, path: str, data: bytes, limit: int) -> None:
-    if not await write_chunked(bridge, path, data, limit):
+async def _next_reply(
+    task: TaskMessage,
+    bridge: Bridge,
+    model: ModelClient,
+    clock: Clock,
+    messages: list[dict[str, Any]],
+    *,
+    checkpoint: BaselineCheckpoint,
+    catalogue: CatalogueSnapshot,
+    pinned: set[str],
+) -> ModelReply | None:
+    if _stop_now(clock):
+        return None
+    if checkpoint.optimisation_blocked(clock.elapsed()) and not checkpoint.prompted:
+        checkpoint.prompted = True
+        messages.append({"role": "user", "content": _checkpoint_message(checkpoint)})
+    tools = [
+        *_TOOLS,
+        *prune_catalogue(catalogue.tools, _step_query(task.instruction, messages), pinned=tuple(pinned)).tools,
+    ]
+    return await complete_with_heartbeat(model, messages, tools, clock, bridge)
+
+
+async def _halt_outcome(
+    bridge: Bridge,
+    task: TaskMessage,
+    checks: tuple[CheckSpec, ...],
+    checkpoint: BaselineCheckpoint,
+    clock: Clock,
+) -> Outcome:
+    return await _stopped(bridge, task, checks, checkpoint, clock)
+
+
+async def _must_write(
+    bridge: Bridge,
+    path: str,
+    data: bytes,
+    limit: int,
+    checkpoint: BaselineCheckpoint | None = None,
+) -> None:
+    if checkpoint is None:
+        wrote = await write_chunked(bridge, path, data, limit)
+    else:
+        wrote = await write_guarded(bridge, checkpoint, path, data, limit)
+    if not wrote:
         msg = f"write failed: {path}" if limit >= 1 else "max_write_bytes is below 1"
         raise RuntimeError(msg)
 
 
-async def _apply_reply(bridge: Bridge, task: TaskMessage, checks: tuple[CheckSpec, ...], content: str) -> None:
+def _stop_now(clock: Clock) -> bool:
+    return cancelled(clock) or out_of_time(clock, _STOP_MARGIN_SEC)
+
+
+async def _stopped(
+    bridge: Bridge,
+    task: TaskMessage,
+    checks: tuple[CheckSpec, ...],
+    checkpoint: BaselineCheckpoint,
+    clock: Clock,
+) -> Outcome:
+    if not cancelled(clock):
+        await restore_baseline(bridge, checkpoint, task.limits.max_write_bytes)
+    if checkpoint.sealed():
+        return Outcome(final_message=_cancel_message(checks))
+    return Outcome(final_message=_time_message(checks))
+
+
+def _step_query(instruction: str, messages: list[dict[str, Any]]) -> str:
+    parts = [instruction]
+    for message in messages[-6:]:
+        content = message.get("content")
+        if isinstance(content, str) and content.strip():
+            parts.append(content)
+    return "\n".join(parts)
+
+
+def _checkpoint_message(checkpoint: BaselineCheckpoint) -> str:
+    listed = ", ".join(checkpoint.paths) if checkpoint.paths else "(none yet)"
+    return (
+        "The 1.5 hour baseline is due. Write each deliverable now, before any further optimisation. "
+        f"Deliverables: {listed}."
+    )
+
+
+def _cancel_message(checks: tuple[CheckSpec, ...]) -> str:
+    return f"Cancelled. Kept the validated baseline. Deliverables: {_deliverable_paths(checks)}."
+
+
+async def _apply_reply(
+    bridge: Bridge,
+    task: TaskMessage,
+    checks: tuple[CheckSpec, ...],
+    content: str,
+    checkpoint: BaselineCheckpoint,
+) -> None:
     for spec in checks:
         if spec.kind != "deliverable":
             continue
@@ -211,10 +372,10 @@ async def _apply_reply(bridge: Bridge, task: TaskMessage, checks: tuple[CheckSpe
         draft = draft_bytes(suffix)
         if existing and existing != draft:
             continue
-        data = render_deliverable(spec.path, content)
+        data = render_deliverable(spec.path, content, task.instruction)
         if data is None:
             continue
-        await _must_write(bridge, spec.path, data, task.limits.max_write_bytes)
+        await _must_write(bridge, spec.path, data, task.limits.max_write_bytes, checkpoint)
 
 
 def _is_json_container(content: str) -> bool:
@@ -377,9 +538,6 @@ def _deliverable_report(path: str, raw: bytes) -> Report:
         if draft is not None and raw == draft:
             return check_deliverable_bytes(suffix, raw)
         return _from_verification(verify_bytes("xlsx", raw))
-    if suffix in {".pdf", ".ifc"}:
-        kind: Kind = "pdf" if suffix == ".pdf" else "ifc"
-        return _from_verification(verify_bytes(kind, raw))
     return check_deliverable_bytes(suffix, raw)
 
 
@@ -415,10 +573,10 @@ def _decode_capped(raw: bytes) -> str:
 
 
 def _capped_magic(suffix: str, raw: bytes) -> bool:
-    if suffix in {".xlsx", ".docx"}:
+    if suffix in {".xlsx", ".docx", ".pptx"}:
         return raw.startswith(b"PK\x03\x04")
     if suffix == ".pdf":
-        return raw.startswith(b"%PDF")
+        return raw.startswith(b"%PDF-")
     if suffix == ".ifc":
         return raw.startswith(b"ISO-10303-21")
     return False
@@ -520,19 +678,47 @@ async def _dispatch_tool(
     trusted: TrustedLimits,
     call: ToolCall,
     *,
-    clock: Clock,
     input_paths: frozenset[str],
+    checkpoint: BaselineCheckpoint,
+    catalogue: CatalogueSnapshot,
+    pinned: set[str],
+    client: McpClient,
+    clock: Clock,
 ) -> tuple[str, tuple[CheckSpec, ...]]:
     kind = _TOOL_KINDS.get(call.name)
     if kind is not None:
         return await _run_check_tool(bridge, checks, trusted, call, kind, input_paths=input_paths, workdir=task.workdir)
+    text = await _plain_tool(bridge, task, call, checkpoint, catalogue, pinned=pinned, client=client, clock=clock)
+    return text, checks
+
+
+async def _plain_tool(
+    bridge: Bridge,
+    task: TaskMessage,
+    call: ToolCall,
+    checkpoint: BaselineCheckpoint,
+    catalogue: CatalogueSnapshot,
+    *,
+    pinned: set[str],
+    client: McpClient,
+    clock: Clock,
+) -> str:
     if call.name == "write_file":
-        return await _write_tool(bridge, task, call), checks
+        return await _write_tool(bridge, task, call, checkpoint)
     if call.name == "read_file":
-        return await _read_tool(bridge, call, task.workdir), checks
+        return await _read_tool(bridge, task, call)
     if call.name == "exec":
-        return await _exec_tool(bridge, task, clock, call), checks
-    return f"unknown tool {call.name}", checks
+        return await _exec_tool(bridge, task, call, checkpoint, clock)
+    if call.name == SEARCH_NAME:
+        query, offset = _search_args(call)
+        text = search_hits(catalogue.tools, query, offset=offset)
+        _pin_search(text, pinned)
+        return text
+    listed = _mcp_tool(catalogue, call.name)
+    if listed is not None:
+        pinned.add(public_names(catalogue.tools)[id(listed)])
+        return await call_tool(bridge, listed, _object_args(call), client)
+    return f"unknown tool {call.name}"
 
 
 async def _run_check_tool(
@@ -562,7 +748,31 @@ async def _run_check_tool(
     return _finding_lines(json.dumps(report.to_json())), checks
 
 
-async def _write_tool(bridge: Bridge, task: TaskMessage, call: ToolCall) -> str:
+def _search_args(call: ToolCall) -> tuple[str, int]:
+    args = _object_args(call)
+    query = args.get("query")
+    offset = args.get("offset")
+    text = query if isinstance(query, str) else ""
+    start = offset if isinstance(offset, int) and offset >= 0 else 0
+    return text, start
+
+
+def _pin_search(text: str, pinned: set[str]) -> None:
+    if text.startswith("No keyword match"):
+        return
+    for name in re.findall(r"\bpublic=([A-Za-z0-9_]{1,64})\b", text):
+        pinned.add(name)
+
+
+def _mcp_tool(catalogue: CatalogueSnapshot, call_name: str) -> CatalogueTool | None:
+    names = public_names(catalogue.tools)
+    for tool in catalogue.tools:
+        if names[id(tool)] == call_name:
+            return tool
+    return None
+
+
+async def _write_tool(bridge: Bridge, task: TaskMessage, call: ToolCall, checkpoint: BaselineCheckpoint) -> str:
     args = _object_args(call)
     path = args.get("path")
     content = args.get("content")
@@ -572,17 +782,17 @@ async def _write_tool(bridge: Bridge, task: TaskMessage, call: ToolCall) -> str:
     if not rel:
         return "write_file needs a path inside the workdir"
     try:
-        await _must_write(bridge, rel, content.encode(), task.limits.max_write_bytes)
+        await _must_write(bridge, rel, content.encode(), task.limits.max_write_bytes, checkpoint)
     except RuntimeError as exc:
         return str(exc)
     return f"wrote {rel}"
 
 
-async def _read_tool(bridge: Bridge, call: ToolCall, workdir: str) -> str:
+async def _read_tool(bridge: Bridge, task: TaskMessage, call: ToolCall) -> str:
     path = _object_args(call).get("path")
     if not isinstance(path, str):
         return "read_file needs a path"
-    rel = normalize_path(path, workdir)
+    rel = normalize_path(path, task.workdir)
     if not rel:
         return "read_file needs a path inside the workdir"
     data = await bridge.read_file(rel)
@@ -605,7 +815,13 @@ def _command_timeout(clock: Clock, task: TaskMessage) -> int | None:
     return min(cap, usable)
 
 
-async def _exec_tool(bridge: Bridge, task: TaskMessage, clock: Clock, call: ToolCall) -> str:
+async def _exec_tool(
+    bridge: Bridge,
+    task: TaskMessage,
+    call: ToolCall,
+    checkpoint: BaselineCheckpoint,
+    clock: Clock,
+) -> str:
     command = _object_args(call).get("command")
     if not isinstance(command, str) or not command.strip():
         return "exec needs a command"
@@ -624,6 +840,8 @@ async def _exec_tool(bridge: Bridge, task: TaskMessage, clock: Clock, call: Tool
         if timeout is None:
             return "Time left is below the stop margin."
         result = await bridge.exec(task_shell(command), timeout_sec=timeout)
+    if not cancelled(clock):
+        await capture_existing(bridge, checkpoint)
     body = result.output
     if len(body) > _READ_CAP:
         body = body[:_READ_CAP] + "\ntruncated"

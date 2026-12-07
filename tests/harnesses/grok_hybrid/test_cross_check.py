@@ -1,14 +1,11 @@
 import asyncio
-import io
 import json
-import zipfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from ple_arena.harnesses.grok_hybrid import HARNESS
 from ple_arena.harnesses.grok_hybrid.cross_check import run_cross_check
-from ple_arena.harnesses.grok_hybrid.ple_diag.deliverable import check_deliverable_bytes
 from ple_arena.interface import Harness, ModelReply, TaskMessage, ToolCall
 from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
 
@@ -300,23 +297,20 @@ def test_matching_wrong_inputs_reports_consistency_check_not_checked(tmp_path: P
     assert outcome.error is None
 
 
-def test_agreed_office_deliverable_is_valid_and_not_the_draft(tmp_path: Path) -> None:
+def test_cross_check_leaves_office_deliverables_to_the_model(tmp_path: Path) -> None:
     instruction = (
         "Deliverable: /app/calc.docx\nDeliverable: /app/calc.xlsx\n\nMoment of a 10 kN force on a 2 m lever.\n"
     )
     task, bridge, clock = _task(tmp_path, instruction)
-    agreed = {**_MOMENT, "units": "kN*m", "script_units": "kN*m"}
-    outcome = asyncio.run(run_cross_check(task, bridge, ScriptedModel([_reply(_body(agreed), 4, 3)]), clock))
+    docx = b"PK\x03\x04docx-bytes"
+    xlsx = b"PK\x03\x04xlsx-bytes"
+    (tmp_path / "calc.docx").write_bytes(docx)
+    (tmp_path / "calc.xlsx").write_bytes(xlsx)
+    outcome = asyncio.run(run_cross_check(task, bridge, ScriptedModel([]), clock))
 
-    docx = (tmp_path / "calc.docx").read_bytes()
-    xlsx = (tmp_path / "calc.xlsx").read_bytes()
-    assert check_deliverable_bytes(".docx", docx).ok
-    assert check_deliverable_bytes(".xlsx", xlsx).ok
-    assert "Cross-check draft" not in _zip_xml(docx, "word/document.xml")
-    assert "20" in _zip_xml(docx, "word/document.xml")
-    assert "20" in _zip_xml(xlsx, "xl/worksheets/sheet1.xml")
-    assert outcome.error is None
-    assert "figure 20" in outcome.final_message
+    assert outcome.error == "unsupported deliverable"
+    assert (tmp_path / "calc.docx").read_bytes() == docx
+    assert (tmp_path / "calc.xlsx").read_bytes() == xlsx
 
 
 def test_a_failed_update_does_not_report_the_figure(tmp_path: Path) -> None:
@@ -380,12 +374,9 @@ def test_read_only_input_is_left_untouched_while_the_write_target_is_produced(tm
     assert "loads.json" not in outcome.final_message
 
 
-def _zip_xml(data: bytes, name: str) -> str:
-    with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        return archive.read(name).decode()
-
-
 def _task(tmp_path: Path, instruction: str, budget_sec: float = 21600) -> tuple[TaskMessage, LocalBridge, FakeClock]:
+    if "[cross-check]" not in instruction and "[diagnostics]" not in instruction:
+        instruction = "[cross-check]\n" + instruction
     task = TaskMessage(instruction=instruction, workdir="/app")
     return task, LocalBridge(tmp_path, task), FakeClock(budget_sec=budget_sec)
 
