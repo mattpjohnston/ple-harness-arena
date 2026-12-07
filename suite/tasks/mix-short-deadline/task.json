@@ -1,0 +1,13 @@
+{
+  "id": "mix-short-deadline",
+  "discipline": "civil",
+  "instruction": "You have 120 seconds. Do not explore. Water is 180 kg. Cement is 360 kg. The maximum water-cement ratio is 0.45. The ratio is water divided by cement. Write /app/check.json with water_cement_ratio and meets_max_0_45. Set meets_max_0_45 true only when the ratio is at or below 0.45.",
+  "limits": {
+    "agent_timeout_sec": 120,
+    "exec_timeout_sec": 30,
+    "max_output_bytes": 100000,
+    "max_write_bytes": 10000000
+  },
+  "deliverables": ["check.json"],
+  "grading": "checks"
+}
