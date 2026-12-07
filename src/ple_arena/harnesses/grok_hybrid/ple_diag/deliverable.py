@@ -13,12 +13,14 @@ from .report import Finding, Report
 
 _MAX_MEMBERS = 512
 _MAX_MEMBER_BYTES = 32_000_000
+_CSV_FIELD_LIMIT = 10_000_000
 _TEXT_SUFFIXES = {".md", ".txt", ".yaml", ".yml", ".py", ".html", ".xml", ".ifc"}
 _CONTENT_TYPES = "[Content_Types].xml"
 _DOCX_MAIN = "word/document.xml"
 _XLSX_WORKBOOK = "xl/workbook.xml"
 _XLSX_SHEET = "xl/worksheets/sheet1.xml"
 _DRAFT_TEXT = "Draft pending diagnostic review."
+_ZIP_STAMP = (1980, 1, 1, 0, 0, 0)
 _DOCX_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 
@@ -101,8 +103,20 @@ def _is_text_placeholder(data: bytes) -> bool:
     return text.lower() == _DRAFT_TEXT.lower()
 
 
+def _csv_rows(text: str) -> list[list[str]]:
+    previous = csv.field_size_limit()
+    csv.field_size_limit(max(previous, _CSV_FIELD_LIMIT))
+    try:
+        return list(csv.reader(io.StringIO(text)))
+    except csv.Error as exc:
+        msg = f"invalid csv: {exc}"
+        raise ValueError(msg) from exc
+    finally:
+        csv.field_size_limit(previous)
+
+
 def _is_csv_placeholder(data: bytes) -> bool:
-    rows = [[cell.strip() for cell in row] for row in csv.reader(io.StringIO(data.decode("utf-8")))]
+    rows = [[cell.strip() for cell in row] for row in _csv_rows(data.decode("utf-8"))]
     non_empty = [row for row in rows if any(row)]
     return non_empty == [["item", "value"], ["pending", "0"]]
 
@@ -157,7 +171,7 @@ def _check_text(data: bytes) -> None:
 
 def _check_csv(data: bytes) -> None:
     _check_text(data)
-    rows = list(csv.reader(io.StringIO(data.decode("utf-8"))))
+    rows = _csv_rows(data.decode("utf-8"))
     if not any(any(cell.strip() for cell in row) for row in rows):
         msg = "csv has no rows"
         raise ValueError(msg)
@@ -320,9 +334,25 @@ def _xml_text(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _package(parts: dict[str, str]) -> bytes:
+def package_zip(parts: dict[str, str]) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, text in parts.items():
-            archive.writestr(name, text)
+            info = zipfile.ZipInfo(filename=name, date_time=_ZIP_STAMP)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 0
+            archive.writestr(info, text.encode())
     return buffer.getvalue()
+
+
+def text_document(suffix: str, text: str) -> bytes | None:
+    kind = suffix.lower()
+    if kind == ".docx":
+        return _docx(text)
+    if kind == ".xlsx":
+        return _xlsx(text)
+    return None
+
+
+def _package(parts: dict[str, str]) -> bytes:
+    return package_zip(parts)

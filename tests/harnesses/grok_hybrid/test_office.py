@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import math
 import re
 import zipfile
@@ -10,6 +11,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from ple_arena.harnesses.grok_hybrid import HARNESS
+from ple_arena.harnesses.grok_hybrid.office import docx_bytes
 from ple_arena.interface import ModelReply, TaskMessage
 from ple_arena.testing import FakeClock, LocalBridge, ScriptedModel
 
@@ -33,6 +35,15 @@ _SHEET = (
     "B4 result times 1.15. Do not type those results as cached numbers. "
     "Write /app/quantities.xlsx."
 )
+
+
+def test_office_packages_use_a_fixed_zip_timestamp() -> None:
+    text = "Line current is 1.000000 amperes. Minimum copper area is 2.000000 mm2.\n"
+    first = docx_bytes(text)
+    second = docx_bytes(text)
+    assert first == second
+    with zipfile.ZipFile(io.BytesIO(first)) as archive:
+        assert [info.date_time for info in archive.infolist()] == [(1980, 1, 1, 0, 0, 0)] * len(archive.infolist())
 
 
 def test_memo_docx_is_not_wrapped_from_plain_text(tmp_path: Path) -> None:
