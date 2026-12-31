@@ -2,7 +2,7 @@
 
 Six agent-harness designs for Google's [Physical-Engineering's Last Exam](https://ple-bench.com) (PLE), built side by side so they can be scored against each other and the best parts fused.
 
-Private until Matt decides otherwise. Nothing here is submitted anywhere.
+Nothing here is submitted anywhere.
 
 ## Layout
 
