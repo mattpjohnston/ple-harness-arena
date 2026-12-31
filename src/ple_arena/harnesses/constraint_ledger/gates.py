@@ -480,17 +480,18 @@ def _timed[T](compute: Callable[[], T]) -> T:
     if threading.current_thread() is not threading.main_thread():
         return compute()
 
-    active = True
+    active = False
 
     def handler(signum: int, frame: object) -> None:
         del signum, frame
         if active:
             raise _EvalTimeout
 
+    remaining, interval = signal.setitimer(signal.ITIMER_REAL, 0)
     previous = signal.signal(signal.SIGALRM, handler)
-    remaining, interval = signal.getitimer(signal.ITIMER_REAL)
     try:
         try:
+            active = True
             # Repeat briefly after the budget so a SIGALRM swallowed inside a
             # __del__ finalizer still aborts compute() instead of hanging.
             signal.setitimer(signal.ITIMER_REAL, _EVAL_BUDGET_S, _EVAL_RETRY_S)
