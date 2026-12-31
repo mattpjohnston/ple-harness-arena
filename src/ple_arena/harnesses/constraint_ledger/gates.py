@@ -77,6 +77,7 @@ _KEYWORDS = {"True", "False", "None"}
 _MAGNITUDE_CAP = 10_000
 _GROWTH_CAP = 1_000
 _EVAL_BUDGET_S = 0.5
+_EVAL_RETRY_S = 0.05
 # Static pass reads a direct literal. _force reapplies the same caps to a computed magnitude.
 _GROWTH_NAMES = (
     "bell",
@@ -471,22 +472,38 @@ def _resolved(expr: Basic) -> tuple[str, float | None]:
     return _as_number(expr)
 
 
+class _EvalTimeout(BaseException):
+    pass
+
+
 def _timed[T](compute: Callable[[], T]) -> T:
     if threading.current_thread() is not threading.main_thread():
         return compute()
 
+    active = False
+
     def handler(signum: int, frame: object) -> None:
         del signum, frame
-        raise TimeoutError
+        if active:
+            raise _EvalTimeout
 
+    remaining, interval = signal.setitimer(signal.ITIMER_REAL, 0)
     previous = signal.signal(signal.SIGALRM, handler)
-    remaining, interval = signal.getitimer(signal.ITIMER_REAL)
-    signal.setitimer(signal.ITIMER_REAL, _EVAL_BUDGET_S)
     try:
-        return compute()
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, remaining, interval)
-        signal.signal(signal.SIGALRM, previous)
+        try:
+            active = True
+            # Repeat briefly after the budget so a SIGALRM swallowed inside a
+            # __del__ finalizer still aborts compute() instead of hanging.
+            signal.setitimer(signal.ITIMER_REAL, _EVAL_BUDGET_S, _EVAL_RETRY_S)
+            return compute()
+        finally:
+            active = False
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+            if remaining:
+                signal.setitimer(signal.ITIMER_REAL, remaining, interval)
+    except _EvalTimeout as exc:
+        raise TimeoutError from exc
 
 
 class _OverCapError(Exception):

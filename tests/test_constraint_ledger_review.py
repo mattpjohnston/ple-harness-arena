@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import signal
+import sys
 import time
 import warnings
 import zipfile
@@ -12,8 +13,8 @@ from typing import Any
 
 import pytest
 
-from ple_arena.harnesses.constraint_ledger import HARNESS, ConstraintLedgerHarness
-from ple_arena.harnesses.constraint_ledger.gates import _math_functions, evaluate
+from ple_arena.harnesses.constraint_ledger import HARNESS, ConstraintLedgerHarness, gates
+from ple_arena.harnesses.constraint_ledger.gates import _math_functions, _timed, evaluate
 from ple_arena.harnesses.constraint_ledger.gates import sympy as sympy_gate
 from ple_arena.harnesses.constraint_ledger.harness import MAX_TURNS
 from ple_arena.harnesses.constraint_ledger.ledger import parse_deliverables, parse_ledger
@@ -858,6 +859,44 @@ def test_outer_alarm_survives_a_gate_call() -> None:
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
+
+
+def test_timed_aborts_when_inner_code_catches_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gates, "_EVAL_BUDGET_S", 0.05)
+
+    def work() -> str:
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline:
+            with contextlib.suppress(Exception):
+                time.sleep(0.01)
+        return "survived"
+
+    with pytest.raises(TimeoutError):
+        _timed(work)
+
+
+def test_timed_aborts_when_finalizer_swallows_first_alarm(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gates, "_EVAL_BUDGET_S", 0.05)
+    unraisable: list[sys.UnraisableHookArgs] = []
+    monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
+
+    class _Finalizer:
+        def __del__(self) -> None:
+            deadline = time.monotonic() + 0.4
+            while time.monotonic() < deadline:
+                pass
+
+    def work() -> str:
+        obj = _Finalizer()
+        del obj
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline:
+            pass
+        return "survived"
+
+    with pytest.raises(TimeoutError):
+        _timed(work)
+    assert unraisable
 
 
 def test_deprecation_warnings_do_not_reach_stderr(capsys: pytest.CaptureFixture[str]) -> None:
