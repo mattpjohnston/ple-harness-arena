@@ -14,7 +14,7 @@ import threading
 import time
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import pytest
 
@@ -52,15 +52,25 @@ def _workspace(task_id: str, tmp_path: Path) -> Path:
     return Path(shutil.copytree(SUITE / task_id / "workspace", tmp_path / "work"))
 
 
-def test_sixteen_tasks_four_per_discipline() -> None:
-    assert len(TASK_IDS) == 16
+def test_task_counts_by_discipline() -> None:
+    assert len(TASK_IDS) == 26
     counts: dict[str, int] = {}
     for task_id in TASK_IDS:
         payload = json.loads((SUITE / task_id / "task.json").read_text(encoding="utf-8"))
         assert payload["id"] == task_id
         assert payload["grading"] == "design"
         counts[payload["discipline"]] = counts.get(payload["discipline"], 0) + 1
-    assert counts == {"civil": 4, "electrical": 4, "mechanical": 4, "structural": 4}
+    assert counts == {
+        "acoustics": 1,
+        "civil": 5,
+        "controls": 1,
+        "electrical": 5,
+        "fluids": 1,
+        "mechanical": 6,
+        "process": 1,
+        "structural": 5,
+        "thermal": 1,
+    }
 
 
 def test_workspaces_include_pdf_xlsx_ifc_csv_and_a_500kb_sse() -> None:
@@ -553,7 +563,7 @@ def test_rounded_answers_and_underscore_names_leak(tmp_path: Path) -> None:
             _plant_leak(folder, "filename", token)
             assert any(hit.startswith("filename ") for hit in task_leaks(folder)), token
             seen += 1
-    assert seen == 47
+    assert seen == 91
 
 
 def test_leaked_answer_is_caught_in_a_file_name_comment_and_task_json(tmp_path: Path) -> None:
@@ -619,3 +629,173 @@ def test_cancelled_or_timed_out_claude_process_is_killed(
 
     asyncio.run(time_out())
     _wait_until_dead(int(pidfile.read_text(encoding="utf-8")))
+
+
+# Field edits for the five tasks added after the original sixteen.
+# stranger: a catalogue id that is not on the sheet, with the reference numbers left in place.
+# extreme: a finite value that overflows or underflows the task's arithmetic.
+_ADDED_CASES = {
+    "beam-section": ("section", "W999", "sx_mm3", 1e-308),
+    "pipe-head": ("diameter_mm", 175.0, "diameter_mm", 1e200),
+    "fit-clearance": ("fit", "LT9", "min_mm", 1e-308),
+    "service-amp": ("breaker_a", 55.0, "breaker_a", 1e-308),
+    "bearing-life": ("bearing", "R999", "rating_n", 1e200),
+}
+
+
+@pytest.mark.parametrize("task_id", sorted(_ADDED_CASES))
+def test_added_grader_passes_rejects_stranger_and_extreme(task_id: str, tmp_path: Path) -> None:
+    stranger_key, stranger_value, extreme_key, extreme_value = _ADDED_CASES[task_id]
+    work = _workspace(task_id, tmp_path)
+    grader = _load(task_id)
+    reference = json.loads((SUITE / task_id / "reference" / "design.json").read_text(encoding="utf-8"))
+
+    (work / "design.json").write_text(json.dumps(reference), encoding="utf-8")
+    passed = grader.grade(work)
+    assert passed.score == 1.0
+    assert passed.hard_constraints_met is True
+
+    stranger = dict(reference)
+    stranger[stranger_key] = stranger_value
+    (work / "design.json").write_text(json.dumps(stranger), encoding="utf-8")
+    rejected = grader.grade(work)
+    assert rejected.hard_constraints_met is False
+    assert rejected.score == pytest.approx(0.1)
+    assert rejected.score <= 0.4
+
+    extreme = dict(reference)
+    extreme[extreme_key] = extreme_value
+    (work / "design.json").write_text(json.dumps(extreme), encoding="utf-8")
+    survived = grader.grade(work)
+    assert survived.hard_constraints_met is False
+    assert survived.score == 0.0
+
+
+class _CrossDomainCase(TypedDict):
+    stranger_key: str
+    stranger_value: str
+    extreme_key: str
+    extreme_value: float
+
+
+_CROSS_DOMAIN_CASES: dict[str, _CrossDomainCase] = {
+    "fin-rise": {
+        "stranger_key": "sink",
+        "stranger_value": "F999",
+        "extreme_key": "r_k_per_w",
+        "extreme_value": 1e308,
+    },
+    "npsh-margin": {
+        "stranger_key": "pump",
+        "stranger_value": "N999",
+        "extreme_key": "npshr_m",
+        "extreme_value": 1e-308,
+    },
+    "gain-margin": {
+        "stranger_key": "controller",
+        "stranger_value": "C999",
+        "extreme_key": "gain",
+        "extreme_value": 1e200,
+    },
+    "residence-time": {
+        "stranger_key": "reactor",
+        "stranger_value": "K999",
+        "extreme_key": "volume_L",
+        "extreme_value": 1e308,
+    },
+    "rt60-finish": {
+        "stranger_key": "finish",
+        "stranger_value": "A999",
+        "extreme_key": "alpha",
+        "extreme_value": 1e308,
+    },
+}
+
+
+@pytest.mark.parametrize("task_id", sorted(_CROSS_DOMAIN_CASES))
+def test_cross_domain_reference_passes_and_wrong_answer_fails(task_id: str, tmp_path: Path) -> None:
+    case = _CROSS_DOMAIN_CASES[task_id]
+    stranger_key = case["stranger_key"]
+    stranger_value = case["stranger_value"]
+    extreme_key = case["extreme_key"]
+    extreme_value = case["extreme_value"]
+    work = _workspace(task_id, tmp_path)
+    grader = _load(task_id)
+    reference = json.loads((SUITE / task_id / "reference" / "design.json").read_text(encoding="utf-8"))
+
+    (work / "design.json").write_text(json.dumps(reference), encoding="utf-8")
+    passed = grader.grade(work)
+    assert passed.score == 1.0
+    assert passed.hard_constraints_met is True
+
+    stranger = dict(reference)
+    stranger[stranger_key] = stranger_value
+    (work / "design.json").write_text(json.dumps(stranger), encoding="utf-8")
+    rejected = grader.grade(work)
+    assert rejected.hard_constraints_met is False
+    assert rejected.score == pytest.approx(0.1)
+    assert rejected.score <= 0.4
+
+    extreme = dict(reference)
+    extreme[extreme_key] = extreme_value
+    (work / "design.json").write_text(json.dumps(extreme), encoding="utf-8")
+    survived = grader.grade(work)
+    assert survived.hard_constraints_met is False
+    assert survived.score == 0.0
+
+
+def test_fin_rise_reference_is_the_16_k_sink() -> None:
+    reference = json.loads((SUITE / "fin-rise" / "reference" / "design.json").read_text(encoding="utf-8"))
+    load_w = 0.04 * 1000.0
+    assert reference["sink"] == "F40"
+    assert reference["load_w"] == pytest.approx(load_w)
+    assert reference["r_k_per_w"] == pytest.approx(0.40)
+    assert reference["rise_k"] == pytest.approx(load_w * 0.40)
+    assert reference["mass_g"] == pytest.approx(41)
+
+
+def test_npsh_margin_reference_is_the_1_30_pump() -> None:
+    reference = json.loads((SUITE / "npsh-margin" / "reference" / "design.json").read_text(encoding="utf-8"))
+    available = (34 - 1 - 5 - 2) * 0.3048
+    assert reference["pump"] == "N60"
+    assert reference["npsha_m"] == pytest.approx(available)
+    assert reference["npshr_m"] == pytest.approx(6.0)
+    assert reference["ratio"] == pytest.approx(available / 6.0)
+    assert reference["power_kw"] == pytest.approx(2.4)
+
+
+def test_gain_margin_reference_is_the_45_degree_controller() -> None:
+    reference = json.loads((SUITE / "gain-margin" / "reference" / "design.json").read_text(encoding="utf-8"))
+    pole = 10.0
+    gain = 120.0
+    omega2 = (-(pole**2) + math.sqrt(pole**4 + 4 * gain * gain)) / 2
+    omega = math.sqrt(omega2)
+    phase = 90.0 - (180.0 / math.pi) * math.atan(omega / pole)
+    assert reference["controller"] == "C120"
+    assert reference["pole_rad_s"] == pytest.approx(pole)
+    assert reference["gain"] == pytest.approx(gain)
+    assert reference["phase_deg"] == pytest.approx(phase)
+    assert reference["settle_s"] == pytest.approx(0.26)
+
+
+def test_residence_time_reference_is_the_100_s_reactor() -> None:
+    reference = json.loads((SUITE / "residence-time" / "reference" / "design.json").read_text(encoding="utf-8"))
+    flow = 12 / 60
+    assert reference["reactor"] == "K20"
+    assert reference["flow_L_s"] == pytest.approx(flow)
+    assert reference["volume_L"] == pytest.approx(20)
+    assert reference["time_s"] == pytest.approx(20 / flow)
+    assert reference["cost"] == pytest.approx(48)
+
+
+def test_rt60_finish_reference_is_the_0_80_s_finish() -> None:
+    reference = json.loads((SUITE / "rt60-finish" / "reference" / "design.json").read_text(encoding="utf-8"))
+    volume = 8000 * 0.028316846592
+    area = 100.0
+    alpha = 0.55
+    reverberation = 0.16 * volume / (alpha * area)
+    assert reference["finish"] == "A55"
+    assert reference["volume_m3"] == pytest.approx(volume)
+    assert reference["alpha"] == pytest.approx(alpha)
+    assert reference["rt60_s"] == pytest.approx(reverberation)
+    assert reference["cost"] == pytest.approx(22)

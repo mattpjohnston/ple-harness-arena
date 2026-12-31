@@ -1,0 +1,5 @@
+{
+  "demand_a": 60.0,
+  "breaker_a": 80.0,
+  "utilization": 0.75
+}

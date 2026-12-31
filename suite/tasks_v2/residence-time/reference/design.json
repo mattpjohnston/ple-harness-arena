@@ -1,0 +1,7 @@
+{
+  "flow_L_s": 0.2,
+  "reactor": "K20",
+  "volume_L": 20.0,
+  "time_s": 100.0,
+  "cost": 48.0
+}
